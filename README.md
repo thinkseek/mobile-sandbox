@@ -20,7 +20,9 @@ flowchart LR
 
 ```bash
 node src/cli.mjs doctor
-npm run calibrate   # 7 项 Cairn+Z3 反作弊蜜罐校准
+npm run calibrate     # 8 项纯 JS 判决核不变量单测
+node src/cli.mjs honeypots  # 3 个真实 Chrome+SQLite 对抗蜜罐 + 2 正向任务
+npm run eval:export   # 导出基线与加固版 prompt 与 PNG 截图
 npm test
 ```
 

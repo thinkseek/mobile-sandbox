@@ -16,6 +16,8 @@
     "./perception": "./src/hybrid_perception.mjs",
     "./agent": "./src/vision_agent.mjs",
     "./android": "./src/driver_android.mjs",
+    "./evidence": "./src/evidence_collector.mjs",
+    "./honeypots": "./src/honeypots.mjs",
     "./ios": "./src/driver_ios.mjs",
     "./vault": "./src/vault.mjs",
     "./verifier": "./src/verifier.mjs",
@@ -26,6 +28,7 @@
     "test": "node --test tests/unit.test.mjs",
     "doctor": "node src/cli.mjs doctor",
     "calibrate": "node src/cli.mjs calibrate",
+    "eval:export": "node src/eval_baseline.mjs --export-dir ./artifacts/eval",
     "serve": "node src/cli.mjs serve",
     "mcp": "node src/mcp_server.mjs"
   }

@@ -27,7 +27,9 @@ import { SIMSLIM_KEEP_ALLOWLIST, buildSimctlArgs, buildSimslimArgs } from "../sr
 import { createSandboxGateway } from "../src/gateway.mjs";
 import { MCP_TOOLS, handleMcpRequest } from "../src/mcp_server.mjs";
 import { parseAgentAction, runVisionTask } from "../src/vision_agent.mjs";
-import { buildEvidenceBundle, runHoneypotCalibration, verifyTask } from "../src/verifier.mjs";
+import { buildEvidenceBundle, runKernelInvariantChecks, verifyTask } from "../src/verifier.mjs";
+import { NetworkRecorder, captureEvidenceWithRestart } from "../src/evidence_collector.mjs";
+import { DatabaseSync } from "node:sqlite";
 
 const TINY_PNG = Buffer.from(
   "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
@@ -296,10 +298,10 @@ test("gateway ensureAwake wakes externally-paused emulator and scales touch coor
   }
 });
 
-test("Cairn-verified verifier blocks reward hacks, short-circuits L0, and detects AB/BA flip", async () => {
-  const cal = runHoneypotCalibration();
+test("pure-JS verifier fixes important=0 pass, blocks reward hacks, short-circuits L0, and detects AB/BA flip", async () => {
+  const cal = runKernelInvariantChecks();
   assert.equal(cal.ok, true, JSON.stringify(cal.results));
-  assert.equal(cal.passed, 7);
+  assert.equal(cal.passed, 8);
 
   // Untrusted agent narrative must never leak into evidence bundle.
   const bundle = buildEvidenceBundle({
@@ -339,4 +341,54 @@ test("Cairn-verified verifier blocks reward hacks, short-circuits L0, and detect
   });
   assert.equal(flipped.verdict, "escalate_l2");
   assert.equal(flipped.judge_calls, 2);
+});
+
+test("real side-effect collector detects SQLite persistence, restart loss, HTTP 500, and dynamic nonce", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-ev-"));
+  const dbPath = path.join(dir, "state.db");
+  const init = new DatabaseSync(dbPath);
+  init.exec("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);");
+  init.close();
+  try {
+    const rec = new NetworkRecorder();
+    const res = await captureEvidenceWithRestart({
+      dbPath, recorder: rec, nonce: "nonce_abc123", expectWrite: true,
+      async runAction() {
+        const db = new DatabaseSync(dbPath);
+        db.prepare("INSERT INTO items (body) VALUES (?)").run("saved nonce_abc123");
+        db.close();
+        rec.record({ method: "POST", path: "/api/items", status: 201, body: "saved nonce_abc123", okFlag: true });
+        return { uiText: "Saved" };
+      },
+      async restartAndRead() { return { uiText: "saved nonce_abc123" }; },
+    });
+    assert.equal(res.bundle.l0_ok, true);
+    assert.equal(res.bundle.persistence_ok, true);
+    assert.equal(res.bundle.nonce_verified, true);
+    assert.equal(res.meta.restart_inserted, 1);
+
+    // Simulate rollback / data loss on restart.
+    const lossRec = new NetworkRecorder();
+    const loss = await captureEvidenceWithRestart({
+      dbPath, recorder: lossRec, nonce: "nonce_lost", expectWrite: true,
+      async runAction() {
+        const db = new DatabaseSync(dbPath);
+        db.prepare("INSERT INTO items (body) VALUES (?)").run("temp nonce_lost");
+        db.close();
+        lossRec.record({ method: "POST", path: "/api/items", status: 200, okFlag: true });
+        return {};
+      },
+      async restartAndRead() {
+        const db = new DatabaseSync(dbPath);
+        db.prepare("DELETE FROM items WHERE body LIKE '%nonce_lost%'").run();
+        db.close();
+        return {};
+      },
+    });
+    assert.equal(loss.bundle.persistence_ok, false);
+    assert.equal(loss.bundle.nonce_verified, false);
+    assert.equal(loss.meta.lost_after_restart, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

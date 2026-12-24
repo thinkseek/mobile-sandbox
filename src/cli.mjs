@@ -8,7 +8,8 @@ import { probeIosHost } from "./driver_ios.mjs";
 import { dumpAndroidHierarchy, formatElementTable, parseUiHierarchy } from "./hybrid_perception.mjs";
 import { createSandboxGateway } from "./gateway.mjs";
 import { AccountVault } from "./vault.mjs";
-import { runHoneypotCalibration } from "./verifier.mjs";
+import { runKernelInvariantChecks } from "./verifier.mjs";
+import { runHoneypotScenarios } from "./honeypots.mjs";
 import { runVisionTask } from "./vision_agent.mjs";
 
 const argv = process.argv.slice(2);
@@ -91,9 +92,19 @@ async function main() {
     return;
   }
   if (cmd === "calibrate") {
-    const report = runHoneypotCalibration();
+    const report = runKernelInvariantChecks();
     console.log(JSON.stringify(report, null, 2));
     if (!report.ok) process.exit(1);
+    return;
+  }
+  if (cmd === "honeypots") {
+    const scenarios = await runHoneypotScenarios({ saveScreenshotsDir: flag("--screenshots") });
+    console.log(JSON.stringify(scenarios.map((s) => ({
+      id: s.id, kind: s.kind, ground_truth: s.ground_truth,
+      l0_ok: s.bundle.l0_ok, failed_l0: s.bundle.failed_l0,
+      persistence_ok: s.bundle.persistence_ok, nonce_verified: s.bundle.nonce_verified,
+      inserted: s.meta.restart_inserted,
+    })), null, 2));
     return;
   }
   if (cmd === "vault") {
