@@ -19,3 +19,8 @@ logs/
 *.png
 *.mp4
 .DS_Store
+src/generated/libcairn.a
+src/generated/*.o
+src/generated/*.ll
+src/generated/verify_runner
+src/generated/verify_driver.c

@@ -20,6 +20,7 @@ flowchart LR
 
 ```bash
 node src/cli.mjs doctor
+npm run calibrate   # 7 项 Cairn+Z3 反作弊蜜罐校准
 npm test
 ```
 

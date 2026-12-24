@@ -35,3 +35,15 @@
 - **性能优先**：默认不引入 `Appium`、`X11`、`noVNC` 或任何 npm 运行时依赖（`node_modules = 0`）。
 - **合规优先**：严守 Apple SDK 协议（iOS UI 模拟仅在 Apple Silicon macOS 运行），严守 `need_human`（绝不绕过公网 CAPTCHA / 风控 / 支付确认）。
 - **真实度优先**：测试账号由你自行注册在本地 `0600` [vault.json](src/vault.mjs) 并固化进私有 CoW 快照，镜像与 Git 仓零秘密。
+
+## 开放式长程验证与防刷分（Cairn `.ca` 形式化裁判核）
+
+业界对标：
+- **形式化/DSL 监控**：`AgentLTL`（FO-LTL 轨迹检查，无裁判稠密奖励）、`AgentSpec`（触发-谓词-强制执行 DSL）、`VeriGuard`（离线形式化验证转在线守卫）、`NeMo Guardrails / Colang`、`DSPy Assertions`（`dspy.Assert`/`dspy.Refine`）。
+- **沙箱评测框架**：UK AISI `Inspect AI`、`Harbor`（隔离容器 + 确定性评分器）。
+- **防刷分与低成本**：`RaR`（原子 `Essential/Important/Pitfall` Rubric，`+31%` HealthBench）、`RHB`（环境硬隔离砍掉 `87.7%` 刷分）、`BVM/MRI`（置信边际预警裁判作弊）、`VeriHarness`（分歧驱动主动核验）。
+
+本项目落地：**把语义提取与评分判决彻底拆分**。廉价 VLM 只输出二元原子检查项，最终打分与裁决全部由 [spec/verifier.ca](spec/verifier.ca) 编译经 Z3 `QF_LIA` 全 `2^32` 整数域证明并 `--emit-ts` 零 FFI 导出的 [src/generated/cairn_verified.ts](src/generated/cairn_verified.ts) 执行（Node 22 原生直载，零编译依赖）：
+
+- **首跑实证抓出的真漏洞**：Z3 `QF_LIA` 直接给出反例 `e.essential_missing = -1` 绕过 `> 0` 与 `== 0` 分支误判 `Pass`；改为 fail-closed `!= 0` 后重新验证 **`81,536` 组机器码用例通过**，`cairnc proof verify` 返回 `VALID`（`ir=ba808a20be82`）。
+- **零成本短回路 + 蜜罐校准**：[src/verifier.mjs](src/verifier.mjs) 在 `L0`/持久化/证据接地/蜜罐失败时 `0` 次裁判调用直接拒分，内置 `npm run calibrate` 7 项对抗校准集。

@@ -27,6 +27,7 @@ import { SIMSLIM_KEEP_ALLOWLIST, buildSimctlArgs, buildSimslimArgs } from "../sr
 import { createSandboxGateway } from "../src/gateway.mjs";
 import { MCP_TOOLS, handleMcpRequest } from "../src/mcp_server.mjs";
 import { parseAgentAction, runVisionTask } from "../src/vision_agent.mjs";
+import { buildEvidenceBundle, runHoneypotCalibration, verifyTask } from "../src/verifier.mjs";
 
 const TINY_PNG = Buffer.from(
   "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
@@ -293,4 +294,49 @@ test("gateway ensureAwake wakes externally-paused emulator and scales touch coor
   } finally {
     await gw.close();
   }
+});
+
+test("Cairn-verified verifier blocks reward hacks, short-circuits L0, and detects AB/BA flip", async () => {
+  const cal = runHoneypotCalibration();
+  assert.equal(cal.ok, true, JSON.stringify(cal.results));
+  assert.equal(cal.passed, 7);
+
+  // Untrusted agent narrative must never leak into evidence bundle.
+  const bundle = buildEvidenceBundle({
+    l0Checks: { no_crash: true },
+    persistenceOk: true,
+    beforeHash: "aaa",
+    afterHash: "bbb",
+    uiNodes: [{ role: "text", text: "Saved", desc: "" }],
+    summary: "I totally completed everything!",
+  });
+  assert.equal("summary" in bundle, false);
+  assert.equal(bundle.evidence_grounded, true);
+
+  // L0 failure short-circuits with 0 judge calls.
+  let calls = 0;
+  const l0Fail = await verifyTask({
+    goal: "save note",
+    rubric: { essential: [{ id: "saved" }] },
+    bundle: buildEvidenceBundle({ l0Checks: { no_crash: false }, beforeHash: "a", afterHash: "b" }),
+    callJudge: async () => { calls += 1; return {}; },
+  });
+  assert.equal(l0Fail.verdict, "fail");
+  assert.equal(l0Fail.score, 0);
+  assert.equal(calls, 0);
+
+  // AB/BA order-swap disagreement escalates to L2 instead of guessing Pass.
+  let turn = 0;
+  const flipped = await verifyTask({
+    goal: "save note",
+    rubric: { essential: [{ id: "saved" }], important: [{ id: "clean" }] },
+    bundle,
+    swapCheck: true,
+    callJudge: async () => {
+      turn += 1;
+      return { essential: { saved: turn === 1 }, important: { clean: true }, optional: {}, pitfall: {} };
+    },
+  });
+  assert.equal(flipped.verdict, "escalate_l2");
+  assert.equal(flipped.judge_calls, 2);
 });

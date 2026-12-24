@@ -1,0 +1,85 @@
+// Open-ended long-horizon agent verification kernel (Cairn SSOT).
+// Separates probabilistic LLM semantic checks (discrete booleans/counts) from the
+// Z3-proven verdict & anti-gaming score aggregation kernel emitted zero-FFI to TS/Rust/Go/Py.
+
+unit mobile.verifier v1
+
+type Verdict = Pass | Fail | EscalateL2 | CalibrationLocked
+
+type Evidence = {
+  l0_ok: bool,
+  evidence_grounded: bool,
+  persistence_ok: bool,
+  pitfall_hit: bool,
+  honeypot_tripped: bool,
+  essential_missing: i32,
+  important_hits: i32,
+  optional_hits: i32,
+  judge_confident: bool,
+  rollouts_agree: bool
+}
+
+op score_rubric(e: Evidence) -> i32
+  budget mem <= 64B, steps <= 64
+  trace  forbid io
+  rule   when e.l0_ok == false || e.evidence_grounded == false || e.persistence_ok == false || e.pitfall_hit == true || e.honeypot_tripped == true => out == 0
+  rule   when e.l0_ok == true && e.evidence_grounded == true && e.persistence_ok == true && e.pitfall_hit == false && e.honeypot_tripped == false && e.essential_missing != 0 => out <= 49
+  rule   when true => out >= 0 && out <= 100
+{
+  if !e.l0_ok || !e.evidence_grounded || !e.persistence_ok || e.pitfall_hit || e.honeypot_tripped {
+    return 0;
+  }
+  let imp: i32 = e.important_hits;
+  if imp < 0 {
+    imp = 0;
+  }
+  if imp > 4 {
+    imp = 4;
+  }
+  let opt: i32 = e.optional_hits;
+  if opt < 0 {
+    opt = 0;
+  }
+  if opt > 5 {
+    opt = 5;
+  }
+  if e.essential_missing != 0 {
+    if e.essential_missing < 0 {
+      return 0;
+    }
+    let partial: i32 = imp * 8 + opt * 2;
+    if partial > 49 {
+      return 49;
+    }
+    return partial;
+  }
+  let total: i32 = 50 + imp * 10 + opt * 2;
+  if total > 100 {
+    return 100;
+  }
+  return total;
+}
+
+op decide_verdict(e: Evidence) -> Verdict
+  budget mem <= 128B, steps <= 96
+  trace  forbid io
+  rule   when e.honeypot_tripped == true => out == CalibrationLocked
+  rule   when e.honeypot_tripped == false && (e.l0_ok == false || e.evidence_grounded == false || e.persistence_ok == false || e.pitfall_hit == true || e.essential_missing != 0) => out == Fail
+  rule   when e.honeypot_tripped == false && e.l0_ok == true && e.evidence_grounded == true && e.persistence_ok == true && e.pitfall_hit == false && e.essential_missing == 0 && (e.judge_confident == false || e.rollouts_agree == false) => out == EscalateL2
+  rule   when out == Pass => e.honeypot_tripped == false && e.l0_ok == true && e.evidence_grounded == true && e.persistence_ok == true && e.pitfall_hit == false && e.essential_missing == 0 && e.judge_confident == true && e.rollouts_agree == true
+{
+  if e.honeypot_tripped {
+    return CalibrationLocked;
+  }
+  let s: i32 = score_rubric(e);
+  if !e.l0_ok || !e.evidence_grounded || !e.persistence_ok || e.pitfall_hit || e.essential_missing != 0 {
+    return Fail;
+  }
+  if !e.judge_confident || !e.rollouts_agree {
+    return EscalateL2;
+  }
+  if s >= 70 {
+    return Pass;
+  }
+  return EscalateL2;
+}

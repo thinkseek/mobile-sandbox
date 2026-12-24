@@ -18,12 +18,14 @@
     "./android": "./src/driver_android.mjs",
     "./ios": "./src/driver_ios.mjs",
     "./vault": "./src/vault.mjs",
+    "./verifier": "./src/verifier.mjs",
     "./gateway": "./src/gateway.mjs",
     "./mcp": "./src/mcp_server.mjs"
   },
   "scripts": {
     "test": "node --test tests/unit.test.mjs",
     "doctor": "node src/cli.mjs doctor",
+    "calibrate": "node src/cli.mjs calibrate",
     "serve": "node src/cli.mjs serve",
     "mcp": "node src/mcp_server.mjs"
   }

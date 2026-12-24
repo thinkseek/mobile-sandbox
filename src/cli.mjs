@@ -8,6 +8,7 @@ import { probeIosHost } from "./driver_ios.mjs";
 import { dumpAndroidHierarchy, formatElementTable, parseUiHierarchy } from "./hybrid_perception.mjs";
 import { createSandboxGateway } from "./gateway.mjs";
 import { AccountVault } from "./vault.mjs";
+import { runHoneypotCalibration } from "./verifier.mjs";
 import { runVisionTask } from "./vision_agent.mjs";
 
 const argv = process.argv.slice(2);
@@ -87,6 +88,12 @@ async function main() {
         grpc, adbSerial: flag("--serial"),
       }), null, 2));
     } finally { grpc.close(); }
+    return;
+  }
+  if (cmd === "calibrate") {
+    const report = runHoneypotCalibration();
+    console.log(JSON.stringify(report, null, 2));
+    if (!report.ok) process.exit(1);
     return;
   }
   if (cmd === "vault") {
