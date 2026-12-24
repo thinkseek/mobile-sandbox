@@ -1,0 +1,30 @@
+{
+  "name": "@thinkseek/mobile-sandbox",
+  "version": "0.1.0",
+  "description": "High-performance Android & iOS vision-agent sandbox with HTTP/2 gRPC capture, CoW snapshots, hybrid UI perception, test-account vault, and stdio MCP server.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "mobile-sandbox": "./src/cli.mjs",
+    "mobile-sandbox-mcp": "./src/mcp_server.mjs"
+  },
+  "exports": {
+    "./grpc": "./src/grpc_client.mjs",
+    "./perception": "./src/hybrid_perception.mjs",
+    "./agent": "./src/vision_agent.mjs",
+    "./android": "./src/driver_android.mjs",
+    "./ios": "./src/driver_ios.mjs",
+    "./vault": "./src/vault.mjs",
+    "./gateway": "./src/gateway.mjs",
+    "./mcp": "./src/mcp_server.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/unit.test.mjs",
+    "doctor": "node src/cli.mjs doctor",
+    "serve": "node src/cli.mjs serve",
+    "mcp": "node src/mcp_server.mjs"
+  }
+}

@@ -1,0 +1,86 @@
+// 0600 local test-account credential vault.
+// Keeps real test-account credentials outside Git/Docker images and redacts secrets in logs.
+
+import fs from "node:fs";
+import path from "node:path";
+
+const SECRET_RE = /(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{12,}|(password|passwd|token|secret|otp|api_key)\s*[=:]\s*["']?[^\s"',;]{4,})/gi;
+
+export function redactSecrets(input) {
+  return String(input ?? "").replace(SECRET_RE, (m, _g1, key) =>
+    key ? `${key}=[REDACTED]` : m.startsWith("Bearer") ? "Bearer [REDACTED]" : "[REDACTED]"
+  );
+}
+
+export class AccountVault {
+  constructor(filePath) {
+    this.filePath = path.resolve(filePath);
+    this.entries = Object.create(null);
+    this.load();
+  }
+
+  load() {
+    try {
+      const st = fs.statSync(this.filePath);
+      if ((st.mode & 0o077) !== 0) {
+        try { fs.chmodSync(this.filePath, 0o600); } catch {}
+      }
+      const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
+      this.entries = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? Object.assign(Object.create(null), parsed)
+        : Object.create(null);
+    } catch {
+      this.entries = Object.create(null);
+    }
+    return this;
+  }
+
+  save() {
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
+    const tmp = `${this.filePath}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(this.entries, null, 2) + "\n", { mode: 0o600 });
+    fs.renameSync(tmp, this.filePath);
+    try { fs.chmodSync(this.filePath, 0o600); } catch {}
+  }
+
+  set(id, { app = "", username = "", password = "", phone = "", email = "", snapshot = "", notes = "" } = {}) {
+    const cleanId = String(id || "").trim();
+    if (!/^[a-zA-Z0-9._-]{1,48}$/.test(cleanId)) throw new Error("invalid vault account id");
+    this.entries[cleanId] = {
+      app: String(app), username: String(username), password: String(password),
+      phone: String(phone), email: String(email), snapshot: String(snapshot),
+      notes: String(notes), updated_at: new Date().toISOString(),
+    };
+    this.save();
+    return this.summary(cleanId);
+  }
+
+  get(id) {
+    return Object.hasOwn(this.entries, id) ? { ...this.entries[id] } : null;
+  }
+
+  delete(id) {
+    const ok = Object.hasOwn(this.entries, id);
+    if (ok) { delete this.entries[id]; this.save(); }
+    return ok;
+  }
+
+  summary(id) {
+    const e = this.get(id);
+    if (!e) return null;
+    return {
+      id,
+      app: e.app,
+      username: e.username,
+      phone: e.phone ? `${e.phone.slice(0, 3)}****${e.phone.slice(-2)}` : "",
+      email: e.email,
+      has_password: Boolean(e.password),
+      snapshot: e.snapshot,
+      updated_at: e.updated_at,
+    };
+  }
+
+  list() {
+    return Object.keys(this.entries).sort().map((id) => this.summary(id));
+  }
+}

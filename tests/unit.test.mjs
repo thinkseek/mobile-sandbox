@@ -1,0 +1,254 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  GrpcFrameDecoder,
+  decodeImageResponse,
+  decodeSnapshotList,
+  decodeSnapshotPackage,
+  encodeFieldBytes,
+  encodeFieldString,
+  encodeFieldVarint,
+  encodeImageFormat,
+  encodeTouchEvent,
+  frameGrpcMessage,
+  parseProtoFields,
+} from "../src/grpc_client.mjs";
+import {
+  FrameChangeTracker,
+  formatElementTable,
+  parseUiHierarchy,
+} from "../src/hybrid_perception.mjs";
+import { AccountVault, redactSecrets } from "../src/vault.mjs";
+import { applyPersona, injectSms, probeDeviceCapabilities, readSmsInbox } from "../src/driver_android.mjs";
+import { SIMSLIM_KEEP_ALLOWLIST, buildSimctlArgs, buildSimslimArgs } from "../src/driver_ios.mjs";
+import { createSandboxGateway } from "../src/gateway.mjs";
+import { MCP_TOOLS, handleMcpRequest } from "../src/mcp_server.mjs";
+import { parseAgentAction, runVisionTask } from "../src/vision_agent.mjs";
+
+const TINY_PNG = Buffer.from(
+  "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
+  "hex",
+);
+
+const SAMPLE_XML = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]" clickable="false">
+    <node index="1" text="设置" content-desc="" resource-id="com.android:id/title" class="android.widget.TextView" bounds="[100,200][500,320]" clickable="true" />
+    <node index="2" text="" content-desc="搜索 &amp; 发现" resource-id="com.app:id/search_btn" class="android.widget.EditText" bounds="[80,400][1000,520]" clickable="true" />
+    <node index="3" text="" content-desc="" resource-id="" class="android.view.View" bounds="[0,0][10,10]" clickable="false" />
+  </node>
+</hierarchy>`;
+
+test("protobuf/gRPC framing round-trips image, touch, and snapshot messages", () => {
+  const fmt = encodeImageFormat({ format: 2, width: 540, height: 960 });
+  const dec = new GrpcFrameDecoder();
+  const framed = frameGrpcMessage(fmt);
+  const msgs = [...dec.push(framed.subarray(0, 3)), ...dec.push(framed.subarray(3))];
+  assert.equal(msgs.length, 1);
+  assert.deepEqual(msgs[0], fmt);
+
+  const imgMsg = Buffer.concat([encodeFieldBytes(4, TINY_PNG), encodeFieldVarint(5, 7)]);
+  assert.deepEqual(decodeImageResponse(imgMsg), { image: TINY_PNG, seq: 7 });
+
+  const touch = parseProtoFields(encodeTouchEvent([{ x: 100, y: 200, identifier: 1, pressure: 512 }]));
+  assert.equal(touch.length, 1);
+
+  assert.deepEqual(
+    decodeSnapshotPackage(Buffer.concat([encodeFieldString(1, "ready"), encodeFieldVarint(3, 1)])),
+    { snapshot_id: "ready", success: true, err: "" },
+  );
+  const listMsg = encodeFieldBytes(1, Buffer.concat([encodeFieldString(1, "ready"), encodeFieldVarint(3, 2), encodeFieldVarint(4, 1024)]));
+  assert.deepEqual(decodeSnapshotList(listMsg), [{ id: "ready", status: "loaded", size_bytes: 1024 }]);
+});
+
+test("hybrid UI hierarchy parser scales coordinates, decodes XML, and tracks frame hashes", () => {
+  const nodes = parseUiHierarchy(SAMPLE_XML, {
+    sourceWidth: 1080, sourceHeight: 1920, targetWidth: 540, targetHeight: 960,
+  });
+  assert.equal(nodes.length, 2);
+  assert.equal(nodes[0].id, 1);
+  assert.equal(nodes[0].text, "设置");
+  assert.equal(nodes[0].cx, 150);
+  assert.equal(nodes[0].cy, 130);
+  assert.equal(nodes[1].role, "input");
+  assert.equal(nodes[1].desc, "搜索 & 发现");
+
+  const table = formatElementTable(nodes);
+  assert.match(table, /\[1\] button "设置" @\(150,130\)/);
+  assert.match(table, /\[2\] input "搜索 & 发现"/);
+
+  const tracker = new FrameChangeTracker();
+  assert.equal(tracker.check(Buffer.from("a")).changed, true);
+  assert.equal(tracker.check(Buffer.from("a")).changed, false);
+  assert.equal(tracker.check(Buffer.from("b")).changed, true);
+});
+
+test("AccountVault enforces 0600 permissions and redacts secrets", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-vault-"));
+  const file = path.join(dir, "vault.json");
+  try {
+    const v = new AccountVault(file);
+    const s = v.set("acct_1", { app: "demo", username: "tester", password: "super-secret-value", phone: "13800138000", snapshot: "logged_in" });
+    assert.equal(s.has_password, true);
+    assert.equal(s.phone, "138****00");
+    assert.equal("password" in s, false);
+    const mode = fs.statSync(file).mode & 0o777;
+    assert.equal(mode, 0o600);
+    assert.equal(v.get("acct_1").password, "super-secret-value");
+    assert.equal(v.delete("acct_1"), true);
+    assert.equal(v.list().length, 0);
+
+    const redacted = redactSecrets("Authorization: Bearer abcdefghij12345 password=mysecret");
+    assert.doesNotMatch(redacted, /abcdefghij12345|mysecret/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("vision_agent grounds element_id coordinates and enforces need_human safety gate", async () => {
+  const elems = parseUiHierarchy(SAMPLE_XML, { sourceWidth: 1080, sourceHeight: 1920, targetWidth: 360, targetHeight: 640 });
+  const grounded = parseAgentAction('{"thought":"open settings","action":"tap","element_id":1}', { width: 360, height: 640, elements: elems });
+  assert.equal(grounded.x, 100);
+  assert.equal(grounded.y, 87);
+
+  const blocked = parseAgentAction('{"thought":"bypass captcha slider","action":"tap","x":50,"y":50}', { width: 360, height: 640 });
+  assert.equal(blocked.action, "need_human");
+
+  const taps = [];
+  let turn = 0;
+  const fakeGrpc = {
+    width: 540, height: 960,
+    async getScreenshot() { return TINY_PNG; },
+    async tap(x, y) { taps.push([x, y]); },
+  };
+  const fakeFetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    assert.match(body.messages[1].content[0].text, /UI Nodes \(2\)/);
+    turn += 1;
+    const content = turn === 1
+      ? '{"thought":"tap settings","label":"Open settings","action":"tap","element_id":1}'
+      : '{"thought":"done","label":"Done","action":"done","summary":"Settings opened"}';
+    return new Response(JSON.stringify({ choices: [{ message: { content } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), { status: 200 });
+  };
+  const res = await runVisionTask({
+    goal: "open settings", perception: "hybrid", grpc: fakeGrpc, settleMs: 0,
+    fetchImpl: fakeFetch, dumpHierarchy: async () => SAMPLE_XML,
+  });
+  assert.equal(res.status, "done");
+  assert.equal(res.effective_perception, "hybrid");
+  assert.equal(taps.length, 1);
+  assert.deepEqual(taps[0], [150, 131]);
+
+  // Verify slow/empty UIAutomator dump circuit-breaks to vision mode on step 1.
+  let dumpCalls = 0;
+  let fallbackDone = false;
+  const fallbackRes = await runVisionTask({
+    goal: "check screen", perception: "hybrid", maxSteps: 2, grpc: fakeGrpc, settleMs: 0,
+    dumpHierarchy: async () => { dumpCalls += 1; return ""; },
+    fetchImpl: async () => {
+      const content = dumpCalls === 1 && !fallbackDone
+        ? (fallbackDone = true, '{"thought":"wait","label":"Wait","action":"wait","ms":100}')
+        : '{"thought":"done","label":"Done","action":"done","summary":"ok"}';
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200 });
+    },
+  });
+  assert.equal(fallbackRes.effective_perception, "vision");
+  assert.equal(dumpCalls, 1);
+});
+
+test("android driver handles SMS OTP inject/inbox, persona, and capabilities", async () => {
+  const calls = [];
+  const fakeAdb = async (args) => {
+    calls.push(args);
+    if (args[1] === "content") return { stdout: "Row: 0 address=10690001, body=Code 482910 expires soon, date=1700000000000\n", stderr: "" };
+    if (args[1] === "getprop") {
+      const m = { "ro.build.version.release": "14", "ro.build.version.sdk": "34", "ro.product.cpu.abilist": "x86_64,arm64-v8a", "ro.dalvik.vm.native.bridge": "libndk_translation.so", "ro.product.model": "Pixel" };
+      return { stdout: m[args[2]] || "", stderr: "" };
+    }
+    return { stdout: "OK\n", stderr: "" };
+  };
+  const sent = await injectSms({ sender: "10690001", message: "Your OTP is 482910", execAdb: fakeAdb });
+  assert.equal(sent.ok, true);
+  await assert.rejects(() => injectSms({ sender: "bad!", message: "hi", execAdb: fakeAdb }));
+  const inbox = await readSmsInbox({ limit: 5, execAdb: fakeAdb });
+  assert.equal(inbox[0].address, "10690001");
+  assert.match(inbox[0].body, /482910/);
+
+  const persona = await applyPersona({ timezone: "Asia/Shanghai", locale: "zh-CN", lat: 31.23, lon: 121.47, execAdb: fakeAdb });
+  assert.equal(persona.applied.timezone, "Asia/Shanghai");
+  assert.deepEqual(persona.applied.gps, { lat: 31.23, lon: 121.47 });
+
+  const caps = await probeDeviceCapabilities({ execAdb: fakeAdb });
+  assert.equal(caps.arm64_capable, true);
+  assert.equal(caps.sdk, 34);
+});
+
+test("ios driver builds safe simctl and simslim keep-allowlist arguments", () => {
+  const args = buildSimslimArgs("11111111-2222-3333-4444-555555555555", { dryRun: true });
+  assert.ok(args.includes("--dry-run"));
+  for (const label of SIMSLIM_KEEP_ALLOWLIST) {
+    assert.ok(args.includes(label), `missing keep label ${label}`);
+  }
+  assert.throws(() => buildSimslimArgs("bad;rm -rf /"));
+  assert.deepEqual(buildSimctlArgs("screenshot", "booted", ["out.png"]), ["simctl", "io", "booted", "screenshot", "out.png"]);
+});
+
+test("gateway enforces security guards, APK jail, SMS/hierarchy/persona, and MCP server round-trips", async () => {
+  const apkDir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-apk-"));
+  const validApk = path.join(apkDir, "demo.apk");
+  fs.writeFileSync(validApk, "fake-apk");
+  const fakeGrpc = {
+    width: 540, height: 960,
+    async getVmState() { return { code: 1, state: "RUNNING" }; },
+    async setVmState(s) { return { code: s === "PAUSED" ? 3 : 1, state: s }; },
+    async getScreenshot() { return TINY_PNG; },
+    async tap() {}, async swipe() {}, async touchDown() {}, async touchMove() {}, async touchUp() {},
+    async sendKey() {}, async typeText() {}, async listSnapshots() { return [{ id: "ready", status: "loaded", size_bytes: 128 }]; },
+    async saveSnapshot(n) { return { snapshot_id: n, success: true, err: "" }; },
+    async loadSnapshot(n) { return { snapshot_id: n, success: true, err: "" }; },
+    close() {},
+  };
+  const fakeAdb = async (args) => args[1] === "content"
+    ? { stdout: "Row: 0 address=10086, body=OTP 123456, date=1\n", stderr: "" }
+    : { stdout: "Success\n", stderr: "" };
+  const gw = createSandboxGateway({
+    host: "127.0.0.1", port: 0, token: "tok-xyz", apkDir, idlePauseMs: 0,
+    fleet: [{ id: "u1", avd: "sandbox_u1", width: 540, height: 960, grpcClient: fakeGrpc }],
+    execAdb: fakeAdb, dumpHierarchy: async () => SAMPLE_XML,
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  const auth = { "X-Sandbox-Token": "tok-xyz", "Content-Type": "application/json" };
+
+  try {
+    assert.equal((await fetch(`${base}/health`)).status, 200);
+    assert.equal((await fetch(`${base}/fleet`)).status, 401);
+    assert.equal((await fetch(`${base}/fleet`, { headers: { ...auth, Origin: "https://evil.example" } })).status, 403);
+    assert.equal((await fetch(`${base}/touch`, { method: "POST", headers: { ...auth, "Content-Type": "text/plain" }, body: '{"action":"tap"}' })).status, 415);
+    assert.equal((await fetch(`${base}/apk/install`, { method: "POST", headers: auth, body: JSON.stringify({ path: "../../etc/evil.apk" }) })).status, 404);
+
+    const h = await (await fetch(`${base}/hierarchy`, { headers: auth })).json();
+    assert.equal(h.count, 2);
+
+    const sms = await (await fetch(`${base}/sms/send`, { method: "POST", headers: auth, body: JSON.stringify({ sender: "10086", message: "OTP 123456" }) })).json();
+    assert.equal(sms.ok, true);
+
+    // MCP JSON-RPC 2.0 round-trip
+    const init = await handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "initialize" }, { gatewayUrl: base, token: "tok-xyz" });
+    assert.equal(init.result.serverInfo.name, "mobile-sandbox-mcp");
+    const tools = await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, { gatewayUrl: base, token: "tok-xyz" });
+    assert.equal(tools.result.tools.length, MCP_TOOLS.length);
+    const shot = await handleMcpRequest({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "mobile_screenshot", arguments: {} } }, { gatewayUrl: base, token: "tok-xyz" });
+    assert.equal(shot.result.isError, false);
+    assert.equal(shot.result.content[0].type, "image");
+    assert.equal(shot.result.content[1].type, "text");
+    const inbox = await handleMcpRequest({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "mobile_sms_inbox", arguments: { limit: 3 } } }, { gatewayUrl: base, token: "tok-xyz" });
+    assert.match(inbox.result.content[0].text, /123456/);
+  } finally {
+    await gw.close();
+    fs.rmSync(apkDir, { recursive: true, force: true });
+  }
+});

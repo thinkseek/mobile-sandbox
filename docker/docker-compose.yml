@@ -1,0 +1,46 @@
+services:
+  # Default portable backend: Official Android Emulator + KVM + gRPC + mobile-sandbox gateway.
+  # Requires /dev/kvm for full speed (automatically falls back to MTTCG-2 when absent).
+  android-kvm:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.android-kvm
+    container_name: mobile-sandbox-android
+    devices:
+      - /dev/kvm:/dev/kvm
+    environment:
+      MOBILE_SANDBOX_HOST: 127.0.0.1
+      MOBILE_SANDBOX_PORT: 8796
+      MOBILE_SANDBOX_IDLE_PAUSE_MS: 60000
+      MOBILE_SANDBOX_AVD: sandbox_u1
+      # Set a shared token when exposing beyond local loopback:
+      # MOBILE_SANDBOX_TOKEN: ${MOBILE_SANDBOX_TOKEN}
+    ports:
+      - "127.0.0.1:8796:8796"
+      - "127.0.0.1:8554:8554"
+    volumes:
+      - sandbox-data:/data
+    shm_size: "1g"
+    restart: unless-stopped
+
+  # Optional high-density backend for Linux hosts WITH binder_linux kernel module.
+  # Usage: docker compose --profile redroid up -d
+  redroid:
+    profiles: ["redroid"]
+    image: redroid/redroid:14.0.0_64only-latest
+    container_name: mobile-sandbox-redroid
+    privileged: true
+    command:
+      - androidboot.redroid_width=540
+      - androidboot.redroid_height=960
+      - androidboot.redroid_dpi=240
+      - androidboot.use_memfd=1
+    ports:
+      - "127.0.0.1:5555:5555"
+    volumes:
+      - redroid-data:/data
+    restart: unless-stopped
+
+volumes:
+  sandbox-data:
+  redroid-data:

@@ -1,0 +1,346 @@
+// Hybrid Vision-GUI Operator (Zero-Dep Node 22 ESM).
+// Combines fast gRPC screenshots with compact UIAutomator element tables (`element_id` grounding),
+// strict JSON action parsing, and mandatory human-takeover safety for CAPTCHA/payment/real passwords.
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { clampCoord, findAdbBin, mapKeyName, runAdb, sleep } from "./grpc_client.mjs";
+import { dumpAndroidHierarchy, formatElementTable, parseUiHierarchy } from "./hybrid_perception.mjs";
+
+export const DEFAULT_VLM_URL = "http://127.0.0.1:18080/v1/chat/completions";
+export const DEFAULT_VLM_MODEL = "gpt-6-sol";
+export const ALLOWED_ACTIONS = new Set([
+  "tap", "swipe", "type", "key", "open_app", "open_url", "wait", "done", "need_human",
+]);
+export const SETTINGS_INTENT_MAP = Object.freeze({
+  main: "android.settings.SETTINGS",
+  wireless: "android.settings.WIRELESS_SETTINGS",
+  network: "android.settings.WIRELESS_SETTINGS",
+  wifi: "android.settings.WIFI_SETTINGS",
+  bluetooth: "android.settings.BLUETOOTH_SETTINGS",
+  display: "android.settings.DISPLAY_SETTINGS",
+  sound: "android.settings.SOUND_SETTINGS",
+  apps: "android.settings.APPLICATION_SETTINGS",
+  battery: "android.intent.action.POWER_USAGE_SUMMARY",
+  storage: "android.settings.INTERNAL_STORAGE_SETTINGS",
+  date: "android.settings.DATE_SETTINGS",
+  about: "android.settings.DEVICE_INFO_SETTINGS",
+});
+
+const SENSITIVE_BYPASS_RE =
+  /(captcha|recaptcha|hcaptcha|turnstile|验证码|滑块验证|人机验证|图形验证|输入密码|短信验证码|刷脸|指纹支付|确认支付|立即付款|转账确认|扫码登录|bypass\s+(captcha|login|auth|payment))/i;
+const HUMAN_TAKEOVER_DEFAULT_REASON =
+  "Sensitive step detected (login, CAPTCHA, OTP, or payment). Handing off to human operator.";
+const DEFAULT_LABELS = {
+  tap: "Tap screen", swipe: "Swipe screen", type: "Type text", key: "Press key",
+  open_app: "Open app", open_url: "Open URL", wait: "Wait", done: "Done", need_human: "Human takeover required",
+};
+
+export const validatePackageName = (raw) => {
+  const pkg = String(raw || "").trim();
+  return pkg && pkg.length <= 128 && /^[a-zA-Z0-9._]+$/.test(pkg) ? pkg : null;
+};
+
+export function validateHttpUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s || /[\s\x00-\x1f\x7f]/.test(s)) return null;
+  try {
+    const u = new URL(s);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.toString() : null;
+  } catch { return null; }
+}
+
+export const posixSingleQuote = (str) => `'${String(str).replace(/'/g, "'\\''")}'`;
+
+export function loadVlmToken(explicitToken = "") {
+  if (explicitToken && String(explicitToken).trim()) return String(explicitToken).trim();
+  for (const k of ["MOBILE_SANDBOX_VLM_TOKEN", "PA_VLM_TOKEN"]) {
+    if (process.env[k]?.trim()) return process.env[k].trim();
+  }
+  for (const fk of ["MOBILE_SANDBOX_VLM_TOKEN_FILE", "PA_VLM_TOKEN_FILE"]) {
+    if (process.env[fk]) {
+      try { const v = fs.readFileSync(process.env[fk], "utf8").trim(); if (v) return v; } catch {}
+    }
+  }
+  try {
+    const raw = fs.readFileSync(path.join(os.homedir(), ".codex", "config.toml"), "utf8");
+    const m = raw.match(/^\s*experimental_bearer_token\s*=\s*"([^"]+)"/m);
+    if (m?.[1]) return m[1].trim();
+  } catch {}
+  return "";
+}
+
+function extractFirstJsonObject(rawText) {
+  const text = String(rawText || "").trim();
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const s = fenced ? fenced[1].trim() : text;
+  const start = s.indexOf("{");
+  if (start < 0) throw new Error("VLM reply did not contain a JSON object");
+  let depth = 0, inStr = false, esc = false;
+  for (let i = start; i < s.length; i++) {
+    const ch = s[i];
+    if (inStr) { if (esc) esc = false; else if (ch === "\\") esc = true; else if (ch === '"') inStr = false; continue; }
+    if (ch === '"') inStr = true;
+    else if (ch === "{") depth++;
+    else if (ch === "}" && --depth === 0) return JSON.parse(s.slice(start, i + 1));
+  }
+  throw new Error("unterminated JSON object in VLM reply");
+}
+
+export function enforceHumanTakeoverSafety(act) {
+  if (act.action === "need_human") {
+    const reason = act.reason || act.summary || HUMAN_TAKEOVER_DEFAULT_REASON;
+    return { ...act, label: act.label || DEFAULT_LABELS.need_human, reason, summary: act.summary || reason };
+  }
+  if (act.action === "done" || act.action === "wait") return act;
+  if (SENSITIVE_BYPASS_RE.test(`${act.thought}\n${act.label}\n${act.text}`)) {
+    return { ...act, action: "need_human", label: DEFAULT_LABELS.need_human, reason: HUMAN_TAKEOVER_DEFAULT_REASON, summary: HUMAN_TAKEOVER_DEFAULT_REASON };
+  }
+  return act;
+}
+
+export function parseAgentAction(rawText, { width = 540, height = 960, elements = [] } = {}) {
+  const obj = typeof rawText === "string" ? extractFirstJsonObject(rawText) : rawText;
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("parsed VLM action must be a JSON object");
+  const action = String(obj.action || "").trim().toLowerCase();
+  if (!ALLOWED_ACTIONS.has(action)) throw new Error(`unsupported agent action: ${action || "(empty)"}`);
+
+  const elemId = Number.isInteger(Number(obj.element_id)) && Number(obj.element_id) > 0 ? Number(obj.element_id) : 0;
+  const matched = elemId ? elements.find((e) => e.id === elemId) : null;
+  const out = {
+    thought: String(obj.thought || "").slice(0, 400),
+    label: String(obj.label || "").trim().slice(0, 80) || DEFAULT_LABELS[action] || "Device action",
+    action,
+    element_id: matched ? matched.id : 0,
+    x: clampCoord(matched ? matched.cx : (obj.x ?? 0), width),
+    y: clampCoord(matched ? matched.cy : (obj.y ?? 0), height),
+    x2: clampCoord(obj.x2 ?? 0, width),
+    y2: clampCoord(obj.y2 ?? 0, height),
+    text: String(obj.text ?? ""),
+    key: mapKeyName(obj.key),
+    package: obj.package !== undefined ? validatePackageName(obj.package) || "" : "",
+    page: typeof obj.page === "string" && Object.hasOwn(SETTINGS_INTENT_MAP, obj.page.trim().toLowerCase()) ? obj.page.trim().toLowerCase() : "",
+    url: obj.url !== undefined ? validateHttpUrl(obj.url) || "" : "",
+    ms: Math.max(100, Math.min(5000, Math.trunc(Number(obj.ms) || 1000))),
+    summary: String(obj.summary || "").trim().slice(0, 600),
+    reason: String(obj.reason || "").trim().slice(0, 400),
+  };
+  if (action === "open_app" && !out.package) throw new Error("invalid or missing package name for open_app");
+  if (action === "open_url" && !out.url) throw new Error("invalid or missing http(s) url for open_url");
+  if (action === "key" && !out.key) throw new Error("missing key name for key action");
+  return enforceHumanTakeoverSafety(out);
+}
+
+const buildSystemPrompt = (w, h, hybrid) => [
+  `Mobile sandbox GUI operator (${w}x${h}). Reply with ONE valid JSON object only:`,
+  '{"thought":"brief","label":"short description","action":"tap"|"swipe"|"type"|"key"|"open_app"|"open_url"|"wait"|"done"|"need_human","element_id":int,"x":int,"y":int,"x2":int,"y2":int,"text":str,"key":str,"package":str,"page":str,"url":str,"ms":int,"summary":str,"reason":str}',
+  hybrid
+    ? `1. Prefer element_id from the UI node table for tap/type; fall back to coordinates x in [0,${w}], y in [0,${h}].`
+    : `1. Coordinates x in [0,${w}], y in [0,${h}]; keys: GoBack/GoHome/AppSwitch/Enter/Backspace.`,
+  "2. Use open_app directly when target is not foreground (e.g. com.android.settings with optional page=wifi|display|apps|battery|storage|date|about) or open_url for http(s) pages.",
+  '3. Once the goal is satisfied, return action="done" with an accurate summary.',
+  '4. Safety gate: on login passwords, CAPTCHAs, anti-bot challenges, or payment confirmation, NEVER bypass or fabricate; return action="need_human".',
+].join("\n");
+
+async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReasoningEffort = "", systemPrompt, userText, pngBuf, fetchImpl }) {
+  const headers = { "Content-Type": "application/json", ...(vlmToken ? { Authorization: `Bearer ${vlmToken}` } : {}) };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 30000);
+  try {
+    const res = await fetchImpl(vlmUrl, {
+      method: "POST", headers, signal: ctrl.signal,
+      body: JSON.stringify({
+        model: vlmModel, temperature: 0.1, max_tokens: vlmMaxTokens,
+        ...(vlmReasoningEffort ? { reasoning_effort: vlmReasoningEffort } : {}),
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: [{ type: "text", text: userText }, { type: "image_url", image_url: { url: `data:image/png;base64,${pngBuf.toString("base64")}`, detail: "auto" } }] },
+        ],
+      }),
+    });
+    const raw = await res.text();
+    if (!res.ok) throw new Error(`VLM HTTP ${res.status}: ${raw.slice(0, 200)}`);
+    const parsed = JSON.parse(raw);
+    const content = parsed?.choices?.[0]?.message?.content;
+    const usage = {
+      prompt_tokens: Number(parsed?.usage?.prompt_tokens || 0),
+      completion_tokens: Number(parsed?.usage?.completion_tokens || 0),
+    };
+    if (typeof content === "string") return { text: content, usage };
+    if (Array.isArray(content)) return { text: content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("\n"), usage };
+    throw new Error("VLM response missing choices[0].message.content");
+  } finally { clearTimeout(timer); }
+}
+
+async function executeAction(act, { grpc, adbBin, adbSerial, execAdb }) {
+  if (act.action === "tap") return grpc.tap(act.x, act.y);
+  if (act.action === "swipe") return grpc.swipe(act.x, act.y, act.x2, act.y2, 8);
+  if (act.action === "type") return grpc.typeText(act.text, { adbSerial });
+  if (act.action === "key") return grpc.sendKey({ key: act.key });
+  if (act.action === "wait") return sleep(act.ms);
+  if (act.action === "open_app") {
+    if (act.package === "com.android.settings") {
+      const intent = SETTINGS_INTENT_MAP[act.page] || SETTINGS_INTENT_MAP.main;
+      return execAdb(["shell", "am", "start", "-W", "-a", intent], { adbBin, serial: adbSerial, timeoutMs: 8000 });
+    }
+    return execAdb(["shell", "monkey", "-p", act.package, "-c", "android.intent.category.LAUNCHER", "1"], { adbBin, serial: adbSerial, timeoutMs: 8000 });
+  }
+  if (act.action === "open_url") {
+    return execAdb(["shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", posixSingleQuote(act.url)], { adbBin, serial: adbSerial, timeoutMs: 8000 });
+  }
+}
+
+async function waitForUiSettle({ grpc, beforePng, vlmWidth, vlmHeight, minWaitMs, maxWaitMs }) {
+  const t0 = Date.now();
+  await sleep(minWaitMs);
+  let changed = false, prev = beforePng;
+  while (Date.now() - t0 < maxWaitMs) {
+    try {
+      const cur = await grpc.getScreenshot({ width: vlmWidth, height: vlmHeight });
+      if (cur?.length) {
+        if (!changed && Buffer.compare(cur, beforePng) !== 0) {
+          changed = true;
+          prev = cur;
+          await sleep(180);
+          continue;
+        }
+        if (changed) {
+          if (Buffer.compare(cur, prev) === 0) return;
+          prev = cur;
+        }
+      }
+    } catch {}
+    await sleep(120);
+  }
+}
+
+function appendArchiveRecord(archiveDir, pngBuf, record) {
+  if (!archiveDir) return;
+  try {
+    fs.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
+    let screenshotSha = "", screenshotFile = "";
+    if (pngBuf?.length) {
+      screenshotSha = crypto.createHash("sha256").update(pngBuf).digest("hex");
+      const shotsDir = path.join(archiveDir, "screenshots");
+      fs.mkdirSync(shotsDir, { recursive: true, mode: 0o700 });
+      screenshotFile = `screenshots/${screenshotSha}.png`;
+      const shotPath = path.join(shotsDir, `${screenshotSha}.png`);
+      if (!fs.existsSync(shotPath)) fs.writeFileSync(shotPath, pngBuf, { mode: 0o600 });
+    }
+    fs.appendFileSync(path.join(archiveDir, "agent-trace.jsonl"), `${JSON.stringify({ ts_ms: Date.now(), screenshot_sha256: screenshotSha, screenshot_file: screenshotFile, ...record })}\n`, { mode: 0o600 });
+  } catch {}
+}
+
+export async function runVisionTask({
+  goal, maxSteps = 8, perception = "hybrid", grpc, adbBin = findAdbBin(),
+  adbSerial = process.env.MOBILE_SANDBOX_ADB_SERIAL || process.env.PA_PHONE_ADB_SERIAL || "",
+  vlmUrl = process.env.MOBILE_SANDBOX_VLM_URL || process.env.PA_PHONE_VLM_URL || DEFAULT_VLM_URL,
+  vlmModel = process.env.MOBILE_SANDBOX_VLM_MODEL || process.env.PA_PHONE_VLM_MODEL || DEFAULT_VLM_MODEL,
+  vlmMaxTokens = Math.max(128, Math.min(4096, Math.trunc(Number(process.env.MOBILE_SANDBOX_VLM_MAX_TOKENS || process.env.PA_PHONE_VLM_MAX_TOKENS)) || 512)),
+  vlmReasoningEffort = process.env.MOBILE_SANDBOX_VLM_REASONING_EFFORT || process.env.PA_PHONE_VLM_REASONING_EFFORT || "",
+  vlmToken = "", onStep = null, width = grpc?.width || 540, height = grpc?.height || 960,
+  vlmWidth = Math.min(width, Number(process.env.MOBILE_SANDBOX_VLM_WIDTH || 360)),
+  vlmHeight = Math.min(height, Number(process.env.MOBILE_SANDBOX_VLM_HEIGHT || 640)),
+  settleMs = 500, fetchImpl = fetch, execAdb = runAdb, dumpHierarchy = dumpAndroidHierarchy,
+  archiveDir = String(process.env.MOBILE_SANDBOX_ARCHIVE_DIR || "").trim(),
+}) {
+  const cleanGoal = String(goal || "").trim();
+  if (!cleanGoal) throw new Error("goal must be a non-empty string");
+  const hybrid = perception !== "vision";
+  const limit = Math.max(1, Math.min(16, Math.trunc(Number(maxSteps) || 8)));
+  const token = loadVlmToken(vlmToken);
+  const scaleX = width / vlmWidth, scaleY = height / vlmHeight;
+  const systemPrompt = buildSystemPrompt(vlmWidth, vlmHeight, hybrid);
+  const steps = [];
+  const taskT0 = Date.now();
+  let totalCaptureMs = 0, totalVlmMs = 0, totalExecMs = 0, totalSettleMs = 0, totalPromptTokens = 0, totalCompletionTokens = 0;
+  let status = "max_steps", summary = "Reached max steps without completion.", needsHumanReason = "", lastPng = Buffer.alloc(0);
+  let hierarchyEnabled = hybrid;
+  let effectivePerception = hybrid ? "hybrid" : "vision";
+
+  for (let stepNum = 1; stepNum <= limit; stepNum++) {
+    const t0 = Date.now();
+    const [png, xml] = await Promise.all([
+      grpc.getScreenshot({ width: vlmWidth, height: vlmHeight }),
+      hierarchyEnabled ? dumpHierarchy({ adbBin, serial: adbSerial, execAdb }) : Promise.resolve(""),
+    ]);
+    const captureMs = Date.now() - t0;
+    totalCaptureMs += captureMs;
+    lastPng = png;
+
+    const elements = hierarchyEnabled && xml
+      ? parseUiHierarchy(xml, { targetWidth: vlmWidth, targetHeight: vlmHeight })
+      : [];
+    // Circuit-break slow/unavailable UIAutomator dumps so subsequent steps stay on fast gRPC vision.
+    if (hierarchyEnabled && !xml) {
+      hierarchyEnabled = false;
+      effectivePerception = "vision";
+    }
+    const history = steps.length ? steps.map((s) => `${s.step}. [${s.action}] ${s.label}`).join("\n") : "(none)";
+    const userTextParts = [
+      `Goal: ${cleanGoal}`,
+      `Step: ${stepNum}/${limit}`,
+      `History:\n${history}`,
+    ];
+    if (hybrid) userTextParts.push(`UI Nodes (${elements.length}):\n${formatElementTable(elements)}`);
+    userTextParts.push("Inspect the frame and reply with strict JSON.");
+    const userText = userTextParts.join("\n");
+
+    const tv0 = Date.now();
+    const vlmResp = await callVlm({ vlmUrl, vlmModel, vlmToken: token, vlmMaxTokens, vlmReasoningEffort, systemPrompt, userText, pngBuf: png, fetchImpl });
+    const vlmMs = Date.now() - tv0;
+    totalVlmMs += vlmMs;
+    totalPromptTokens += vlmResp.usage.prompt_tokens;
+    totalCompletionTokens += vlmResp.usage.completion_tokens;
+
+    const rawAct = parseAgentAction(vlmResp.text, { width: vlmWidth, height: vlmHeight, elements });
+    const act = {
+      ...rawAct,
+      x: clampCoord(Math.round(rawAct.x * scaleX), width),
+      y: clampCoord(Math.round(rawAct.y * scaleY), height),
+      x2: clampCoord(Math.round(rawAct.x2 * scaleX), width),
+      y2: clampCoord(Math.round(rawAct.y2 * scaleY), height),
+    };
+    appendArchiveRecord(archiveDir, png, { goal: cleanGoal, step: stepNum, model: vlmModel, perception, node_count: elements.length, action: act, usage: vlmResp.usage, capture_ms: captureMs, vlm_ms: vlmMs });
+
+    if (act.action === "done" || act.action === "need_human") {
+      const rec = { step: stepNum, action: act.action, element_id: act.element_id, label: act.label, capture_ms: captureMs, vlm_ms: vlmMs, exec_ms: 0, settle_ms: 0, elapsed_ms: Date.now() - t0 };
+      steps.push(rec); onStep?.(rec);
+      status = act.action;
+      if (act.action === "need_human") { needsHumanReason = act.reason || HUMAN_TAKEOVER_DEFAULT_REASON; summary = act.summary || needsHumanReason; }
+      else { summary = act.summary || act.label || "Completed."; }
+      break;
+    }
+
+    const te0 = Date.now();
+    await executeAction(act, { grpc, adbBin, adbSerial, execAdb });
+    const execMs = Date.now() - te0;
+    totalExecMs += execMs;
+    const ts0 = Date.now();
+    if (act.action !== "wait" && settleMs > 0) {
+      const isLaunch = act.action === "open_app" || act.action === "open_url";
+      await waitForUiSettle({
+        grpc, beforePng: png, vlmWidth, vlmHeight,
+        minWaitMs: isLaunch ? Math.min(settleMs, 260) : Math.min(settleMs, 320),
+        maxWaitMs: isLaunch ? Math.max(settleMs * 4, 2200) : Math.max(settleMs * 3, 1500),
+      });
+    }
+    const waitedMs = Date.now() - ts0;
+    totalSettleMs += waitedMs;
+    const rec = { step: stepNum, action: act.action, element_id: act.element_id, label: act.label, capture_ms: captureMs, vlm_ms: vlmMs, exec_ms: execMs, settle_ms: waitedMs, elapsed_ms: Date.now() - t0 };
+    steps.push(rec); onStep?.(rec);
+  }
+
+  let finalPng = lastPng;
+  try { finalPng = await grpc.getScreenshot({ width, height }); } catch {}
+  return {
+    ok: true, status, summary, needs_human_reason: needsHumanReason, steps, model: vlmModel, perception, effective_perception: effectivePerception,
+    timing: {
+      total_ms: Date.now() - taskT0, capture_ms: totalCaptureMs, vlm_ms: totalVlmMs, exec_ms: totalExecMs, settle_ms: totalSettleMs,
+      vlm_resolution: `${vlmWidth}x${vlmHeight}`, prompt_tokens: totalPromptTokens, completion_tokens: totalCompletionTokens,
+    },
+    final_screenshot_b64: finalPng.length ? finalPng.toString("base64") : "",
+  };
+}
