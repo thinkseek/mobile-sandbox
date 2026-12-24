@@ -30,6 +30,8 @@ npm test
 ```bash
 cd docker
 docker compose up -d --build
+# 无 /dev/kvm 的宿主机改用软件 MTTCG-2 profile：
+# docker compose --profile tcg up -d --build
 curl -s http://127.0.0.1:8796/health
 ```
 

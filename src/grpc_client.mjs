@@ -217,12 +217,19 @@ export class EmulatorGrpcClient {
     grpcUrl = envPick("MOBILE_SANDBOX_GRPC_URL", "PA_PHONE_GRPC_URL") || "http://127.0.0.1:8554",
     width = Number(envPick("MOBILE_SANDBOX_WIDTH", "PA_PHONE_WIDTH") || 540),
     height = Number(envPick("MOBILE_SANDBOX_HEIGHT", "PA_PHONE_HEIGHT") || 960),
+    touchWidth = null,
+    touchHeight = null,
     adbBin = findAdbBin(),
     adbSerial = envPick("MOBILE_SANDBOX_ADB_SERIAL", "PA_PHONE_ADB_SERIAL"),
     resolveAdbSerial = null,
     token = envPick("MOBILE_SANDBOX_GRPC_TOKEN", "PA_PHONE_GRPC_TOKEN"),
   } = {}) {
-    Object.assign(this, { grpcUrl, width, height, adbBin, adbSerial, resolveAdbSerial, token, session: null });
+    Object.assign(this, {
+      grpcUrl, width, height,
+      touchWidth: Number(touchWidth) || width,
+      touchHeight: Number(touchHeight) || height,
+      adbBin, adbSerial, resolveAdbSerial, token, session: null,
+    });
   }
 
   _resetSession() {
@@ -315,8 +322,13 @@ export class EmulatorGrpcClient {
   }
 
   async sendTouch(touches, display = 0) {
+    const tw = this.touchWidth || this.width;
+    const th = this.touchHeight || this.height;
+    const sx = this.width > 0 ? tw / this.width : 1;
+    const sy = this.height > 0 ? th / this.height : 1;
     const clamped = touches.map((t) => ({
-      x: clampCoord(t.x, this.width), y: clampCoord(t.y, this.height),
+      x: clampCoord(Number(t.x) * sx, tw),
+      y: clampCoord(Number(t.y) * sy, th),
       identifier: Math.max(0, Math.min(9, Math.trunc(Number(t.identifier) || 0))),
       pressure: Math.max(0, Math.min(1024, Math.trunc(Number(t.pressure) || 0))),
     }));

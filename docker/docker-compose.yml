@@ -1,6 +1,6 @@
 services:
   # Default portable backend: Official Android Emulator + KVM + gRPC + mobile-sandbox gateway.
-  # Requires /dev/kvm for full speed (automatically falls back to MTTCG-2 when absent).
+  # Requires /dev/kvm. For hosts without /dev/kvm, run: docker compose --profile tcg up -d
   android-kvm:
     build:
       context: ..
@@ -9,12 +9,33 @@ services:
     devices:
       - /dev/kvm:/dev/kvm
     environment:
-      MOBILE_SANDBOX_HOST: 127.0.0.1
+      MOBILE_SANDBOX_HOST: 0.0.0.0
       MOBILE_SANDBOX_PORT: 8796
       MOBILE_SANDBOX_IDLE_PAUSE_MS: 60000
       MOBILE_SANDBOX_AVD: sandbox_u1
       # Set a shared token when exposing beyond local loopback:
       # MOBILE_SANDBOX_TOKEN: ${MOBILE_SANDBOX_TOKEN}
+    ports:
+      - "127.0.0.1:8796:8796"
+      - "127.0.0.1:8554:8554"
+    volumes:
+      - sandbox-data:/data
+    shm_size: "1g"
+    restart: unless-stopped
+
+  # Software MTTCG-2 fallback for hosts without /dev/kvm.
+  # Usage: docker compose --profile tcg up -d --build
+  android-tcg:
+    profiles: ["tcg"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.android-kvm
+    container_name: mobile-sandbox-android-tcg
+    environment:
+      MOBILE_SANDBOX_HOST: 0.0.0.0
+      MOBILE_SANDBOX_PORT: 8796
+      MOBILE_SANDBOX_IDLE_PAUSE_MS: 60000
+      MOBILE_SANDBOX_AVD: sandbox_u1
     ports:
       - "127.0.0.1:8796:8796"
       - "127.0.0.1:8554:8554"

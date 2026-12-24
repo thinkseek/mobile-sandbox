@@ -36,7 +36,7 @@ class PersistentJpegEncoder {
     const p = spawn(this.ffmpegBin, [
       "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0",
       "-fflags", "nobuffer", "-flags", "low_delay", "-threads", "1",
-      "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${this.width}x${this.height}`, "-r", "30", "-i", "pipe:0",
+      "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", `${this.width}x${this.height}`, "-r", "30", "-i", "pipe:0",
       "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", String(this.qv), "-threads", "1", "-flush_packets", "1", "pipe:1",
     ], { stdio: ["pipe", "pipe", "ignore"] });
     this.buf = Buffer.alloc(0);
@@ -131,35 +131,47 @@ export class FrameBroadcaster {
   async _start() {
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
-    let frames = 0, winStart = Date.now();
+    let frames = 0, winStart = Date.now(), backoffMs = 250;
     try {
-      const format = this.useRgbaJpeg ? 2 : 0;
-      for await (const raw of this.grpc.streamScreenshot({ width: this.width, height: this.height, format, signal: ctrl.signal })) {
+      while (this.clients.size > 0 && !ctrl.signal.aborted) {
+        try {
+          const format = this.useRgbaJpeg ? 2 : 0;
+          for await (const raw of this.grpc.streamScreenshot({ width: this.width, height: this.height, format, signal: ctrl.signal })) {
+            if (this.clients.size === 0 || ctrl.signal.aborted) break;
+            backoffMs = 250;
+            const hash = frameDigest(raw);
+            if (hash === this.lastHash && this.lastFrame) {
+              this.skippedDuplicates += 1;
+              continue;
+            }
+            const t0 = Date.now();
+            const frame = this.encoder ? await this.encoder.encode(raw) : raw;
+            this.lastEncodeMs = Date.now() - t0;
+            this.lastHash = hash;
+            this.lastFrame = frame;
+            for (const c of this.clients) this._writeFrame(c, frame);
+            frames += 1;
+            const now = Date.now();
+            if (now - winStart >= 1000) {
+              this.serverFps = Math.round((frames * 1000) / (now - winStart));
+              frames = 0; winStart = now;
+            }
+          }
+        } catch {}
         if (this.clients.size === 0 || ctrl.signal.aborted) break;
-        const hash = frameDigest(raw);
-        if (hash === this.lastHash && this.lastFrame) {
-          this.skippedDuplicates += 1;
-          continue;
-        }
-        const t0 = Date.now();
-        const frame = this.encoder ? await this.encoder.encode(raw) : raw;
-        this.lastEncodeMs = Date.now() - t0;
-        this.lastHash = hash;
-        this.lastFrame = frame;
-        for (const c of this.clients) this._writeFrame(c, frame);
-        frames += 1;
-        const now = Date.now();
-        if (now - winStart >= 1000) {
-          this.serverFps = Math.round((frames * 1000) / (now - winStart));
-          frames = 0; winStart = now;
-        }
+        await sleep(backoffMs);
+        backoffMs = Math.min(2000, backoffMs * 2);
       }
-    } catch {} finally {
+    } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
   stop() {
     if (this.abortCtrl) { this.abortCtrl.abort(); this.abortCtrl = null; }
+    for (const c of this.clients) {
+      try { c.end(); } catch {}
+    }
+    this.clients.clear();
     this.encoder?.close();
     this.serverFps = 0;
   }
@@ -246,15 +258,33 @@ export function createSandboxGateway({
       id: cfg.id, avd: cfg.avd || cfg.id, width, height, adbSerial: cfg.adbSerial || "",
       grpcClient: client,
       broadcaster: new FrameBroadcaster({ grpc: client, width, height }),
-      lastPngFrame: null, lastPngAt: 0, lastActivityAt: Date.now(), autoPaused: false, lastResumeMs: 0,
+      lastPngFrame: null, lastPngAt: 0, lastActivityAt: Date.now(), autoPaused: false, knownRunning: false, panelSynced: false, lastResumeMs: 0,
       agentRunning: false, lastTask: null,
+      async ensurePanelSize() {
+        if (slot.panelSynced || !slot.adbSerial) return;
+        try {
+          const { stdout } = await execAdb(["shell", "wm", "size"], { adbBin, serial: slot.adbSerial, timeoutMs: 3000 });
+          const m = String(stdout || "").match(/Override size:\s*(\d+)x(\d+)/) || String(stdout || "").match(/Physical size:\s*(\d+)x(\d+)/);
+          if (m) {
+            client.touchWidth = Number(m[1]);
+            client.touchHeight = Number(m[2]);
+            slot.panelSynced = true;
+          }
+        } catch {}
+      },
       async ensureAwake() {
         slot.lastActivityAt = Date.now();
-        if (!slot.autoPaused) return;
-        const t0 = Date.now();
-        await client.setVmState("RUNNING").catch(() => {});
-        slot.autoPaused = false;
-        slot.lastResumeMs = Date.now() - t0;
+        if (slot.autoPaused || !slot.knownRunning) {
+          const vm = await client.getVmState();
+          if (vm.state !== "RUNNING") {
+            const t0 = Date.now();
+            await client.setVmState("RUNNING");
+            slot.lastResumeMs = Date.now() - t0;
+          }
+          slot.autoPaused = false;
+          slot.knownRunning = true;
+        }
+        await slot.ensurePanelSize();
       },
     };
     slots.set(slot.id, slot);
@@ -270,6 +300,7 @@ export function createSandboxGateway({
         if (vm?.state === "RUNNING") {
           await s.grpcClient.setVmState("PAUSED").catch(() => {});
           s.autoPaused = true;
+          s.knownRunning = false;
         }
       }
     }
@@ -442,6 +473,7 @@ export function createSandboxGateway({
         if (state !== "pause" && state !== "resume") return sendJson(res, 400, { ok: false, error: "invalid_state" });
         const vm = await grpcClient.setVmState(state === "pause" ? 3 : 1);
         slot.autoPaused = state === "pause";
+        slot.knownRunning = state !== "pause";
         return sendJson(res, 200, { ok: true, vm_state: vm.state });
       }
       if (method === "POST" && pathname === "/agent/run") {
@@ -469,7 +501,10 @@ export function createSandboxGateway({
   const close = () => {
     if (idleTimer) clearInterval(idleTimer);
     for (const s of slots.values()) { s.broadcaster.stop(); s.grpcClient.close(); }
-    return new Promise((r) => server.close(r));
+    return new Promise((r) => {
+      server.close(r);
+      server.closeAllConnections?.();
+    });
   };
   return { server, slots, close };
 }

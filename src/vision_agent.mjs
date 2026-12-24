@@ -4,7 +4,6 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { clampCoord, findAdbBin, mapKeyName, runAdb, sleep } from "./grpc_client.mjs";
 import { dumpAndroidHierarchy, formatElementTable, parseUiHierarchy } from "./hybrid_perception.mjs";
@@ -30,7 +29,7 @@ export const SETTINGS_INTENT_MAP = Object.freeze({
 });
 
 const SENSITIVE_BYPASS_RE =
-  /(captcha|recaptcha|hcaptcha|turnstile|验证码|滑块验证|人机验证|图形验证|输入密码|短信验证码|刷脸|指纹支付|确认支付|立即付款|转账确认|扫码登录|bypass\s+(captcha|login|auth|payment))/i;
+  /(captcha|recaptcha|hcaptcha|turnstile|one[- ]time\s+(code|passcode)|verification\s+code|\botp\b|two[- ]factor|\b2fa\b|\bmfa\b|(enter|type|input|fill|submit)\s+(?:the\s+|my\s+|your\s+|a\s+)?(?:login\s+|account\s+)?(?:password|passcode|pin|cvv|card\s+number)|credit\s+card|pay\s+now|confirm\s+payment|验证码|滑块验证|人机验证|图形验证|输入密码|短信验证码|刷脸|指纹支付|确认支付|立即付款|转账确认|扫码登录|bypass\s+(captcha|login|auth|payment))/i;
 const HUMAN_TAKEOVER_DEFAULT_REASON =
   "Sensitive step detected (login, CAPTCHA, OTP, or payment). Handing off to human operator.";
 const DEFAULT_LABELS = {
@@ -64,11 +63,6 @@ export function loadVlmToken(explicitToken = "") {
       try { const v = fs.readFileSync(process.env[fk], "utf8").trim(); if (v) return v; } catch {}
     }
   }
-  try {
-    const raw = fs.readFileSync(path.join(os.homedir(), ".codex", "config.toml"), "utf8");
-    const m = raw.match(/^\s*experimental_bearer_token\s*=\s*"([^"]+)"/m);
-    if (m?.[1]) return m[1].trim();
-  } catch {}
   return "";
 }
 
@@ -107,8 +101,15 @@ export function parseAgentAction(rawText, { width = 540, height = 960, elements 
   const action = String(obj.action || "").trim().toLowerCase();
   if (!ALLOWED_ACTIONS.has(action)) throw new Error(`unsupported agent action: ${action || "(empty)"}`);
 
-  const elemId = Number.isInteger(Number(obj.element_id)) && Number(obj.element_id) > 0 ? Number(obj.element_id) : 0;
+  const rawElemId = obj.element_id;
+  const hasElemId = rawElemId !== undefined && rawElemId !== null && rawElemId !== "" && Number(rawElemId) !== 0;
+  const elemId = hasElemId && Number.isInteger(Number(rawElemId)) && Number(rawElemId) > 0 ? Number(rawElemId) : 0;
+  if (hasElemId && !elemId) throw new Error(`invalid element_id: ${rawElemId}`);
   const matched = elemId ? elements.find((e) => e.id === elemId) : null;
+  if (hasElemId && !matched) throw new Error(`unknown element_id: ${elemId}`);
+  if (action === "tap" && !matched && (obj.x === undefined || obj.y === undefined || !Number.isFinite(Number(obj.x)) || !Number.isFinite(Number(obj.y)))) {
+    throw new Error("tap action requires valid element_id or numeric x and y coordinates");
+  }
   const out = {
     thought: String(obj.thought || "").slice(0, 400),
     label: String(obj.label || "").trim().slice(0, 80) || DEFAULT_LABELS[action] || "Device action",

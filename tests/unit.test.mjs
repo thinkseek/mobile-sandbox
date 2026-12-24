@@ -101,8 +101,11 @@ test("AccountVault enforces 0600 permissions and redacts secrets", () => {
     assert.equal(v.delete("acct_1"), true);
     assert.equal(v.list().length, 0);
 
-    const redacted = redactSecrets("Authorization: Bearer abcdefghij12345 password=mysecret");
-    assert.doesNotMatch(redacted, /abcdefghij12345|mysecret/);
+    const redacted = redactSecrets('Authorization: Bearer abcdefghij12345 password=mysecret {"token":"abcdef123456","password":"mysecretvalue"}');
+    assert.doesNotMatch(redacted, /abcdefghij12345|mysecret|abcdef123456|mysecretvalue/);
+
+    fs.writeFileSync(file, "{bad json");
+    assert.throws(() => new AccountVault(file), /failed to load vault/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -116,6 +119,11 @@ test("vision_agent grounds element_id coordinates and enforces need_human safety
 
   const blocked = parseAgentAction('{"thought":"bypass captcha slider","action":"tap","x":50,"y":50}', { width: 360, height: 640 });
   assert.equal(blocked.action, "need_human");
+
+  const blockedPw = parseAgentAction('{"thought":"enter the login password","label":"Type password","action":"type","text":"Hunter2"}', { width: 360, height: 640 });
+  assert.equal(blockedPw.action, "need_human");
+
+  assert.throws(() => parseAgentAction('{"thought":"tap invalid","action":"tap","element_id":999}', { width: 360, height: 640, elements: elems }), /unknown element_id/);
 
   const taps = [];
   let turn = 0;
@@ -174,8 +182,10 @@ test("android driver handles SMS OTP inject/inbox, persona, and capabilities", a
   assert.equal(sent.ok, true);
   await assert.rejects(() => injectSms({ sender: "bad!", message: "hi", execAdb: fakeAdb }));
   const inbox = await readSmsInbox({ limit: 5, execAdb: fakeAdb });
+  assert.ok(calls.some((c) => c.includes("'date DESC'")));
   assert.equal(inbox[0].address, "10690001");
   assert.match(inbox[0].body, /482910/);
+  await assert.rejects(() => readSmsInbox({ execAdb: async () => ({ stdout: "[ERROR] Unsupported argument: DESC", stderr: "" }) }), /SMS inbox query failed/);
 
   const persona = await applyPersona({ timezone: "Asia/Shanghai", locale: "zh-CN", lat: 31.23, lon: 121.47, execAdb: fakeAdb });
   assert.equal(persona.applied.timezone, "Asia/Shanghai");
@@ -247,8 +257,40 @@ test("gateway enforces security guards, APK jail, SMS/hierarchy/persona, and MCP
     assert.equal(shot.result.content[1].type, "text");
     const inbox = await handleMcpRequest({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "mobile_sms_inbox", arguments: { limit: 3 } } }, { gatewayUrl: base, token: "tok-xyz" });
     assert.match(inbox.result.content[0].text, /123456/);
+    const ping = await handleMcpRequest({ jsonrpc: "2.0", id: 5, method: "ping" }, { gatewayUrl: base, token: "tok-xyz" });
+    assert.deepEqual(ping, { jsonrpc: "2.0", id: 5, result: {} });
+    const notif = await handleMcpRequest({ jsonrpc: "2.0", method: "notifications/cancelled" }, { gatewayUrl: base, token: "tok-xyz" });
+    assert.equal(notif, null);
   } finally {
     await gw.close();
     fs.rmSync(apkDir, { recursive: true, force: true });
+  }
+});
+
+test("gateway ensureAwake wakes externally-paused emulator and scales touch coords to panel size", async () => {
+  let vmState = "PAUSED";
+  const touches = [];
+  const fakeGrpc = {
+    width: 540, height: 960, touchWidth: 540, touchHeight: 960,
+    async getVmState() { return { code: vmState === "PAUSED" ? 3 : 1, state: vmState }; },
+    async setVmState(s) { vmState = s === "PAUSED" || s === 3 ? "PAUSED" : "RUNNING"; return { code: 1, state: vmState }; },
+    async getScreenshot() { return TINY_PNG; },
+    async tap(x, y) { touches.push([x, y, this.touchWidth, this.touchHeight]); },
+    close() {},
+  };
+  const gw = createSandboxGateway({
+    host: "127.0.0.1", port: 0, idlePauseMs: 0,
+    fleet: [{ id: "u1", avd: "sandbox_u1", adbSerial: "emulator-5554", width: 540, height: 960, grpcClient: fakeGrpc }],
+    execAdb: async () => ({ stdout: "Physical size: 1080x1920\n", stderr: "" }),
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    const r = await fetch(`${base}/touch`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "tap", x: 100, y: 200 }) });
+    assert.equal(r.status, 200);
+    assert.equal(vmState, "RUNNING");
+    assert.deepEqual(touches[0], [100, 200, 1080, 1920]);
+  } finally {
+    await gw.close();
   }
 });

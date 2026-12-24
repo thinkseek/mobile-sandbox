@@ -85,9 +85,12 @@ export async function injectSms({ sender, message, adbBin = findAdbBin(), serial
 export async function readSmsInbox({ limit = 10, adbBin = findAdbBin(), serial = "", execAdb = runAdb } = {}) {
   const max = Math.max(1, Math.min(50, Math.trunc(Number(limit) || 10)));
   const { stdout } = await execAdb(
-    ["shell", "content", "query", "--uri", "content://sms/inbox", "--projection", "address:body:date", "--sort", "date DESC"],
+    ["shell", "content", "query", "--uri", "content://sms/inbox", "--projection", "address:body:date", "--sort", "'date DESC'"],
     { adbBin, serial, timeoutMs: 6000 },
   );
+  if (/\[ERROR\]|Unsupported argument/i.test(String(stdout || ""))) {
+    throw new Error(`SMS inbox query failed: ${String(stdout).trim().slice(0, 160)}`);
+  }
   const rows = [];
   for (const line of String(stdout || "").split(/\r?\n/)) {
     if (!line.startsWith("Row:")) continue;

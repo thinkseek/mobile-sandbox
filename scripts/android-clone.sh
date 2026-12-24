@@ -28,9 +28,19 @@ for f in userdata.img cache.img encryptionkey.img; do
   [[ -f "${BASE_DIR}/${f}" ]] && cp "${BASE_DIR}/${f}" "${TGT_DIR}/${f}"
 done
 
-"$QEMU_IMG" create -q -f qcow2 -b "${BASE_DIR}/userdata-qemu.img" -F raw "${TGT_DIR}/userdata-qemu.img.qcow2"
-[[ -f "${BASE_DIR}/cache.img" ]] && "$QEMU_IMG" create -q -f qcow2 -b "${BASE_DIR}/cache.img" -F raw "${TGT_DIR}/cache.img.qcow2"
-[[ -f "${BASE_DIR}/encryptionkey.img" ]] && "$QEMU_IMG" create -q -f qcow2 -b "${BASE_DIR}/encryptionkey.img" -F raw "${TGT_DIR}/encryptionkey.img.qcow2"
+detect_fmt() {
+  local img="$1"
+  local fmt
+  fmt="$("$QEMU_IMG" info "$img" 2>/dev/null | awk -F': ' '/^file format:/{print $2; exit}')"
+  echo "${fmt:-raw}"
+}
+
+for img in userdata-qemu.img cache.img encryptionkey.img; do
+  if [[ -f "${BASE_DIR}/${img}" ]]; then
+    fmt="$(detect_fmt "${BASE_DIR}/${img}")"
+    "$QEMU_IMG" create -q -f qcow2 -b "${BASE_DIR}/${img}" -F "$fmt" "${TGT_DIR}/${img}.qcow2"
+  fi
+done
 ln -s "${BASE_DIR}/userdata-qemu.img" "${TGT_DIR}/userdata-qemu.img"
 
 TARGET_API="$(grep -E '^target=' "${AVD_ROOT}/${BASE}.ini" 2>/dev/null | head -n1 | cut -d= -f2- || true)"

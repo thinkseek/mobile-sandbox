@@ -4,11 +4,11 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const SECRET_RE = /(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{12,}|(password|passwd|token|secret|otp|api_key)\s*[=:]\s*["']?[^\s"',;]{4,})/gi;
+const SECRET_RE = /(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{12,}|(["']?(?:password|passwd|token|secret|otp|api_key)["']?\s*[=:]\s*["']?)[^\s"',;}]{4,})/gi;
 
 export function redactSecrets(input) {
-  return String(input ?? "").replace(SECRET_RE, (m, _g1, key) =>
-    key ? `${key}=[REDACTED]` : m.startsWith("Bearer") ? "Bearer [REDACTED]" : "[REDACTED]"
+  return String(input ?? "").replace(SECRET_RE, (m, _g1, prefix) =>
+    prefix ? `${prefix}[REDACTED]` : m.startsWith("Bearer") ? "Bearer [REDACTED]" : "[REDACTED]"
   );
 }
 
@@ -26,11 +26,16 @@ export class AccountVault {
         try { fs.chmodSync(this.filePath, 0o600); } catch {}
       }
       const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
-      this.entries = parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? Object.assign(Object.create(null), parsed)
-        : Object.create(null);
-    } catch {
-      this.entries = Object.create(null);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("vault root must be a JSON object");
+      }
+      this.entries = Object.assign(Object.create(null), parsed);
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        this.entries = Object.create(null);
+        return this;
+      }
+      throw new Error(`failed to load vault ${this.filePath}: ${err?.message || err}`);
     }
     return this;
   }

@@ -41,7 +41,11 @@ export async function handleMcpRequest(msg, {
   if (method === "initialize") {
     return { jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "mobile-sandbox-mcp", version: "0.1.0" } } };
   }
-  if (method === "notifications/initialized") return null;
+  if (method === "ping") {
+    return { jsonrpc: "2.0", id, result: {} };
+  }
+  if (typeof method === "string" && method.startsWith("notifications/")) return null;
+  if (msg?.id === undefined) return null;
   if (method === "tools/list") {
     return { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } };
   }
