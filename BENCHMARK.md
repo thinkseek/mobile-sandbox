@@ -41,13 +41,15 @@ MOBILE_SANDBOX_AVD_HOME=/data01/pa-phones/avd MOBILE_SANDBOX_AVD=pa_phone_u3 \
 MOBILE_SANDBOX_EMU_PORT=5570 MOBILE_SANDBOX_GRPC_PORT=8574 \
 MOBILE_SANDBOX_TMPDIR=/data01/autoprogram/tmp/u3-tmp \
 ./scripts/android-launch.sh
-# API30+ 镜像在无 KVM 时自动选 4 vCPU / 4096 MB；可用 MOBILE_SANDBOX_CORES/MEMORY 覆盖。
+# API30+ 镜像在无 KVM 时默认 2 vCPU / 3072 MB（MTTCG 低争用 + 足够内存）；可用 MOBILE_SANDBOX_CORES/MEMORY 覆盖。
 # 脏 qcow2 导致早期挂死时：MOBILE_SANDBOX_WIPE_DATA=1 首启一次。
 ```
 
+**最终运行状态**：测量与验证完成后已用 `adb -s emulator-5570 emu kill` 干净关闭 `pa_phone_u3`（最后一个 4 vCPU 实例首启 >35 min 未完成，RSS 5.3 GB 虽低于 8 GB 阈值但不可用，故关闭以免空耗；2 vCPU/3 GB 配置已实测可在 ~19 min 完成并运行 arm64 应用）。AVD 与已装验证 APK 的 userdata 保留在 `/data01/pa-phones/avd/pa_phone_u3.avd`，按上面命令即可重新启动（TCG 下无 snapshot，每次冷启但 dalvik-cache 已持久化；若再遇脏数据挂死用 `MOBILE_SANDBOX_WIPE_DATA=1`）。
+
 本次按实测加固了三处（均在 `tests/unit.test.mjs` 加测，`npm test` 16/16、`npm run calibrate` 通过）：
 
-1. **启动库路径**：精简宿主缺 `libX11-xcb.so.1`，未设 `LD_LIBRARY_PATH` 时 qemu 直接段错误；脚本自动拼装 `emulator/lib64{,/qt/lib,/vulkan,/gles_swiftshader}` 与存在的宿主 syslibs（`MOBILE_SANDBOX_EMU_LD_LIBRARY_PATH` 可覆盖），启动前 `ldd` 预检未解析库并给出可操作报错；API30+ 镜像 TCG 资源默认提到 4 vCPU/4 GB，新增 `MOBILE_SANDBOX_WIPE_DATA` 与启动配置回显。
+1. **启动库路径**：精简宿主缺 `libX11-xcb.so.1`，未设 `LD_LIBRARY_PATH` 时 qemu 直接段错误；脚本自动拼装 `emulator/lib64{,/qt/lib,/vulkan,/gles_swiftshader}` 与存在的宿主 syslibs（`MOBILE_SANDBOX_EMU_LD_LIBRARY_PATH` 可覆盖），启动前 `ldd` 预检未解析库并给出可操作报错；API30+ 镜像 TCG 内存默认提到 3072 MB（vCPU 仍为 2，实测 4 vCPU 在 MTTCG 下反而更慢，35 min 未完成首启），新增 `MOBILE_SANDBOX_WIPE_DATA` 与启动配置回显。
 2. **ABI 探针**：单次 `getprop` 全量解析（10 s 超时 + 失败重试 + 逐项回退），新增 `native_bridge_active`、`native_bridge_exec_enabled`、`abilist64`、`ndk_translation_version`、`arm64_v8a_listed`，避免高负载并发超时造成 `arm64_capable=false` 假阴性。
 3. **UIAutomator 超时回退**：`/dev/tty` 快路径（1.8 s）→ `/data/local/tmp/ms-ui.xml` 文件路径（先 `rm` 旧文件防陈旧 XML 被误读，默认 12 s，`MOBILE_SANDBOX_UI_FILE_MS` 可调）→ 以 `[u]iautomator` 自安全 `pkill` 清理卡死 instrumentation 后用更长预算（默认 25 s）重试；返回 `method/attempts/error/latency_ms` 诊断元数据；全部失败才由 `vision_agent` 熔断到纯 gRPC `vision`，不再每步硬等。
 

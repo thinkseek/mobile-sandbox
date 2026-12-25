@@ -64,10 +64,12 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
   MEMORY="${MOBILE_SANDBOX_MEMORY:-2048}"
 else
   if [[ "$API_HEAVY" -eq 1 ]]; then
-    # API 30+ Google APIs images run Google apps + ndk_translation; 2 vCPUs /
-    # 1.5 GB triggers system_server watchdog timeouts under MTTCG.
-    CORES="${MOBILE_SANDBOX_CORES:-4}"
-    MEMORY="${MOBILE_SANDBOX_MEMORY:-4096}"
+    # API 30+ Google APIs images run Google apps + ndk_translation. 2 vCPUs keep
+    # MTTCG lock/TLB contention low (the same guidance as the light profile);
+    # 3 GB avoids the system_server watchdog/OOM seen at 1.5-2 GB during first
+    # boot. Empirically a 4-vCPU MTTCG profile was slower (no boot after 35 min).
+    CORES="${MOBILE_SANDBOX_CORES:-2}"
+    MEMORY="${MOBILE_SANDBOX_MEMORY:-3072}"
   else
     # Under MTTCG, 2 vCPUs avoid TLB/lock contention (empirically ~32% faster than 4).
     CORES="${MOBILE_SANDBOX_CORES:-2}"
