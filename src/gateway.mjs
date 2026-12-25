@@ -11,7 +11,7 @@ import { spawn } from "node:child_process";
 import { EmulatorGrpcClient, clampCoord, findAdbBin, mapKeyName, runAdb, sleep } from "./grpc_client.mjs";
 import { applyPersona, injectSms, probeAndroidHost, probeDeviceCapabilities, readSmsInbox } from "./driver_android.mjs";
 import { dumpAndroidHierarchy, frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
-import { posixSingleQuote, runVisionTask, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
+import { posixSingleQuote, runVerifiedLoop, runVisionTask, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
 import { captureAndroidEvidence } from "./evidence_collector.mjs";
 import { normalizeRubric, verifyTask } from "./verifier.mjs";
 import {
@@ -249,6 +249,8 @@ export function createSandboxGateway({
   execAdb = runAdb,
   dumpHierarchy = dumpAndroidHierarchy,
   fetchImpl = fetch,
+  vlmUrl,
+  vlmModel,
 } = {}) {
   const rawFleet = fleet || [{
     id: "u1", avd: process.env.MOBILE_SANDBOX_AVD || process.env.PA_PHONE_AVD || "u1",
@@ -361,15 +363,32 @@ export function createSandboxGateway({
     const expectedPackage = String(values.expected_package || "").trim();
     const expectedTimezone = String(values.expected_timezone || "").trim();
     const expectedSender = String(values.expected_sender || "").trim();
-    const settingsKeys = Array.isArray(values.settings_keys) ? values.settings_keys : [];
+    if (values.settings_keys !== undefined && !Array.isArray(values.settings_keys)) {
+      throw Object.assign(new Error("settings_keys must be an array"), { status: 400, code: "invalid_settings_keys" });
+    }
+    const settingsKeys = [];
+    let effectiveSettingAssertions = 0;
+    for (const entry of values.settings_keys || []) {
+      const ns = String(entry?.namespace || "").trim();
+      const key = String(entry?.key || "").trim();
+      if (!/^(system|secure|global)$/.test(ns) || !/^[A-Za-z0-9._-]{1,80}$/.test(key)) {
+        throw Object.assign(new Error("invalid settings_keys entry: expected { namespace: system|secure|global, key }"), { status: 400, code: "invalid_settings_keys" });
+      }
+      const norm = { namespace: ns, key };
+      if (entry.expected !== undefined) {
+        norm.expected = String(entry.expected);
+        effectiveSettingAssertions += 1;
+      }
+      settingsKeys.push(norm);
+    }
     if (values.expected_package !== undefined && !validatePackageName(expectedPackage)) {
       throw Object.assign(new Error("invalid expected_package"), { status: 400, code: "invalid_package" });
     }
     if (values.expected_timezone !== undefined && !expectedTimezone) {
       throw Object.assign(new Error("expected_timezone must be non-empty"), { status: 400, code: "invalid_timezone" });
     }
-    if (!nonce && !expectedPackage && !expectedTimezone && settingsKeys.length === 0) {
-      throw Object.assign(new Error("at least one verification assertion is required (nonce, expected_package, expected_timezone, or settings_keys)"), { status: 400, code: "missing_verification_assertion" });
+    if (!nonce && !expectedPackage && !expectedTimezone && effectiveSettingAssertions === 0) {
+      throw Object.assign(new Error("at least one effective verification assertion is required (nonce, expected_package, expected_timezone, or settings_keys entry with expected)"), { status: 400, code: "missing_verification_assertion" });
     }
     return {
       nonce,
@@ -585,7 +604,25 @@ export function createSandboxGateway({
       }
       if (method === "POST" && pathname === "/agent/run") {
         const b = await readJsonBody(req);
+        if (!String(b.goal || "").trim()) {
+          return sendJson(res, 400, { ok: false, error: "invalid_goal", message: "goal must be a non-empty string" });
+        }
+        const maxAttempts = b.max_attempts !== undefined ? Number(b.max_attempts) : 1;
+        const maxNoProgress = b.max_no_progress !== undefined ? Number(b.max_no_progress) : 2;
+        if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 5) {
+          return sendJson(res, 400, { ok: false, error: "invalid_max_attempts" });
+        }
+        if (!Number.isInteger(maxNoProgress) || maxNoProgress < 1 || maxNoProgress > 5) {
+          return sendJson(res, 400, { ok: false, error: "invalid_max_no_progress" });
+        }
         const verifyCfg = b.verify !== undefined && b.verify !== null ? validateVerifyConfig(b.verify) : null;
+        if (maxAttempts > 1 && !verifyCfg) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: "verify_required_for_loop",
+            message: "verify config is required when max_attempts > 1",
+          });
+        }
         if (slot.agentRunning) return sendJson(res, 409, { ok: false, error: "agent_busy" });
         const start = slot.transitionVm(MobileSandboxVmEvent.AgentStart);
         if (start.status === MobileSandboxVmTransitionStatus.Conflict) return sendJson(res, 409, { ok: false, error: "agent_busy" });
@@ -593,23 +630,44 @@ export function createSandboxGateway({
         slot.agentRunning = true;
         try {
           await slot.ensureAwake();
-          const beforePng = verifyCfg
-            ? await grpcClient.getScreenshot({ width: slot.width, height: slot.height, format: 0 }).catch(() => null)
-            : null;
           const beforeSms = verifyCfg?.checkSms
             ? await readSmsInbox({ limit: verifyCfg.smsLimit, adbBin, serial: slot.adbSerial, execAdb }).catch(() => [])
             : null;
-          const result = await runVisionTask({
-            goal: b.goal, maxSteps: b.max_steps || 8, perception: b.perception || "hybrid",
-            grpc: grpcClient, adbBin, adbSerial: slot.adbSerial, width: slot.width, height: slot.height,
-            settleMs: b.settle_ms ?? 500, fetchImpl, execAdb, dumpHierarchy,
-          });
+          let result;
           if (verifyCfg) {
-            const afterPng = result.final_screenshot_b64 ? Buffer.from(result.final_screenshot_b64, "base64") : null;
-            const verified = await verifyAndroid(slot, { goal: b.goal, cfg: verifyCfg, beforePng, afterPng, beforeSms });
-            result.verification = verified.verification;
-            result.evidence = verified.evidence;
-            result.verify_meta = verified.meta;
+            result = await runVerifiedLoop({
+              goal: b.goal,
+              maxAttempts,
+              maxNoProgress,
+              maxSteps: b.max_steps || 8,
+              perception: b.perception || "hybrid",
+              grpc: grpcClient,
+              adbBin,
+              adbSerial: slot.adbSerial,
+              width: slot.width,
+              height: slot.height,
+              settleMs: b.settle_ms ?? 500,
+              fetchImpl,
+              execAdb,
+              dumpHierarchy,
+              ...(vlmUrl ? { vlmUrl } : {}),
+              ...(vlmModel ? { vlmModel } : {}),
+              verifyAttempt: ({ beforePng, afterPng }) => verifyAndroid(slot, {
+                goal: b.goal,
+                cfg: verifyCfg,
+                beforePng,
+                afterPng,
+                beforeSms,
+              }),
+            });
+          } else {
+            result = await runVisionTask({
+              goal: b.goal, maxSteps: b.max_steps || 8, perception: b.perception || "hybrid",
+              grpc: grpcClient, adbBin, adbSerial: slot.adbSerial, width: slot.width, height: slot.height,
+              settleMs: b.settle_ms ?? 500, fetchImpl, execAdb, dumpHierarchy,
+              ...(vlmUrl ? { vlmUrl } : {}),
+              ...(vlmModel ? { vlmModel } : {}),
+            });
           }
           slot.lastTask = result;
           return sendJson(res, 200, result);

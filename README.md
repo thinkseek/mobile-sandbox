@@ -7,8 +7,8 @@ flowchart LR
   Agent["AI Agent / IDE (Claude Code, Codex, Cursor)"] -->|"stdio JSON-RPC 2.0 (11 tools)"| MCP["src/mcp_server.mjs"]
   Agent -->|"HTTP / MJPEG / /verify"| GW["src/gateway.mjs (127.0.0.1:8796)"]
   MCP --> GW
-  Spec["spec/sandbox_kernel.ca"] -->|"cairnc Z3 2^32 + 13,536 native cases"| Kernel["src/generated/cairn_verified.ts"]
-  Kernel -->|"VM FSM · Action Guard · Verifier"| GW
+  Spec["spec/sandbox_kernel.ca"] -->|"cairnc Z3 2^32 + 34,272 native cases"| Kernel["src/generated/cairn_verified.ts"]
+  Kernel -->|"VM FSM · Action Guard · Verifier · Loop"| GW
   GW -->|"HTTP/2 gRPC (7ms wake, 17 FPS MTTCG-2)"| Emu["Android KVM / Docker / Redroid"]
   GW -->|"dumpsys · getprop · SMS · SQLite diff"| Ev["src/evidence_collector.mjs"]
   GW -->|"SMS OTP / Locale / TZ / GPS"| DrvA["src/driver_android.mjs"]
@@ -23,8 +23,8 @@ flowchart LR
 node src/cli.mjs doctor
 npm run cairn:verify    # 零外部依赖校验 spec/sandbox_kernel.ca -> cairn_verified.ts SHA-256 链
 npm run calibrate       # 8 项 Cairn 内核判决不变量校验
-npm test                # 12 项单元与集成测试（含安全闸、VM 状态机与 MCP 验真）
-npm run e2e:android     # 真机 Android 端到端验活（stdio MCP -> gRPC 唤醒抓图 -> Settings/Persona/SMS OTP -> Cairn 正反验真）
+npm test                # 18 项单元与集成测试（含 ARM64 探测、UI 回退、Cairn 四内核与闭环回归）
+npm run e2e:android     # 10 项真机 Android 闭环验活（stdio MCP -> gRPC/Settings/Persona/SMS OTP -> Cairn 自纠错/熔断/接管闭环）
 npm run eval:export     # 导出 benchmarks/ 40 场景 8 大类不透明盲测分片
 ```
 

@@ -235,9 +235,9 @@ export async function captureAndroidEvidence({
   }
 
   const [activityRes, tzRes, localeRes] = await Promise.all([
-    safeAdb(["shell", "dumpsys", "activity", "activities"], 8000),
-    safeAdb(["shell", "getprop", "persist.sys.timezone"], 4000),
-    safeAdb(["shell", "getprop", "persist.sys.locale"], 4000),
+    safeAdb(["shell", "dumpsys", "activity", "activities"], 10_000),
+    safeAdb(["shell", "getprop", "persist.sys.timezone"], 8_000),
+    safeAdb(["shell", "getprop", "persist.sys.locale"], 8_000),
   ]);
   const resumedActivity = parseResumedActivity(activityRes.stdout);
   const resumedPackage = resumedActivity ? resumedActivity.split("/")[0] : "";
@@ -245,12 +245,17 @@ export async function captureAndroidEvidence({
   const locale = localeRes.ok ? localeRes.stdout.trim() : "";
 
   const settings = {};
+  const settingL0 = {};
   for (const entry of settingsKeys || []) {
     const ns = String(entry?.namespace || "").trim();
     const key = String(entry?.key || "").trim();
     if (!SETTINGS_NS_RE.test(ns) || !SETTINGS_KEY_RE.test(key)) continue;
     const r = await safeAdb(["shell", "settings", "get", ns, key], 5000);
-    if (r.ok) settings[`${ns}:${key}`] = r.stdout.trim();
+    const val = r.ok ? r.stdout.trim() : "";
+    if (r.ok) settings[`${ns}:${key}`] = val;
+    if (entry.expected !== undefined) {
+      settingL0[`setting_${ns}_${key}`] = Boolean(r.ok && val === String(entry.expected));
+    }
   }
 
   let smsInbox = [];
@@ -294,7 +299,7 @@ export async function captureAndroidEvidence({
   const dbNonceFound = Boolean(cleanNonce && dbDiff?.nonce_in_added_rows);
   const nonceVerified = !cleanNonce || smsNonceFound || settingsNonceFound || dbNonceFound;
 
-  const computedL0 = { ...l0Checks };
+  const computedL0 = { ...l0Checks, ...settingL0 };
   if (expectedPackage !== undefined && expectedPackage !== null && expectedPackage !== "") {
     computedL0.expected_package_foreground = Boolean(cleanExpectedPkg && resumedPackage === cleanExpectedPkg);
   }

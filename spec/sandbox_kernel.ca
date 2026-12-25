@@ -61,6 +61,23 @@ type VerifyOutcome = {
   score: i32
 }
 
+type LoopAgentStatus = Done | NeedHuman | MaxSteps | Error
+type LoopDecision = Complete | Retry | HandOffHuman | StopNoProgress | StopBudget | LockCalibration
+
+type LoopNextReq = {
+  attempt: i32,
+  max_attempts: i32,
+  agent_status: LoopAgentStatus,
+  verify_verdict: VerifyVerdict,
+  consecutive_no_progress: i32,
+  max_no_progress: i32
+}
+
+type LoopNextOut = {
+  decision: LoopDecision,
+  should_continue: bool
+}
+
 // 1. Emulator VM Lifecycle State Machine
 // Guarantees:
 // - IdleTimeout NEVER pauses a BusyAgent or an emulator with active MJPEG stream clients.
@@ -204,4 +221,46 @@ op decide_verification(v: VerifyInput) -> VerifyOutcome
     return VerifyOutcome { verdict: VerifyVerdict.EscalateL2, score: score };
   }
   return VerifyOutcome { verdict: VerifyVerdict.Pass, score: score };
+}
+
+// 4. Closed-Loop Verify-Retry Termination & Anti-Stall Controller
+// Guarantees:
+// - CalibrationLocked ALWAYS halts with LockCalibration (never retries a tripped honeypot).
+// - NeedHuman ALWAYS halts with HandOffHuman (never retries past CAPTCHA/OTP/payment/password).
+// - EscalateL2 ALWAYS halts with HandOffHuman.
+// - Verified Pass (unless NeedHuman) ALWAYS completes with Complete.
+// - Exhausted attempt budget ALWAYS halts with StopBudget (guaranteed termination).
+// - Consecutive no-progress reaching max_no_progress ALWAYS halts with StopNoProgress.
+// - ONLY Retry sets should_continue=true, strictly when attempt < max_attempts and progress budget remains.
+op loop_next(req: LoopNextReq) -> LoopNextOut
+  budget mem <= 48B, steps <= 32
+  trace  forbid io
+  rule   when req.verify_verdict == VerifyVerdict.CalibrationLocked => out.decision == LoopDecision.LockCalibration && out.should_continue == false
+  rule   when req.verify_verdict != VerifyVerdict.CalibrationLocked && req.agent_status == LoopAgentStatus.NeedHuman => out.decision == LoopDecision.HandOffHuman && out.should_continue == false
+  rule   when req.verify_verdict == VerifyVerdict.EscalateL2 && req.agent_status != LoopAgentStatus.NeedHuman => out.decision == LoopDecision.HandOffHuman && out.should_continue == false
+  rule   when req.verify_verdict == VerifyVerdict.Pass && req.agent_status != LoopAgentStatus.NeedHuman => out.decision == LoopDecision.Complete && out.should_continue == false
+  rule   when req.verify_verdict == VerifyVerdict.Fail && req.agent_status != LoopAgentStatus.NeedHuman && (req.attempt <= 0 || req.max_attempts <= 0 || req.attempt >= req.max_attempts) => out.decision == LoopDecision.StopBudget && out.should_continue == false
+  rule   when req.verify_verdict == VerifyVerdict.Fail && req.agent_status != LoopAgentStatus.NeedHuman && req.attempt >= 1 && req.attempt < req.max_attempts && (req.max_no_progress <= 0 || req.consecutive_no_progress >= req.max_no_progress) => out.decision == LoopDecision.StopNoProgress && out.should_continue == false
+  rule   when out.should_continue == true => out.decision == LoopDecision.Retry && req.attempt >= 1 && req.attempt < req.max_attempts && req.consecutive_no_progress < req.max_no_progress && req.agent_status != LoopAgentStatus.NeedHuman && req.verify_verdict == VerifyVerdict.Fail
+  rule   when out.decision == LoopDecision.Retry => out.should_continue == true
+{
+  if req.verify_verdict == VerifyVerdict.CalibrationLocked {
+    return LoopNextOut { decision: LoopDecision.LockCalibration, should_continue: false };
+  }
+  if req.agent_status == LoopAgentStatus.NeedHuman {
+    return LoopNextOut { decision: LoopDecision.HandOffHuman, should_continue: false };
+  }
+  if req.verify_verdict == VerifyVerdict.EscalateL2 {
+    return LoopNextOut { decision: LoopDecision.HandOffHuman, should_continue: false };
+  }
+  if req.verify_verdict == VerifyVerdict.Pass {
+    return LoopNextOut { decision: LoopDecision.Complete, should_continue: false };
+  }
+  if req.attempt <= 0 || req.max_attempts <= 0 || req.attempt >= req.max_attempts {
+    return LoopNextOut { decision: LoopDecision.StopBudget, should_continue: false };
+  }
+  if req.max_no_progress <= 0 || req.consecutive_no_progress >= req.max_no_progress {
+    return LoopNextOut { decision: LoopDecision.StopNoProgress, should_continue: false };
+  }
+  return LoopNextOut { decision: LoopDecision.Retry, should_continue: true };
 }

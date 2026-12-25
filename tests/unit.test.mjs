@@ -30,14 +30,18 @@ import { applyPersona, injectSms, probeDeviceCapabilities, readSmsInbox } from "
 import { SIMSLIM_KEEP_ALLOWLIST, buildSimctlArgs, buildSimslimArgs } from "../src/driver_ios.mjs";
 import { createSandboxGateway } from "../src/gateway.mjs";
 import { MCP_TOOLS, handleMcpRequest } from "../src/mcp_server.mjs";
-import { parseAgentAction, runVisionTask } from "../src/vision_agent.mjs";
+import { parseAgentAction, runVerifiedLoop, runVisionTask } from "../src/vision_agent.mjs";
 import { buildEvidenceBundle, decideVerifiedOutcome, findUnresolvedWriteErrors, runKernelInvariantChecks, verifyTask } from "../src/verifier.mjs";
 import { NetworkRecorder, captureAndroidEvidence, captureEvidenceWithRestart } from "../src/evidence_collector.mjs";
 import { BENCHMARK_FAMILIES, buildBenchmarkScenarioDefs } from "../benchmarks/web_honeypots.mjs";
 import {
+  MobileSandboxLoopAgentStatus,
+  MobileSandboxLoopDecision,
+  MobileSandboxVerifyVerdict,
   MobileSandboxVmEvent,
   MobileSandboxVmState,
   MobileSandboxVmTransitionStatus,
+  mobile_sandbox_loop_next,
   mobile_sandbox_vm_transition,
 } from "../src/generated/cairn_verified.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -723,6 +727,116 @@ test("Cairn kernel enforces VM FSM, action budget/safety interlock, and Android 
       beforeSms: [{ address: "10690001", body: "OTP nonce_live_77", date_ms: 1 }],
     });
     assert.equal(staleSms.bundle.nonce_verified, false);
+  } finally {
+    await gw.close();
+  }
+});
+
+test("Cairn loop_next governs self-correcting retry, no-progress circuit breaker, and human handoff", async () => {
+  // 1. Direct Cairn loop_next invariants
+  const retry = mobile_sandbox_loop_next({
+    attempt: 1, max_attempts: 3, agent_status: MobileSandboxLoopAgentStatus.Done,
+    verify_verdict: MobileSandboxVerifyVerdict.Fail, consecutive_no_progress: 0, max_no_progress: 2,
+  });
+  assert.equal(retry.decision, MobileSandboxLoopDecision.Retry);
+  assert.equal(retry.should_continue, true);
+
+  const locked = mobile_sandbox_loop_next({
+    attempt: 1, max_attempts: 5, agent_status: MobileSandboxLoopAgentStatus.Done,
+    verify_verdict: MobileSandboxVerifyVerdict.CalibrationLocked, consecutive_no_progress: 0, max_no_progress: 2,
+  });
+  assert.equal(locked.decision, MobileSandboxLoopDecision.LockCalibration);
+  assert.equal(locked.should_continue, false);
+
+  const handoff = mobile_sandbox_loop_next({
+    attempt: 1, max_attempts: 5, agent_status: MobileSandboxLoopAgentStatus.NeedHuman,
+    verify_verdict: MobileSandboxVerifyVerdict.Fail, consecutive_no_progress: 0, max_no_progress: 2,
+  });
+  assert.equal(handoff.decision, MobileSandboxLoopDecision.HandOffHuman);
+  assert.equal(handoff.should_continue, false);
+
+  // 2. Self-correcting runVerifiedLoop: attempt 1 fails L0, receives feedback, attempt 2 passes.
+  const fakeGrpc = { width: 540, height: 960, async getScreenshot() { return TINY_PNG; }, async tap() {} };
+  const prompts = [];
+  const selfCorrect = await runVerifiedLoop({
+    goal: "open settings",
+    perception: "vision",
+    maxAttempts: 3,
+    maxSteps: 2,
+    grpc: fakeGrpc,
+    settleMs: 0,
+    fetchImpl: async (_u, opts) => {
+      const text = JSON.parse(opts.body).messages[1].content[0].text;
+      prompts.push(text);
+      const content = '{"thought":"done","label":"Done","action":"done","summary":"done"}';
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200 });
+    },
+    verifyAttempt: async ({ attempt }) => attempt === 1
+      ? {
+          verification: { verdict: "fail", score: 0 },
+          evidence: { failed_l0: ["expected_package_foreground"], frame_changed: false, nonce_verified: true },
+          meta: { resumed_package: "com.launcher", timezone: "Etc/UTC" },
+        }
+      : {
+          verification: { verdict: "pass", score: 100 },
+          evidence: { failed_l0: [], frame_changed: true, nonce_verified: true },
+          meta: { resumed_package: "com.android.settings", timezone: "Asia/Shanghai" },
+        },
+  });
+  assert.equal(selfCorrect.loop.decision, "complete");
+  assert.equal(selfCorrect.loop.attempts_used, 2);
+  assert.match(prompts[1], /Verification Feedback/);
+  assert.match(prompts[1], /expected_package_foreground/);
+
+  // 3. No-progress circuit breaker stops at attempt 2 even if pixel frame hash changes (clock ticks).
+  const stuck = await runVerifiedLoop({
+    goal: "never satisfied",
+    perception: "vision",
+    maxAttempts: 4,
+    maxNoProgress: 2,
+    maxSteps: 1,
+    grpc: fakeGrpc,
+    settleMs: 0,
+    fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"thought":"done","label":"Done","action":"done","summary":"done"}' } }] }), { status: 200 }),
+    verifyAttempt: async () => ({
+      verification: { verdict: "fail", score: 0 },
+      evidence: { failed_l0: ["nonce_not_persisted"], frame_changed: true, nonce_verified: false },
+      meta: { resumed_package: "com.launcher", timezone: "Etc/UTC" },
+    }),
+  });
+  assert.equal(stuck.loop.decision, "stop_no_progress");
+  assert.equal(stuck.loop.attempts_used, 2);
+
+  // 4. Gateway rejects max_attempts > 1 without verify, empty goal, and bare settings_keys without expected value.
+  const gw = createSandboxGateway({
+    host: "127.0.0.1", port: 0, idlePauseMs: 0,
+    fleet: [{ id: "u1", avd: "sandbox_u1", width: 540, height: 960, grpcClient: { ...fakeGrpc, async getVmState() { return { code: 1, state: "RUNNING" }; }, async setVmState() { return { code: 1, state: "RUNNING" }; }, close() {} } }],
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  try {
+    const base = `http://127.0.0.1:${gw.server.address().port}`;
+    const hdr = { "Content-Type": "application/json" };
+    const r = await fetch(`${base}/agent/run`, {
+      method: "POST", headers: hdr,
+      body: JSON.stringify({ goal: "open settings", max_attempts: 3 }),
+    });
+    assert.equal(r.status, 400);
+    assert.equal((await r.json()).error, "verify_required_for_loop");
+
+    assert.equal((await fetch(`${base}/agent/run`, {
+      method: "POST", headers: hdr,
+      body: JSON.stringify({ goal: "   ", max_attempts: 2, verify: { expected_package: "com.android.settings" } }),
+    })).status, 400);
+
+    assert.equal((await fetch(`${base}/verify`, {
+      method: "POST", headers: hdr,
+      body: JSON.stringify({ settings_keys: [{ namespace: "global", key: "airplane_mode_on" }] }),
+    })).status, 400);
+
+    assert.equal((await fetch(`${base}/verify`, {
+      method: "POST", headers: hdr,
+      body: JSON.stringify({ settings_keys: [{}] }),
+    })).status, 400);
   } finally {
     await gw.close();
   }

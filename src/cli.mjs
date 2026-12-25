@@ -8,9 +8,10 @@ import { probeIosHost } from "./driver_ios.mjs";
 import { dumpAndroidHierarchy, formatElementTable, parseUiHierarchy } from "./hybrid_perception.mjs";
 import { createSandboxGateway } from "./gateway.mjs";
 import { AccountVault } from "./vault.mjs";
-import { runKernelInvariantChecks } from "./verifier.mjs";
+import { captureAndroidEvidence } from "./evidence_collector.mjs";
+import { runKernelInvariantChecks, verifyTask } from "./verifier.mjs";
 import { runHoneypotScenarios } from "../benchmarks/web_honeypots.mjs";
-import { runVisionTask } from "./vision_agent.mjs";
+import { runVerifiedLoop, runVisionTask } from "./vision_agent.mjs";
 
 const argv = process.argv.slice(2);
 const cmd = argv[0] || "doctor";
@@ -81,13 +82,85 @@ async function main() {
     return;
   }
   if (cmd === "agent") {
-    const goal = flag("--goal", argv.slice(1).join(" "));
+    const strictFlag = (name) => {
+      const i = argv.indexOf(name);
+      if (i < 0) return "";
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--") || !next.trim()) {
+        throw new Error(`flag ${name} requires a non-empty value`);
+      }
+      return next.trim();
+    };
+    const parseLoopInt = (name, fallback) => {
+      if (!argv.includes(name)) return fallback;
+      const raw = strictFlag(name);
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 1 || n > 5) {
+        throw new Error(`${name} must be an integer between 1 and 5`);
+      }
+      return n;
+    };
+    const goal = flag("--goal", argv.slice(1).join(" ")).trim();
+    if (!goal) throw new Error("usage: mobile-sandbox agent --goal <GOAL>");
+    const adbSerial = flag("--serial");
+    const verifyRequested = [
+      "--verify-package", "--verify-tz", "--verify-nonce", "--verify-sms",
+    ].some((name) => argv.includes(name));
+    const maxAttempts = parseLoopInt("--max-attempts", verifyRequested ? 3 : 1);
+    const maxNoProgress = parseLoopInt("--max-no-progress", 2);
+    if (!verifyRequested && maxAttempts > 1) {
+      throw new Error("--max-attempts > 1 requires at least one --verify-* assertion");
+    }
     const grpc = new EmulatorGrpcClient();
     try {
-      console.log(JSON.stringify(await runVisionTask({
-        goal, maxSteps: Number(flag("--max-steps", "8")), perception: flag("--perception", "hybrid"),
-        grpc, adbSerial: flag("--serial"),
-      }), null, 2));
+      if (verifyRequested) {
+        const expectedPackage = strictFlag("--verify-package");
+        const expectedTimezone = strictFlag("--verify-tz");
+        const nonce = strictFlag("--verify-nonce");
+        if (!expectedPackage && !expectedTimezone && !nonce) {
+          throw new Error("at least one verification assertion is required (--verify-package, --verify-tz, or --verify-nonce)");
+        }
+        // CLI nonce checks use Android SMS inbox unless another source is wired.
+        const checkSms = argv.includes("--verify-sms") || Boolean(nonce);
+        const beforeSms = checkSms
+          ? await readSmsInbox({ limit: 5, serial: adbSerial }).catch(() => [])
+          : null;
+        const result = await runVerifiedLoop({
+          goal,
+          maxAttempts,
+          maxNoProgress,
+          maxSteps: Number(flag("--max-steps", "8")),
+          perception: flag("--perception", "hybrid"),
+          grpc,
+          adbSerial,
+          verifyAttempt: async ({ beforePng, afterPng }) => {
+            const captured = await captureAndroidEvidence({
+              grpc,
+              serial: adbSerial,
+              nonce,
+              expectedPackage,
+              expectedTimezone,
+              checkSms,
+              beforeSms,
+              beforePng,
+              afterPng,
+            });
+            const verification = await verifyTask({
+              goal,
+              rubric: {},
+              bundle: captured.bundle,
+              swapCheck: false,
+            });
+            return { verification, evidence: captured.bundle, meta: captured.meta };
+          },
+        });
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        console.log(JSON.stringify(await runVisionTask({
+          goal, maxSteps: Number(flag("--max-steps", "8")), perception: flag("--perception", "hybrid"),
+          grpc, adbSerial,
+        }), null, 2));
+      }
     } finally { grpc.close(); }
     return;
   }

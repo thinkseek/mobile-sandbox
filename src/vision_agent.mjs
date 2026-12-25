@@ -10,7 +10,11 @@ import { dumpAndroidHierarchy, formatElementTable, parseUiHierarchy } from "./hy
 import {
   MobileSandboxAgentActionKind,
   MobileSandboxActionGuardVerdict,
+  MobileSandboxLoopAgentStatus,
+  MobileSandboxLoopDecision,
+  MobileSandboxVerifyVerdict,
   mobile_sandbox_guard_action,
+  mobile_sandbox_loop_next,
 } from "./generated/cairn_verified.ts";
 
 export const DEFAULT_VLM_URL = "http://127.0.0.1:18080/v1/chat/completions";
@@ -18,6 +22,33 @@ export const DEFAULT_VLM_MODEL = "gpt-6-sol";
 export const ALLOWED_ACTIONS = new Set([
   "tap", "swipe", "type", "key", "open_app", "open_url", "wait", "done", "need_human",
 ]);
+export const LOOP_DECISION_NAMES = Object.freeze({
+  complete: "complete",
+  retry: "retry",
+  hand_off_human: "hand_off_human",
+  stop_no_progress: "stop_no_progress",
+  stop_budget: "stop_budget",
+  lock_calibration: "lock_calibration",
+});
+const LOOP_AGENT_STATUSES = Object.freeze({
+  done: MobileSandboxLoopAgentStatus.Done,
+  need_human: MobileSandboxLoopAgentStatus.NeedHuman,
+  max_steps: MobileSandboxLoopAgentStatus.MaxSteps,
+});
+const LOOP_VERIFY_VERDICTS = Object.freeze({
+  pass: MobileSandboxVerifyVerdict.Pass,
+  fail: MobileSandboxVerifyVerdict.Fail,
+  escalate_l2: MobileSandboxVerifyVerdict.EscalateL2,
+  calibration_locked: MobileSandboxVerifyVerdict.CalibrationLocked,
+});
+const LOOP_DECISION_NAMES_BY_KIND = Object.freeze({
+  [MobileSandboxLoopDecision.Complete]: LOOP_DECISION_NAMES.complete,
+  [MobileSandboxLoopDecision.Retry]: LOOP_DECISION_NAMES.retry,
+  [MobileSandboxLoopDecision.HandOffHuman]: LOOP_DECISION_NAMES.hand_off_human,
+  [MobileSandboxLoopDecision.StopNoProgress]: LOOP_DECISION_NAMES.stop_no_progress,
+  [MobileSandboxLoopDecision.StopBudget]: LOOP_DECISION_NAMES.stop_budget,
+  [MobileSandboxLoopDecision.LockCalibration]: LOOP_DECISION_NAMES.lock_calibration,
+});
 const ACTION_KINDS = Object.freeze({
   tap: MobileSandboxAgentActionKind.Tap,
   swipe: MobileSandboxAgentActionKind.Swipe,
@@ -300,7 +331,7 @@ function appendArchiveRecord(archiveDir, pngBuf, record) {
 }
 
 export async function runVisionTask({
-  goal, maxSteps = 8, perception = "hybrid", grpc, adbBin = findAdbBin(),
+  goal, feedback = "", maxSteps = 8, perception = "hybrid", grpc, adbBin = findAdbBin(),
   adbSerial = process.env.MOBILE_SANDBOX_ADB_SERIAL || process.env.PA_PHONE_ADB_SERIAL || "",
   vlmUrl = process.env.MOBILE_SANDBOX_VLM_URL || process.env.PA_PHONE_VLM_URL || DEFAULT_VLM_URL,
   vlmModel = process.env.MOBILE_SANDBOX_VLM_MODEL || process.env.PA_PHONE_VLM_MODEL || DEFAULT_VLM_MODEL,
@@ -314,6 +345,7 @@ export async function runVisionTask({
 }) {
   const cleanGoal = String(goal || "").trim();
   if (!cleanGoal) throw new Error("goal must be a non-empty string");
+  const cleanFeedback = String(feedback || "").trim();
   const hybrid = perception !== "vision";
   const limit = Math.max(1, Math.min(16, Math.trunc(Number(maxSteps) || 8)));
   const token = loadVlmToken(vlmToken);
@@ -351,6 +383,7 @@ export async function runVisionTask({
       `History:\n${history}`,
     ];
     if (hybrid) userTextParts.push(`UI Nodes (${elements.length}):\n${formatElementTable(elements)}`);
+    if (cleanFeedback) userTextParts.push(`Verification Feedback (independent device checks):\n${cleanFeedback}`);
     userTextParts.push("Inspect the frame and reply with strict JSON.");
     const userText = userTextParts.join("\n");
 
@@ -409,4 +442,135 @@ export async function runVisionTask({
     },
     final_screenshot_b64: finalPng.length ? finalPng.toString("base64") : "",
   };
+}
+
+function clampLoopLimit(value, fallback) {
+  const n = Math.trunc(Number(value));
+  if (Number.isNaN(n)) return fallback;
+  return Math.max(1, Math.min(5, n));
+}
+
+export async function runVerifiedLoop({
+  goal,
+  maxAttempts = 3,
+  maxNoProgress = 2,
+  verifyAttempt,
+  onAttempt = null,
+  ...runOpts
+}) {
+  const cleanGoal = String(goal || "").trim();
+  if (!cleanGoal) {
+    throw Object.assign(new Error("goal must be a non-empty string"), { status: 400, code: "invalid_goal" });
+  }
+  const cleanMaxAttempts = clampLoopLimit(maxAttempts, 3);
+  const cleanMaxNoProgress = clampLoopLimit(maxNoProgress, 2);
+  const attempts = [];
+  let feedback = "";
+  let consecutiveNoProgress = 0;
+  let lastProgressKey = "";
+
+  for (let attempt = 1; attempt <= cleanMaxAttempts; attempt += 1) {
+    const tAttempt = Date.now();
+    const beforePng = await runOpts.grpc?.getScreenshot?.({
+      width: runOpts.width || runOpts.grpc?.width || 540,
+      height: runOpts.height || runOpts.grpc?.height || 960,
+      format: 0,
+    }).catch(() => null);
+
+    let result;
+    try {
+      result = await runVisionTask({ ...runOpts, goal: cleanGoal, feedback });
+    } catch (err) {
+      result = {
+        ok: false,
+        status: "error",
+        summary: String(err?.message || err),
+        needs_human_reason: "",
+        steps: [],
+        timing: { total_ms: Date.now() - tAttempt },
+        final_screenshot_b64: "",
+      };
+    }
+
+    let verified;
+    if (result.status === "need_human" || result.status === "error") {
+      verified = { verification: null, evidence: null, meta: {} };
+    } else {
+      const afterPng = result.final_screenshot_b64
+        ? Buffer.from(result.final_screenshot_b64, "base64")
+        : null;
+      verified = await verifyAttempt({ attempt, result, beforePng, afterPng });
+    }
+
+    const progressKey = JSON.stringify({
+      failed_l0: verified.evidence?.failed_l0 || [],
+      pkg: verified.meta?.resumed_package || "",
+      tz: verified.meta?.timezone || "",
+      sms_nonce: Boolean(verified.meta?.sms_nonce_found),
+      settings: verified.meta?.settings || {},
+    });
+    const didAct = (result.steps || []).some((s) => s.action !== "done" && s.action !== "wait");
+    if (result.status === "error") {
+      consecutiveNoProgress += 1;
+    } else if (verified.verification?.verdict === "fail") {
+      // Base progress strictly on independent verification/state deltas (not raw pixel/clock ticks).
+      if ((attempt === 1 && !didAct) || (attempt > 1 && progressKey === lastProgressKey)) {
+        consecutiveNoProgress += 1;
+      } else {
+        consecutiveNoProgress = 0;
+      }
+    } else {
+      consecutiveNoProgress = 0;
+    }
+    lastProgressKey = progressKey;
+
+    const agentStatus = Object.hasOwn(LOOP_AGENT_STATUSES, result.status)
+      ? LOOP_AGENT_STATUSES[result.status]
+      : MobileSandboxLoopAgentStatus.Error;
+    const verifyVerdict = (result.status === "need_human" || result.status === "error")
+      ? MobileSandboxVerifyVerdict.Fail
+      : Object.hasOwn(LOOP_VERIFY_VERDICTS, verified.verification?.verdict)
+        ? LOOP_VERIFY_VERDICTS[verified.verification.verdict]
+        : MobileSandboxVerifyVerdict.Fail;
+    const next = mobile_sandbox_loop_next({
+      attempt,
+      max_attempts: cleanMaxAttempts,
+      agent_status: agentStatus,
+      verify_verdict: verifyVerdict,
+      consecutive_no_progress: consecutiveNoProgress,
+      max_no_progress: cleanMaxNoProgress,
+    });
+    const decisionName = LOOP_DECISION_NAMES_BY_KIND[next.decision] || LOOP_DECISION_NAMES.stop_budget;
+    const attemptRec = {
+      attempt,
+      agent_status: result.status,
+      verdict: verified.verification?.verdict || null,
+      score: verified.verification?.score ?? 0,
+      failed_l0: verified.evidence?.failed_l0 || [],
+      frame_changed: Boolean(verified.evidence?.frame_changed),
+      loop_decision: decisionName,
+      ms: Date.now() - tAttempt,
+    };
+    attempts.push(attemptRec);
+    await onAttempt?.(attemptRec);
+
+    if (!next.should_continue) {
+      return {
+        ...result,
+        verification: verified.verification,
+        evidence: verified.evidence,
+        verify_meta: verified.meta,
+        loop: {
+          decision: decisionName,
+          attempts_used: attempt,
+          max_attempts: cleanMaxAttempts,
+          max_no_progress: cleanMaxNoProgress,
+          consecutive_no_progress: consecutiveNoProgress,
+          attempts,
+        },
+      };
+    }
+
+    feedback = `Attempt ${attempt}/${cleanMaxAttempts} failed independent verification: failed_l0=[${(verified.evidence?.failed_l0 || []).join(", ")}], resumed_package=${verified.meta?.resumed_package || "unknown"}, timezone=${verified.meta?.timezone || "unknown"}, nonce_verified=${Boolean(verified.evidence?.nonce_verified)}. Fix the actual device state before returning done.`;
+  }
 }

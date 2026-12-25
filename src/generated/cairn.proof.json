@@ -3,15 +3,15 @@
   "backend": "zig-cc-llvm",
   "compiler": "0.14.1",
   "sources": [
-    {"path": "sandbox_kernel.ca", "sha256": "ad69f9ad1f562ee174dbe2851629643aebeafd0626e26dcd8799466d1ecc0109"}
+    {"path": "sandbox_kernel.ca", "sha256": "f1a27b2747847c718c3bafc95140203542ee2e5b17d3c08c78b1f420203b24cc"}
   ],
-  "canonical_ir_sha256": "0862f42604f3358f48141817fc7c1a2f5ff4f002d904500e15f469628a6f2708",
-  "verify_llvm_ir_sha256": "ad3b7cfcd75853ee846ac9e93d054d1dfbe0efa884d6bb5116a29e3a3f880867",
-  "release_llvm_ir_sha256": "f079d7766ee152400e4771bb8f90b9fa99fe8cdb2f69e8565dcf5c8639344729",
-  "header_sha256": "aa0785330cd7c0d6dffb170e618292d2e0f9b7902e26352cf558d362cf46ec2e",
-  "ts_sha256": "1e4ff4fa420a4a5fba5faf0d4ba41e4298b48534144d6c1eea1642a09661e47b",
-  "native_archive_sha256": "e0fac80e5dc2cc5f7371dbfe4b907fed651c575f7ca45b57ff807116b6cd4aff",
-  "verified_cases": 13536,
+  "canonical_ir_sha256": "a8ae8e1894908b56e71deb52597db6f48b2dba4f0ef8538ab8e8d4529ad34adb",
+  "verify_llvm_ir_sha256": "027d238f6547c90e6f5be079cb26aba44839107af52e74881a2c57bc208843ee",
+  "release_llvm_ir_sha256": "31cd8ea153371d5d7d103488495e97a2564de2e2abd589a860a4bc90c573d6f8",
+  "header_sha256": "73b28cf6b1b3ec573e0f78b69a3808d0adc0f2a184319e04337a89c1b728bb63",
+  "ts_sha256": "b53b6048a8c2b58aa75eafb8820e8ffaabaf2196f33cbe8bd7cf5a343064f773",
+  "native_archive_sha256": "a74c4cc55a20d2c9bc2c62f6bd656e8bc7e21722834bdda2957c2c82706129e6",
+  "verified_cases": 34272,
   "extern_policy": "require_real",
   "extern_stubbed": [],
   "extern_bindings": []

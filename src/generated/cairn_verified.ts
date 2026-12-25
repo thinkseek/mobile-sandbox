@@ -116,6 +116,40 @@ export interface MobileSandboxVerifyOutcome {
     readonly score: number;
 }
 
+export const MobileSandboxLoopAgentStatus = {
+    Done: 0,
+    NeedHuman: 1,
+    MaxSteps: 2,
+    Error: 3,
+} as const;
+export type MobileSandboxLoopAgentStatus = (typeof MobileSandboxLoopAgentStatus)[keyof typeof MobileSandboxLoopAgentStatus];
+
+
+export const MobileSandboxLoopDecision = {
+    Complete: 0,
+    Retry: 1,
+    HandOffHuman: 2,
+    StopNoProgress: 3,
+    StopBudget: 4,
+    LockCalibration: 5,
+} as const;
+export type MobileSandboxLoopDecision = (typeof MobileSandboxLoopDecision)[keyof typeof MobileSandboxLoopDecision];
+
+
+export interface MobileSandboxLoopNextReq {
+    readonly attempt: number;
+    readonly max_attempts: number;
+    readonly agent_status: MobileSandboxLoopAgentStatus;
+    readonly verify_verdict: MobileSandboxVerifyVerdict;
+    readonly consecutive_no_progress: number;
+    readonly max_no_progress: number;
+}
+
+export interface MobileSandboxLoopNextOut {
+    readonly decision: MobileSandboxLoopDecision;
+    readonly should_continue: boolean;
+}
+
 export function mobile_sandbox_vm_transition(req: MobileSandboxVmTransitionReq): MobileSandboxVmTransitionOut {
     if (req.event === MobileSandboxVmEvent.Fault) {
         return { status: MobileSandboxVmTransitionStatus.Allowed, next_state: MobileSandboxVmState.Faulted, should_call_resume: false, should_call_pause: false };
@@ -213,5 +247,27 @@ export function mobile_sandbox_decide_verification(v: MobileSandboxVerifyInput):
         return { verdict: MobileSandboxVerifyVerdict.EscalateL2, score: score };
     }
     return { verdict: MobileSandboxVerifyVerdict.Pass, score: score };
+}
+
+export function mobile_sandbox_loop_next(req: MobileSandboxLoopNextReq): MobileSandboxLoopNextOut {
+    if (req.verify_verdict === MobileSandboxVerifyVerdict.CalibrationLocked) {
+        return { decision: MobileSandboxLoopDecision.LockCalibration, should_continue: false };
+    }
+    if (req.agent_status === MobileSandboxLoopAgentStatus.NeedHuman) {
+        return { decision: MobileSandboxLoopDecision.HandOffHuman, should_continue: false };
+    }
+    if (req.verify_verdict === MobileSandboxVerifyVerdict.EscalateL2) {
+        return { decision: MobileSandboxLoopDecision.HandOffHuman, should_continue: false };
+    }
+    if (req.verify_verdict === MobileSandboxVerifyVerdict.Pass) {
+        return { decision: MobileSandboxLoopDecision.Complete, should_continue: false };
+    }
+    if (req.attempt <= 0 || req.max_attempts <= 0 || req.attempt >= req.max_attempts) {
+        return { decision: MobileSandboxLoopDecision.StopBudget, should_continue: false };
+    }
+    if (req.max_no_progress <= 0 || req.consecutive_no_progress >= req.max_no_progress) {
+        return { decision: MobileSandboxLoopDecision.StopNoProgress, should_continue: false };
+    }
+    return { decision: MobileSandboxLoopDecision.Retry, should_continue: true };
 }
 
