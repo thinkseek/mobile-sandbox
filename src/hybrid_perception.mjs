@@ -104,19 +104,110 @@ export function formatElementTable(elements, maxChars = 2400) {
   return lines.join("\n");
 }
 
-export async function dumpAndroidHierarchy({ adbBin, serial = "", timeoutMs = 1800, execAdb = runAdb } = {}) {
+const DEFAULT_DUMP_TIMEOUT_MS = 1800;
+const FILE_DUMP_TIMEOUT_MS = Number(process.env.MOBILE_SANDBOX_UI_FILE_MS) || 12000;
+const RECOVERY_DUMP_TIMEOUT_MS = Number(process.env.MOBILE_SANDBOX_UI_RECOVERY_MS) || 25000;
+const UI_DUMP_REMOTE_FILE = "/data/local/tmp/ms-ui.xml";
+
+function extractHierarchyXml(stdout) {
+  const text = String(stdout || "");
+  const start = text.indexOf("<?xml");
+  const alt = text.indexOf("<hierarchy");
+  const off = start >= 0 ? start : alt;
+  return off >= 0 ? text.slice(off) : "";
+}
+
+async function execUiDump(execAdb, shellCommand, { adbBin, serial, timeoutMs }) {
+  const { stdout, stderr } = await execAdb(
+    ["exec-out", "sh", "-c", shellCommand],
+    { adbBin, serial, timeoutMs },
+  );
+  const xml = extractHierarchyXml(stdout);
+  return { xml, stderr: String(stderr || "") };
+}
+
+/**
+ * Dumps the current UI hierarchy with a bounded two-strategy fallback:
+ * 1. fast `uiautomator dump /dev/tty` straight to stdout (short timeout);
+ * 2. write to a private device file (stale file removed first so a failed
+ *    dump can never be followed by a stale hierarchy `cat`) with a longer
+ *    timeout;
+ * 3. if the instrumentation appears wedged (typical after an `exec-out`
+ *    timeout leaves `uiautomator` running), kill it and retry once.
+ *
+ * Returns `{ xml, method, attempts, latency_ms }`. `xml` is "" on total failure.
+ */
+export async function dumpAndroidHierarchyDetailed({
+  adbBin, serial = "", timeoutMs = DEFAULT_DUMP_TIMEOUT_MS,
+  fileTimeoutMs = FILE_DUMP_TIMEOUT_MS, recoveryTimeoutMs = RECOVERY_DUMP_TIMEOUT_MS,
+  execAdb = runAdb,
+} = {}) {
+  const startedAt = Date.now();
+  const attempts = [];
+  const record = (method, timeout, xml, error) => {
+    attempts.push({
+      method, timeout_ms: timeout, ok: Boolean(xml), bytes: xml.length,
+      error: error ? String(error?.message || error).slice(0, 200) : "",
+    });
+  };
+  const fileDumpCmd = [
+    `rm -f ${UI_DUMP_REMOTE_FILE}`,
+    `uiautomator dump ${UI_DUMP_REMOTE_FILE} >/dev/null 2>&1`,
+    `cat ${UI_DUMP_REMOTE_FILE} 2>/dev/null`,
+  ].join("; ");
+
+  // 1) Fast path: XML on stdout.
   try {
-    const { stdout } = await execAdb(
-      ["exec-out", "sh", "-c", "uiautomator dump /dev/tty 2>/dev/null || (uiautomator dump /data/local/tmp/ms-ui.xml >/dev/null 2>&1 && cat /data/local/tmp/ms-ui.xml)"],
+    const { xml, stderr } = await execUiDump(
+      execAdb, "uiautomator dump /dev/tty 2>/dev/null",
       { adbBin, serial, timeoutMs },
     );
-    const start = stdout.indexOf("<?xml");
-    const alt = stdout.indexOf("<hierarchy");
-    const off = start >= 0 ? start : alt;
-    return off >= 0 ? stdout.slice(off) : "";
-  } catch {
-    return "";
+    if (xml) {
+      record("stdout", timeoutMs, xml);
+      return { xml, method: "stdout", attempts, latency_ms: Date.now() - startedAt };
+    }
+    record("stdout", timeoutMs, xml, new Error(stderr.trim() || "empty hierarchy output"));
+  } catch (err) {
+    record("stdout", timeoutMs, "", err);
   }
+
+  // 2) File path with a longer budget (cold TCG dumps can take >10 s).
+  try {
+    const { xml, stderr } = await execUiDump(execAdb, fileDumpCmd, { adbBin, serial, timeoutMs: fileTimeoutMs });
+    if (xml) {
+      record("file", fileTimeoutMs, xml);
+      return { xml, method: "file", attempts, latency_ms: Date.now() - startedAt };
+    }
+    record("file", fileTimeoutMs, xml, new Error(stderr.trim() || "empty hierarchy file"));
+  } catch (err) {
+    record("file", fileTimeoutMs, "", err);
+  }
+
+  // 3) Recover a wedged uiautomator instrumentation, then retry the file dump once.
+  // Bracket regex avoids pkill matching its own `sh -c` wrapper command line.
+  try {
+    await execAdb(["shell", "pkill", "-f", "[u]iautomator"], { adbBin, serial, timeoutMs: 3000 });
+  } catch { /* best effort */ }
+  try {
+    const { xml, stderr } = await execUiDump(
+      execAdb, `sleep 2; ${fileDumpCmd}`,
+      { adbBin, serial, timeoutMs: recoveryTimeoutMs },
+    );
+    if (xml) {
+      record("file_after_reset", recoveryTimeoutMs, xml);
+      return { xml, method: "file_after_reset", attempts, latency_ms: Date.now() - startedAt };
+    }
+    record("file_after_reset", recoveryTimeoutMs, xml, new Error(stderr.trim() || "empty hierarchy after reset"));
+  } catch (err) {
+    record("file_after_reset", recoveryTimeoutMs, "", err);
+  }
+
+  return { xml: "", method: "failed", attempts, latency_ms: Date.now() - startedAt };
+}
+
+export async function dumpAndroidHierarchy(options = {}) {
+  const { xml } = await dumpAndroidHierarchyDetailed(options);
+  return xml;
 }
 
 export class FrameChangeTracker {

@@ -16,6 +16,43 @@
 | 10 帧 540×960 PNG 抓帧 | `597 ms`（`17 FPS`，均值 `296 KB/帧`，软件 MTTCG-2） | 仍显著快于 `adb screencap`（单帧通常 `500–1200 ms`） |
 | `uiautomator dump` | 超时（`4510 ms`，`0` 节点） | `vision_agent.mjs` 已加 `1.8s` 超时 + 自动熔断降级至纯 gRPC `vision` 模式，防止每步被卡死 `4.5s` |
 
+## `n252` arm64 原生桥 AVD `pa_phone_u3` 实测（`2026-12-25`，TCG 无 `/dev/kvm`）
+
+为兑现「真实 arm64-only 商业包可装可跑」，新建 **`pa_phone_u3`**：`system-images;android-34;google_apis;x86_64`（Android 14，自带 `libndk_translation` 0.2.3），面板 540×960@240dpi、数据分区 6 GB、console/adb `5570`（`emulator-5570`）、gRPC `8574`，与在役 u1（5564/8554）、u2（5566/8556）端口和 AVD 完全隔离，**未改动**在役服务与镜像。
+
+| 指标 | 实测值 | 说明 |
+| --- | --- | --- |
+| ABI / 原生桥探针 | `sdk=34`，`abilist=["x86_64","arm64-v8a"]`，`abilist64=["x86_64","arm64-v8a"]`，`native_bridge=libndk_translation.so`，`native_bridge_active=true`，`native_bridge_exec_enabled=true`，`ndk_translation_version=0.2.3`，`arm64_capable=true` | `probeDeviceCapabilities` 单次 bulk `getprop` 解析；高负载下 8 路并发逐项 `getprop` 曾在 4 s 超时后给出 `arm64_capable=false` 假阴性，已修复 |
+| 全新 userdata 首启（默认 TCG 2 vCPU / 2 GB） | qemu 进程到 `sys.boot_completed=1` 约 **1090–1113 s（≈18.2–18.6 min）**（轮询 10 s 粒度） | Google APIs 镜像首启全量 dexopt；期间 `system_server` 两次 watchdog 重启（2 GB/2 vCPU 下） |
+| `wipe-data` 干净首启（2 vCPU / 3 GB，pid 1526689） | **1134 s（≈18.9 min）**，`service check package` found，随后稳定 | 计时从启动脚本 exec 到 `boot_completed`；宿主 qemu RSS **4.60 GB**（< 8 GB） |
+| arm64-only APK 安装 | `Success`；`dumpsys package` 报 `primaryCpuAbi=arm64-v8a` | 自研 MIT 最小 APK，唯一 ABI 为 `lib/arm64-v8a/libmsarm64.so`（5752 B） |
+| APK SHA-256 | `5be508cb790f11616f7f9bbd688e1e330f12cf11aa7a9e8cbf4a25d1afb2adb0` | 内嵌 so SHA-256 `ff2131bdb6d690d2035c55a66e4fb742a999de249e184ed3788653ca057b2df6`；源码与构建脚本在 `/data01/autoprogram/artifacts/arm64-proof/`（MIT） |
+| ARM64 代码真实执行 | `am start -W`：`Status: ok` / `LaunchState: COLD` / `TopResumedActivity=com.thinkseek.msarm64/.MainActivity`；logcat `MsArm64: JNI_OnLoad executed from arm64-v8a ELF`、`nativeVersion() called; ARM64 code is running under translation`；画面渲染 `arm64-v8a-native-bridge-ok` | 证明 ndk_translation 实际执行 arm64 指令，而非仅 ABI 列表声明 |
+| gRPC 抓帧 540×960（unary ×30） | **23.73 FPS**，均值 **29.6 KB/帧**（静态测试页，PNG） | `EmulatorGrpcClient.getScreenshot`，TCG |
+| gRPC 抓帧 360×640（unary ×30，VLM 分辨率） | **42.08 FPS**，均值 **19.7 KB/帧** | 同上 |
+| `streamScreenshot`（540×960，6 s，静态屏） | 仅 **1 帧**（≈0.17 FPS） | 该流按画面变化推帧；静态屏不构成吞吐指标，吞吐请用 unary 连续抓帧口径（与上表及 `2026-12-24` 的 17 FPS 同口径） |
+| `uiautomator dump`（设备高负载/bridge 异常态，加固前预算） | 3 级回退均失败，每次 **22.03–22.04 s**（stdout/file/reset），`0` 节点 | 手动直连：健康冷启首次 dump 可成功但耗时 **27 s**；`system_server` 重启压力后报 `ERROR: null root node returned by UiTestAutomationBridge`（33–49 s），且 `/sdcard` FUSE 挂载 `Transport endpoint is not connected`（故改用 `/data/local/tmp`，不依赖 `/sdcard`） |
+
+**启动方式（TCG，已随本 PR 加固）**：
+
+```bash
+ANDROID_SDK_ROOT=/data01/android-dev/sdk \
+MOBILE_SANDBOX_AVD_HOME=/data01/pa-phones/avd MOBILE_SANDBOX_AVD=pa_phone_u3 \
+MOBILE_SANDBOX_EMU_PORT=5570 MOBILE_SANDBOX_GRPC_PORT=8574 \
+MOBILE_SANDBOX_TMPDIR=/data01/autoprogram/tmp/u3-tmp \
+./scripts/android-launch.sh
+# API30+ 镜像在无 KVM 时自动选 4 vCPU / 4096 MB；可用 MOBILE_SANDBOX_CORES/MEMORY 覆盖。
+# 脏 qcow2 导致早期挂死时：MOBILE_SANDBOX_WIPE_DATA=1 首启一次。
+```
+
+本次按实测加固了三处（均在 `tests/unit.test.mjs` 加测，`npm test` 16/16、`npm run calibrate` 通过）：
+
+1. **启动库路径**：精简宿主缺 `libX11-xcb.so.1`，未设 `LD_LIBRARY_PATH` 时 qemu 直接段错误；脚本自动拼装 `emulator/lib64{,/qt/lib,/vulkan,/gles_swiftshader}` 与存在的宿主 syslibs（`MOBILE_SANDBOX_EMU_LD_LIBRARY_PATH` 可覆盖），启动前 `ldd` 预检未解析库并给出可操作报错；API30+ 镜像 TCG 资源默认提到 4 vCPU/4 GB，新增 `MOBILE_SANDBOX_WIPE_DATA` 与启动配置回显。
+2. **ABI 探针**：单次 `getprop` 全量解析（10 s 超时 + 失败重试 + 逐项回退），新增 `native_bridge_active`、`native_bridge_exec_enabled`、`abilist64`、`ndk_translation_version`、`arm64_v8a_listed`，避免高负载并发超时造成 `arm64_capable=false` 假阴性。
+3. **UIAutomator 超时回退**：`/dev/tty` 快路径（1.8 s）→ `/data/local/tmp/ms-ui.xml` 文件路径（先 `rm` 旧文件防陈旧 XML 被误读，默认 12 s，`MOBILE_SANDBOX_UI_FILE_MS` 可调）→ 以 `[u]iautomator` 自安全 `pkill` 清理卡死 instrumentation 后用更长预算（默认 25 s）重试；返回 `method/attempts/error/latency_ms` 诊断元数据；全部失败才由 `vision_agent` 熔断到纯 gRPC `vision`，不再每步硬等。
+
+**诚实边界**：在 n252 无 `/dev/kvm` 的 MTTCG 下，Android 14 Google APIs 首启 dexopt 与 `system_server` watchdog/ANR 会让 UIAutomator bridge 偶发不可用（本次实测到 `null root node` 与 `/sdcard` FUSE 断连）；gRPC 抓帧与 ARM64 翻译运行稳定。迁移在役 `pa-phone-u1` 到 u3 的 runbook（含 `PA_PHONE_HYBRID_PERCEPTION` 灰度开关与回滚）见 `thinkseek/pa` 的 `phone-gateway/ARM64_AVD_MIGRATION.md`。授予 `/dev/kvm` 或使用更高规格宿主机后，首启与 UI 树延迟应显著改善，需按同一命令复测并更新本表。
+
 ## 竞品全景对照表
 
 | 能力维度 | 对标方案（许可 / 路线） | 对方实证特征 | 我方原 `HEAD` 现状 | 四态裁决 | `mobile-sandbox` 落地 |

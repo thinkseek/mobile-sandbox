@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
   GrpcFrameDecoder,
   decodeImageResponse,
@@ -18,6 +20,8 @@ import {
 } from "../src/grpc_client.mjs";
 import {
   FrameChangeTracker,
+  dumpAndroidHierarchy,
+  dumpAndroidHierarchyDetailed,
   formatElementTable,
   parseUiHierarchy,
 } from "../src/hybrid_perception.mjs";
@@ -441,4 +445,171 @@ test("seeded benchmark generator builds balanced 40-case 8-family suite and scal
   assert.equal(new Set(scaled.map((d) => d.id)).size, 80);
   assert.equal(scaled.filter((d) => d.ground_truth === "fail").length, 40);
   assert.equal(scaled.filter((d) => d.ground_truth === "pass").length, 40);
+});
+
+test("capability probe reads abilist64, bridge enablement, and ndk_translation version", async () => {
+  const props = {
+    "ro.build.version.release": "14",
+    "ro.build.version.sdk": "34",
+    "ro.product.cpu.abilist": "x86_64,arm64-v8a",
+    "ro.product.cpu.abilist64": "x86_64,arm64-v8a",
+    "ro.dalvik.vm.native.bridge": "libndk_translation.so",
+    "ro.enable.native.bridge.exec": "1",
+    "ro.ndk_translation.version": "0.2.3",
+    "ro.product.model": "Pixel 5",
+  };
+  const caps = await probeDeviceCapabilities({
+    execAdb: async (args) => ({ stdout: props[args[2]] ?? "", stderr: "" }),
+  });
+  assert.equal(caps.sdk, 34);
+  assert.equal(caps.native_bridge, "libndk_translation.so");
+  assert.equal(caps.native_bridge_active, true);
+  assert.equal(caps.native_bridge_exec_enabled, true);
+  assert.equal(caps.arm64_v8a_listed, true);
+  assert.equal(caps.arm64_capable, true);
+  assert.deepEqual(caps.abilist64, ["x86_64", "arm64-v8a"]);
+  assert.equal(caps.ndk_translation_version, "0.2.3");
+
+  // Legacy API 29 x86-only image: explicit "0" bridge stays visible but inactive.
+  const oldProps = {
+    "ro.build.version.release": "10",
+    "ro.build.version.sdk": "29",
+    "ro.product.cpu.abilist": "x86_64,x86",
+    "ro.dalvik.vm.native.bridge": "0",
+  };
+  const old = await probeDeviceCapabilities({
+    execAdb: async (args) => ({ stdout: oldProps[args[2]] ?? "", stderr: "" }),
+  });
+  assert.equal(old.arm64_capable, false);
+  assert.equal(old.arm64_v8a_listed, false);
+  assert.equal(old.native_bridge, "0");
+  assert.equal(old.native_bridge_active, false);
+
+  // A bridge name with exec disabled and no arm64 ABI entry must not claim arm64 support.
+  const disabledProps = {
+    "ro.product.cpu.abilist": "x86_64,x86",
+    "ro.product.cpu.abilist64": "x86_64",
+    "ro.dalvik.vm.native.bridge": "libhoudini.so",
+    "ro.enable.native.bridge.exec": "0",
+  };
+  const disabled = await probeDeviceCapabilities({
+    execAdb: async (args) => ({ stdout: disabledProps[args[2]] ?? "", stderr: "" }),
+  });
+  assert.equal(disabled.arm64_capable, false);
+  assert.equal(disabled.native_bridge_active, false);
+  assert.equal(disabled.native_bridge_exec_enabled, false);
+
+  // Missing property renders as "none" without throwing.
+  const unset = await probeDeviceCapabilities({ execAdb: async () => ({ stdout: "", stderr: "" }) });
+  assert.equal(unset.native_bridge, "none");
+  assert.equal(unset.native_bridge_active, false);
+  assert.equal(unset.arm64_capable, false);
+});
+
+test("capability probe parses one bulk getprop dump and falls back to per-property calls", async () => {
+  const dump = [
+    "[ro.build.version.release]: [14]",
+    "[ro.build.version.sdk]: [34]",
+    "[ro.product.cpu.abilist]: [x86_64,arm64-v8a]",
+    "[ro.product.cpu.abilist64]: [x86_64,arm64-v8a]",
+    "[ro.dalvik.vm.native.bridge]: [libndk_translation.so]",
+    "[ro.enable.native.bridge.exec]: [1]",
+    "[ro.ndk_translation.version]: [0.2.3]",
+    "[ro.product.model]: [sdk_gphone64_x86_64]",
+  ].join("\n");
+  const calls = [];
+  const caps = await probeDeviceCapabilities({
+    execAdb: async (args) => {
+      calls.push(args);
+      if (args.length === 2 && args[1] === "getprop") return { stdout: dump, stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(caps.arm64_capable, true);
+  assert.equal(caps.native_bridge, "libndk_translation.so");
+  assert.equal(caps.sdk, 34);
+  assert.equal(calls.length, 1);
+
+  // A failing bulk dump retries once, then per-property getprop fills values.
+  const props = {
+    "ro.build.version.release": "14",
+    "ro.build.version.sdk": "34",
+    "ro.product.cpu.abilist": "x86_64,arm64-v8a",
+    "ro.dalvik.vm.native.bridge": "libndk_translation.so",
+  };
+  let bulkCalls = 0;
+  const fallback = await probeDeviceCapabilities({
+    execAdb: async (args) => {
+      if (args.length === 2 && args[1] === "getprop") {
+        bulkCalls += 1;
+        throw new Error("adb timeout");
+      }
+      return { stdout: props[args[2]] ?? "", stderr: "" };
+    },
+  });
+  assert.equal(bulkCalls, 2);
+  assert.equal(fallback.arm64_capable, true);
+  assert.equal(fallback.native_bridge_active, true);
+});
+
+test("uiautomator dump falls back from stdout to a file after timeout and strips stale XML", async () => {
+  const calls = [];
+  const execAdb = async (args) => {
+    calls.push(args);
+    const cmd = args[args.length - 1];
+    if (cmd.includes("/dev/tty")) {
+      const err = new Error("adb timeout");
+      err.code = "ETIMEDOUT";
+      throw err;
+    }
+    if (cmd.includes("ms-ui.xml")) return { stdout: SAMPLE_XML, stderr: "" };
+    return { stdout: "", stderr: "" };
+  };
+  const detailed = await dumpAndroidHierarchyDetailed({ execAdb, timeoutMs: 10, fileTimeoutMs: 20 });
+  assert.equal(detailed.method, "file");
+  assert.equal(detailed.attempts.length, 2);
+  assert.equal(detailed.xml.includes("<hierarchy"), true);
+  assert.ok(detailed.latency_ms >= 0);
+  const fileCmd = calls.map((c) => c[c.length - 1]).find((c) => c.includes("ms-ui.xml") && !c.includes("sleep"));
+  assert.match(fileCmd, /rm -f \/data\/local\/tmp\/ms-ui\.xml/);
+  assert.match(fileCmd, /uiautomator dump \/data\/local\/tmp\/ms-ui\.xml/);
+
+  const xml = await dumpAndroidHierarchy({ execAdb, timeoutMs: 10, fileTimeoutMs: 20 });
+  assert.match(xml, /<hierarchy/);
+});
+
+test("uiautomator dump kills a wedged instrumentation and retries once before giving up", async () => {
+  const calls = [];
+  const execAdb = async (args) => {
+    calls.push(args);
+    const cmd = args[args.length - 1];
+    if (args[1] === "pkill") return { stdout: "", stderr: "" };
+    if (cmd.includes("sleep 2")) return { stdout: SAMPLE_XML, stderr: "" };
+    const err = new Error("timeout");
+    throw err;
+  };
+  const detailed = await dumpAndroidHierarchyDetailed({ execAdb, timeoutMs: 10, fileTimeoutMs: 20 });
+  assert.equal(detailed.method, "file_after_reset");
+  assert.equal(detailed.attempts.length, 3);
+  assert.ok(calls.some((c) => c[1] === "pkill" && c.includes("-f") && /\[u\]iautomator/.test(c.join(" "))));
+
+  const allFail = await dumpAndroidHierarchyDetailed({
+    execAdb: async () => { throw new Error("timeout"); },
+    timeoutMs: 1, fileTimeoutMs: 1,
+  });
+  assert.equal(allFail.method, "failed");
+  assert.equal(allFail.xml, "");
+  assert.equal(allFail.attempts.length, 3);
+});
+
+test("android-launch.sh passes bash syntax and wires emulator shared-library paths", { skip: process.platform === "win32" }, () => {
+  const scriptPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../scripts/android-launch.sh",
+  );
+  execFileSync("bash", ["-n", scriptPath], { stdio: "pipe" });
+  const source = fs.readFileSync(scriptPath, "utf8");
+  assert.match(source, /MOBILE_SANDBOX_EMU_LD_LIBRARY_PATH/);
+  assert.match(source, /qemu-system-x86_64-headless/);
+  assert.match(source, /accel tcg,thread=multi/);
 });
