@@ -14,6 +14,30 @@ export const VERDICT_NAMES = Object.freeze({
   calibration_locked: "calibration_locked",
 });
 
+const WRITE_METHOD_RE = /^(POST|PUT|PATCH|DELETE)$/i;
+
+/**
+ * Tracks the final HTTP write outcome per `(method, path)` endpoint so a transient
+ * 429/502/503 followed by a successful 200/201 retry is not falsely flagged as an L0 failure.
+ */
+export function findUnresolvedWriteErrors(networkEvents = []) {
+  const lastByEndpoint = new Map();
+  for (const e of networkEvents || []) {
+    const method = String(e?.method || "").toUpperCase();
+    if (!WRITE_METHOD_RE.test(method)) continue;
+    const reqPath = String(e?.path || "/");
+    lastByEndpoint.set(`${method} ${reqPath}`, e);
+  }
+  const unresolved = [];
+  for (const e of lastByEndpoint.values()) {
+    const status = Number(e?.status);
+    if (!Number.isFinite(status) || status < 200 || status >= 400 || e?.ok_flag === false) {
+      unresolved.push(e);
+    }
+  }
+  return unresolved;
+}
+
 function toNonNegInt(value) {
   const n = Number(value);
   return Number.isInteger(n) && n >= 0 ? n : -1;
@@ -98,9 +122,7 @@ export function buildEvidenceBundle({
     .map(([k]) => k);
   if (nonceRequired && !nonceVerified) failedL0.push("nonce_not_persisted");
 
-  const writeErrors = networkEvents.filter(
-    (e) => /^(POST|PUT|PATCH|DELETE)$/i.test(String(e.method || "")) && (Number(e.status) >= 400 || e.ok_flag === false),
-  );
+  const writeErrors = findUnresolvedWriteErrors(networkEvents);
   if (writeErrors.length > 0 && !failedL0.includes("network_write_error")) {
     failedL0.push("network_write_error");
   }
@@ -124,7 +146,7 @@ export function buildEvidenceBundle({
     evidence_grounded: hasIndependentEvidence,
     frame_changed: Boolean(beforeHash && afterHash && beforeHash !== afterHash),
     db_diff: dbDiff,
-    network_events: networkEvents.slice(0, 20),
+    network_events: networkEvents.slice(-20),
     untrusted_ui_text: String(uiText || "").slice(0, 2000),
     untrusted_pre_restart_ui_text: String(preRestartUiText || uiText || "").slice(0, 2000),
     untrusted_ui_snapshot: uiNodes.slice(0, 60).map((n) => ({

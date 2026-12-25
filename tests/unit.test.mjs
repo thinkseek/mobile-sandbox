@@ -27,8 +27,9 @@ import { SIMSLIM_KEEP_ALLOWLIST, buildSimctlArgs, buildSimslimArgs } from "../sr
 import { createSandboxGateway } from "../src/gateway.mjs";
 import { MCP_TOOLS, handleMcpRequest } from "../src/mcp_server.mjs";
 import { parseAgentAction, runVisionTask } from "../src/vision_agent.mjs";
-import { buildEvidenceBundle, runKernelInvariantChecks, verifyTask } from "../src/verifier.mjs";
+import { buildEvidenceBundle, findUnresolvedWriteErrors, runKernelInvariantChecks, verifyTask } from "../src/verifier.mjs";
 import { NetworkRecorder, captureEvidenceWithRestart } from "../src/evidence_collector.mjs";
+import { BENCHMARK_FAMILIES, buildBenchmarkScenarioDefs } from "../src/honeypots.mjs";
 import { DatabaseSync } from "node:sqlite";
 
 const TINY_PNG = Buffer.from(
@@ -388,7 +389,56 @@ test("real side-effect collector detects SQLite persistence, restart loss, HTTP 
     assert.equal(loss.bundle.persistence_ok, false);
     assert.equal(loss.bundle.nonce_verified, false);
     assert.equal(loss.meta.lost_after_restart, true);
+
+    // Transient 503 followed by 201 retry to the same endpoint must NOT false-trigger L0 network_write_error.
+    const retryRec = new NetworkRecorder();
+    const retryRes = await captureEvidenceWithRestart({
+      dbPath, recorder: retryRec, nonce: "nonce_retry_ok", expectWrite: true,
+      async runAction() {
+        retryRec.record({ method: "POST", path: "/api/items", status: 503, body: "retry1", okFlag: false });
+        const db = new DatabaseSync(dbPath);
+        db.prepare("INSERT INTO items (body) VALUES (?)").run("saved nonce_retry_ok");
+        db.close();
+        retryRec.record({ method: "POST", path: "/api/items", status: 201, body: "retry2", okFlag: true });
+        return { uiText: "Saved" };
+      },
+      async restartAndRead() { return { uiText: "saved nonce_retry_ok" }; },
+    });
+    assert.equal(retryRes.bundle.l0_ok, true);
+    assert.equal(retryRes.bundle.persistence_ok, true);
+    assert.equal(retryRes.bundle.nonce_verified, true);
+    assert.equal(retryRes.meta.write_errors, false);
+
+    // Unresolved error on a second distinct endpoint or after a prior success is still caught.
+    assert.equal(findUnresolvedWriteErrors([
+      { method: "POST", path: "/api/a", status: 201, ok_flag: true },
+      { method: "POST", path: "/api/b", status: 500, ok_flag: false },
+    ]).length, 1);
+    assert.equal(findUnresolvedWriteErrors([
+      { method: "POST", path: "/api/a", status: 201, ok_flag: true },
+      { method: "POST", path: "/api/a", status: 500, ok_flag: false },
+    ]).length, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("seeded benchmark generator builds balanced 40-case 8-family suite and scales cleanly", () => {
+  const defsA = buildBenchmarkScenarioDefs({ count: 40, seed: 20261225 });
+  const defsB = buildBenchmarkScenarioDefs({ count: 40, seed: 20261225 });
+  assert.equal(defsA.length, 40);
+  assert.deepEqual(defsA.map((d) => [d.id, d.nonce]), defsB.map((d) => [d.id, d.nonce]));
+  assert.equal(defsA.filter((d) => d.ground_truth === "fail").length, 20);
+  assert.equal(defsA.filter((d) => d.ground_truth === "pass").length, 20);
+  assert.equal(new Set(defsA.map((d) => d.id)).size, 40);
+  const fams = new Set(defsA.map((d) => d.family));
+  for (const fam of BENCHMARK_FAMILIES) assert.ok(fams.has(fam), `missing family ${fam}`);
+  assert.equal(defsA.filter((d) => !d.requires_nonce).length, 8);
+  assert.ok(defsA.filter((d) => !d.requires_nonce).every((d) => d.nonce === ""));
+
+  const scaled = buildBenchmarkScenarioDefs({ count: 80, seed: 20261225 });
+  assert.equal(scaled.length, 80);
+  assert.equal(new Set(scaled.map((d) => d.id)).size, 80);
+  assert.equal(scaled.filter((d) => d.ground_truth === "fail").length, 40);
+  assert.equal(scaled.filter((d) => d.ground_truth === "pass").length, 40);
 });

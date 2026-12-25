@@ -98,9 +98,16 @@ async function main() {
     return;
   }
   if (cmd === "honeypots") {
-    const scenarios = await runHoneypotScenarios({ saveScreenshotsDir: flag("--screenshots") });
+    const count = Number(flag("--count", "40"));
+    const seed = Number(flag("--seed", "20261225"));
+    const scenarios = await runHoneypotScenarios({
+      count,
+      seed,
+      saveScreenshotsDir: flag("--screenshots"),
+      captureScreenshots: !argv.includes("--no-screenshots"),
+    });
     console.log(JSON.stringify(scenarios.map((s) => ({
-      id: s.id, kind: s.kind, ground_truth: s.ground_truth,
+      id: s.id, family: s.family, kind: s.kind, ground_truth: s.ground_truth,
       l0_ok: s.bundle.l0_ok, failed_l0: s.bundle.failed_l0,
       persistence_ok: s.bundle.persistence_ok, nonce_verified: s.bundle.nonce_verified,
       inserted: s.meta.restart_inserted,

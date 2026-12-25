@@ -28,7 +28,7 @@
     "test": "node --test tests/unit.test.mjs",
     "doctor": "node src/cli.mjs doctor",
     "calibrate": "node src/cli.mjs calibrate",
-    "eval:export": "node src/eval_baseline.mjs --export-dir ./artifacts/eval",
+    "eval:export": "node src/eval_baseline.mjs --export-dir ./artifacts/eval-40 --count 40 --seed 20261225 --shards 4",
     "serve": "node src/cli.mjs serve",
     "mcp": "node src/mcp_server.mjs"
   }

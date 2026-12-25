@@ -20,9 +20,9 @@ flowchart LR
 
 ```bash
 node src/cli.mjs doctor
-npm run calibrate     # 8 项纯 JS 判决核不变量单测
-node src/cli.mjs honeypots  # 3 个真实 Chrome+SQLite 对抗蜜罐 + 2 正向任务
-npm run eval:export   # 导出基线与加固版 prompt 与 PNG 截图
+npm run calibrate                       # 8 项纯 JS 判决核不变量单测
+node src/cli.mjs honeypots --count 40   # 40 场景 8 大类真实 Chrome+SQLite 基准（支持扩展至 80/120+）
+npm run eval:export                     # 导出 40 场景 120 条不透明盲测分片 prompt 与截图
 npm test
 ```
 

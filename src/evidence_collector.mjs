@@ -9,7 +9,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { frameDigest } from "./hybrid_perception.mjs";
-import { buildEvidenceBundle } from "./verifier.mjs";
+import { buildEvidenceBundle, findUnresolvedWriteErrors } from "./verifier.mjs";
 
 const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -139,9 +139,7 @@ export async function captureEvidenceWithRestart({
   const restartDiff = diffSqlite(beforeDb, afterRestartDb, { nonce });
   const lostAfterRestart = diffSqlite(afterActionDb, afterRestartDb).deleted > 0;
   const networkEvents = recorder ? recorder.snapshot() : (actionOut.networkEvents || []);
-  const writeErrors = networkEvents.some(
-    (e) => /^(POST|PUT|PATCH|DELETE)$/i.test(e.method) && (e.status >= 400 || e.ok_flag === false),
-  );
+  const writeErrors = findUnresolvedWriteErrors(networkEvents).length > 0;
   const persistenceOk = !lostAfterRestart && !writeErrors && (!expectWrite || restartDiff.inserted > 0);
   const nonceVerified = !nonce || Boolean(restartDiff.nonce_in_added_rows);
 
@@ -265,6 +263,6 @@ export async function withHeadlessChrome(fn, { chromiumBin = findChromiumBin() }
       const t = setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} r(); }, 2000);
       proc.once("exit", () => { clearTimeout(t); r(); });
     });
-    fs.rmSync(profileDir, { recursive: true, force: true });
+    try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }); } catch {}
   }
 }
