@@ -53,7 +53,7 @@ MOBILE_SANDBOX_TMPDIR=/data01/autoprogram/tmp/u3-tmp \
 2. **ABI 探针**：单次 `getprop` 全量解析（10 s 超时 + 失败重试 + 逐项回退），新增 `native_bridge_active`、`native_bridge_exec_enabled`、`abilist64`、`ndk_translation_version`、`arm64_v8a_listed`，避免高负载并发超时造成 `arm64_capable=false` 假阴性。
 3. **UIAutomator 超时回退**：`/dev/tty` 快路径（1.8 s）→ `/data/local/tmp/ms-ui.xml` 文件路径（先 `rm` 旧文件防陈旧 XML 被误读，默认 12 s，`MOBILE_SANDBOX_UI_FILE_MS` 可调）→ 以 `[u]iautomator` 自安全 `pkill` 清理卡死 instrumentation 后用更长预算（默认 25 s）重试；返回 `method/attempts/error/latency_ms` 诊断元数据；全部失败才由 `vision_agent` 熔断到纯 gRPC `vision`，不再每步硬等。
 
-**诚实边界**：在 n252 无 `/dev/kvm` 的 MTTCG 下，Android 14 Google APIs 首启 dexopt 与 `system_server` watchdog/ANR 会让 UIAutomator bridge 偶发不可用（本次实测到 `null root node` 与 `/sdcard` FUSE 断连）；gRPC 抓帧与 ARM64 翻译运行稳定。迁移在役 `pa-phone-u1` 到 u3 的 runbook（含 `PA_PHONE_HYBRID_PERCEPTION` 灰度开关与回滚）见 `thinkseek/pa` 的 `phone-gateway/ARM64_AVD_MIGRATION.md`。授予 `/dev/kvm` 或使用更高规格宿主机后，首启与 UI 树延迟应显著改善，需按同一命令复测并更新本表。
+**诚实边界**：在 n252 无 `/dev/kvm` 的 MTTCG 下，Android 14 Google APIs 首启 dexopt 与 `system_server` watchdog/ANR 会让 UIAutomator bridge 偶发不可用（本次实测到 `null root node` 与 `/sdcard` FUSE 断连）；gRPC 抓帧与 ARM64 翻译运行稳定。迁移在役 `pa-phone-u1` 到 u3 的 runbook（含 `PA_PHONE_HYBRID_PERCEPTION` 灰度开关与回滚）见 `thinkseek/pa` 的 `phone-gateway/phone_agent.mjs` 文件头注释。授予 `/dev/kvm` 或使用更高规格宿主机后，首启与 UI 树延迟应显著改善，需按同一命令复测并更新本表。
 
 ## 竞品全景对照表
 
