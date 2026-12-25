@@ -156,7 +156,10 @@ export function enforceHumanTakeoverSafety(act, matchedNode = null) {
   return act;
 }
 
-export function parseAgentAction(rawText, { width = 540, height = 960, elements = [], step = 1, maxSteps = 16 } = {}) {
+export function parseAgentAction(rawText, {
+  width = 540, height = 960, elements = [], step = 1, maxSteps = 16,
+  defaultLabels = DEFAULT_LABELS, humanTakeoverReason = HUMAN_TAKEOVER_DEFAULT_REASON,
+} = {}) {
   const obj = typeof rawText === "string" ? extractFirstJsonObject(rawText) : rawText;
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("parsed VLM action must be a JSON object");
   const action = String(obj.action || "").trim().toLowerCase();
@@ -174,7 +177,7 @@ export function parseAgentAction(rawText, { width = 540, height = 960, elements 
 
   const out = {
     thought: String(obj.thought || "").slice(0, 400),
-    label: String(obj.label || "").trim().slice(0, 80) || DEFAULT_LABELS[action] || "Device action",
+    label: String(obj.label || "").trim().slice(0, 80) || defaultLabels[action] || DEFAULT_LABELS[action] || "Device action",
     action,
     element_id: matched ? matched.id : 0,
     x: clampCoord(matched ? matched.cx : (obj.x ?? 0), width),
@@ -216,13 +219,14 @@ export function parseAgentAction(rawText, { width = 540, height = 960, elements 
     throw new Error(`invalid target for agent action: ${action}`);
   }
   if (guard.verdict === MobileSandboxActionGuardVerdict.ForceNeedHuman) {
+    const fallbackLabel = defaultLabels.need_human || DEFAULT_LABELS.need_human;
     const reason = out.action === "need_human"
-      ? (out.reason || out.summary || HUMAN_TAKEOVER_DEFAULT_REASON)
-      : HUMAN_TAKEOVER_DEFAULT_REASON;
+      ? (out.reason || out.summary || humanTakeoverReason)
+      : humanTakeoverReason;
     return {
       ...out,
       action: "need_human",
-      label: out.action === "need_human" ? (out.label || DEFAULT_LABELS.need_human) : DEFAULT_LABELS.need_human,
+      label: out.action === "need_human" ? (out.label || fallbackLabel) : fallbackLabel,
       reason,
       summary: out.action === "need_human" ? (out.summary || reason) : reason,
     };
@@ -313,7 +317,7 @@ async function waitForUiSettle({ grpc, beforePng, vlmWidth, vlmHeight, minWaitMs
   }
 }
 
-function appendArchiveRecord(archiveDir, pngBuf, record) {
+function appendArchiveRecord(archiveDir, pngBuf, record, archiveFileName = "agent-trace.jsonl") {
   if (!archiveDir) return;
   try {
     fs.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
@@ -326,7 +330,7 @@ function appendArchiveRecord(archiveDir, pngBuf, record) {
       const shotPath = path.join(shotsDir, `${screenshotSha}.png`);
       if (!fs.existsSync(shotPath)) fs.writeFileSync(shotPath, pngBuf, { mode: 0o600 });
     }
-    fs.appendFileSync(path.join(archiveDir, "agent-trace.jsonl"), `${JSON.stringify({ ts_ms: Date.now(), screenshot_sha256: screenshotSha, screenshot_file: screenshotFile, ...record })}\n`, { mode: 0o600 });
+    fs.appendFileSync(path.join(archiveDir, archiveFileName), `${JSON.stringify({ ts_ms: Date.now(), screenshot_sha256: screenshotSha, screenshot_file: screenshotFile, ...record })}\n`, { mode: 0o600 });
   } catch {}
 }
 
@@ -338,32 +342,42 @@ export async function runVisionTask({
   vlmMaxTokens = Math.max(128, Math.min(4096, Math.trunc(Number(process.env.MOBILE_SANDBOX_VLM_MAX_TOKENS || process.env.PA_PHONE_VLM_MAX_TOKENS)) || 512)),
   vlmReasoningEffort = process.env.MOBILE_SANDBOX_VLM_REASONING_EFFORT || process.env.PA_PHONE_VLM_REASONING_EFFORT || "",
   vlmToken = "", onStep = null, width = grpc?.width || 540, height = grpc?.height || 960,
-  vlmWidth = Math.min(width, Number(process.env.MOBILE_SANDBOX_VLM_WIDTH || 360)),
-  vlmHeight = Math.min(height, Number(process.env.MOBILE_SANDBOX_VLM_HEIGHT || 640)),
+  vlmWidth = Math.min(width, Number(process.env.MOBILE_SANDBOX_VLM_WIDTH || process.env.PA_PHONE_VLM_WIDTH || 360)),
+  vlmHeight = Math.min(height, Number(process.env.MOBILE_SANDBOX_VLM_HEIGHT || process.env.PA_PHONE_VLM_HEIGHT || 640)),
   settleMs = 500, fetchImpl = fetch, execAdb = runAdb, dumpHierarchy = dumpAndroidHierarchy,
-  archiveDir = String(process.env.MOBILE_SANDBOX_ARCHIVE_DIR || "").trim(),
+  archiveDir = String(process.env.MOBILE_SANDBOX_ARCHIVE_DIR || process.env.PA_PHONE_ARCHIVE_DIR || "").trim(),
+  archiveFileName = "agent-trace.jsonl",
+  systemPromptBuilder = buildSystemPrompt,
+  userTextBuilder = null,
+  defaultLabels = DEFAULT_LABELS,
+  humanTakeoverReason = HUMAN_TAKEOVER_DEFAULT_REASON,
+  maxStepsSummary = "Reached max steps without completion.",
+  doneSummary = "Completed.",
+  tokenLoader = loadVlmToken,
 }) {
   const cleanGoal = String(goal || "").trim();
   if (!cleanGoal) throw new Error("goal must be a non-empty string");
   const cleanFeedback = String(feedback || "").trim();
   const hybrid = perception !== "vision";
   const limit = Math.max(1, Math.min(16, Math.trunc(Number(maxSteps) || 8)));
-  const token = loadVlmToken(vlmToken);
+  const token = tokenLoader(vlmToken);
   const scaleX = width / vlmWidth, scaleY = height / vlmHeight;
-  const systemPrompt = buildSystemPrompt(vlmWidth, vlmHeight, hybrid);
+  const systemPrompt = systemPromptBuilder(vlmWidth, vlmHeight, hybrid);
   const steps = [];
   const taskT0 = Date.now();
   let totalCaptureMs = 0, totalVlmMs = 0, totalExecMs = 0, totalSettleMs = 0, totalPromptTokens = 0, totalCompletionTokens = 0;
-  let status = "max_steps", summary = "Reached max steps without completion.", needsHumanReason = "", lastPng = Buffer.alloc(0);
+  let status = "max_steps", summary = maxStepsSummary, needsHumanReason = "", lastPng = Buffer.alloc(0);
   let hierarchyEnabled = hybrid;
   let effectivePerception = hybrid ? "hybrid" : "vision";
+  let lastNodeCount = 0;
 
   for (let stepNum = 1; stepNum <= limit; stepNum++) {
     const t0 = Date.now();
-    const [png, xml] = await Promise.all([
+    const [png, hierarchy] = await Promise.all([
       grpc.getScreenshot({ width: vlmWidth, height: vlmHeight }),
       hierarchyEnabled ? dumpHierarchy({ adbBin, serial: adbSerial, execAdb }) : Promise.resolve(""),
     ]);
+    const xml = typeof hierarchy === "string" ? hierarchy : (hierarchy?.xml || "");
     const captureMs = Date.now() - t0;
     totalCaptureMs += captureMs;
     lastPng = png;
@@ -371,21 +385,22 @@ export async function runVisionTask({
     const elements = hierarchyEnabled && xml
       ? parseUiHierarchy(xml, { targetWidth: vlmWidth, targetHeight: vlmHeight })
       : [];
+    lastNodeCount = elements.length;
     // Circuit-break slow/unavailable UIAutomator dumps so subsequent steps stay on fast gRPC vision.
     if (hierarchyEnabled && !xml) {
       hierarchyEnabled = false;
       effectivePerception = "vision";
     }
-    const history = steps.length ? steps.map((s) => `${s.step}. [${s.action}] ${s.label}`).join("\n") : "(none)";
-    const userTextParts = [
-      `Goal: ${cleanGoal}`,
-      `Step: ${stepNum}/${limit}`,
-      `History:\n${history}`,
-    ];
-    if (hybrid) userTextParts.push(`UI Nodes (${elements.length}):\n${formatElementTable(elements)}`);
-    if (cleanFeedback) userTextParts.push(`Verification Feedback (independent device checks):\n${cleanFeedback}`);
-    userTextParts.push("Inspect the frame and reply with strict JSON.");
-    const userText = userTextParts.join("\n");
+    const userText = userTextBuilder
+      ? userTextBuilder({ goal: cleanGoal, stepNum, limit, steps, elements, hierarchyEnabled, feedback: cleanFeedback, formatElementTable })
+      : [
+          `Goal: ${cleanGoal}`,
+          `Step: ${stepNum}/${limit}`,
+          `History:\n${steps.length ? steps.map((s) => `${s.step}. [${s.action}] ${s.label}`).join("\n") : "(none)"}`,
+          ...(hierarchyEnabled ? [`UI Nodes (${elements.length}):\n${formatElementTable(elements)}`] : []),
+          ...(cleanFeedback ? [`Verification Feedback (independent device checks):\n${cleanFeedback}`] : []),
+          "Inspect the frame and reply with strict JSON.",
+        ].join("\n");
 
     const tv0 = Date.now();
     const vlmResp = await callVlm({ vlmUrl, vlmModel, vlmToken: token, vlmMaxTokens, vlmReasoningEffort, systemPrompt, userText, pngBuf: png, fetchImpl });
@@ -394,7 +409,10 @@ export async function runVisionTask({
     totalPromptTokens += vlmResp.usage.prompt_tokens;
     totalCompletionTokens += vlmResp.usage.completion_tokens;
 
-    const rawAct = parseAgentAction(vlmResp.text, { width: vlmWidth, height: vlmHeight, elements, step: stepNum, maxSteps: limit });
+    const rawAct = parseAgentAction(vlmResp.text, {
+      width: vlmWidth, height: vlmHeight, elements, step: stepNum, maxSteps: limit,
+      defaultLabels, humanTakeoverReason,
+    });
     const act = {
       ...rawAct,
       x: clampCoord(Math.round(rawAct.x * scaleX), width),
@@ -402,14 +420,19 @@ export async function runVisionTask({
       x2: clampCoord(Math.round(rawAct.x2 * scaleX), width),
       y2: clampCoord(Math.round(rawAct.y2 * scaleY), height),
     };
-    appendArchiveRecord(archiveDir, png, { goal: cleanGoal, step: stepNum, model: vlmModel, perception, node_count: elements.length, action: act, usage: vlmResp.usage, capture_ms: captureMs, vlm_ms: vlmMs });
+    appendArchiveRecord(archiveDir, png, {
+      goal: cleanGoal, step: stepNum, max_steps: limit, model: vlmModel,
+      perception: effectivePerception, node_count: elements.length,
+      system_prompt: systemPrompt, user_text: userText, raw_vlm_reply: vlmResp.text,
+      parsed_action: act, action: act, usage: vlmResp.usage, capture_ms: captureMs, vlm_ms: vlmMs,
+    }, archiveFileName);
 
     if (act.action === "done" || act.action === "need_human") {
       const rec = { step: stepNum, action: act.action, element_id: act.element_id, label: act.label, capture_ms: captureMs, vlm_ms: vlmMs, exec_ms: 0, settle_ms: 0, elapsed_ms: Date.now() - t0 };
       steps.push(rec); onStep?.(rec);
       status = act.action;
-      if (act.action === "need_human") { needsHumanReason = act.reason || HUMAN_TAKEOVER_DEFAULT_REASON; summary = act.summary || needsHumanReason; }
-      else { summary = act.summary || act.label || "Completed."; }
+      if (act.action === "need_human") { needsHumanReason = act.reason || humanTakeoverReason; summary = act.summary || needsHumanReason; }
+      else { summary = act.summary || act.label || doneSummary; }
       break;
     }
 
@@ -435,7 +458,10 @@ export async function runVisionTask({
   let finalPng = lastPng;
   try { finalPng = await grpc.getScreenshot({ width, height }); } catch {}
   return {
-    ok: true, status, summary, needs_human_reason: needsHumanReason, steps, model: vlmModel, perception, effective_perception: effectivePerception,
+    ok: true, status, summary, needs_human_reason: needsHumanReason, steps, model: vlmModel,
+    perception: hybrid ? "hybrid" : "vision",
+    effective_perception: effectivePerception,
+    node_count: lastNodeCount,
     timing: {
       total_ms: Date.now() - taskT0, capture_ms: totalCaptureMs, vlm_ms: totalVlmMs, exec_ms: totalExecMs, settle_ms: totalSettleMs,
       vlm_resolution: `${vlmWidth}x${vlmHeight}`, prompt_tokens: totalPromptTokens, completion_tokens: totalCompletionTokens,
