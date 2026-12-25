@@ -12,6 +12,14 @@ import { EmulatorGrpcClient, clampCoord, findAdbBin, mapKeyName, runAdb, sleep }
 import { applyPersona, injectSms, probeAndroidHost, probeDeviceCapabilities, readSmsInbox } from "./driver_android.mjs";
 import { dumpAndroidHierarchy, frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
 import { posixSingleQuote, runVisionTask, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
+import { captureAndroidEvidence } from "./evidence_collector.mjs";
+import { normalizeRubric, verifyTask } from "./verifier.mjs";
+import {
+  MobileSandboxVmState,
+  MobileSandboxVmEvent,
+  MobileSandboxVmTransitionStatus,
+  mobile_sandbox_vm_transition,
+} from "./generated/cairn_verified.ts";
 
 const SNAPSHOT_NAME_RE = /^[a-zA-Z0-9_-]{1,40}$/;
 const USER_ID_RE = /^[a-zA-Z0-9._-]{1,48}$/;
@@ -259,7 +267,17 @@ export function createSandboxGateway({
       grpcClient: client,
       broadcaster: new FrameBroadcaster({ grpc: client, width, height }),
       lastPngFrame: null, lastPngAt: 0, lastActivityAt: Date.now(), autoPaused: false, knownRunning: false, panelSynced: false, lastResumeMs: 0,
-      agentRunning: false, lastTask: null,
+      agentRunning: false, lastTask: null, vmState: MobileSandboxVmState.Paused, vmEpoch: 0,
+      transitionVm(event) {
+        const tr = mobile_sandbox_vm_transition({
+          state: slot.vmState,
+          event,
+          active_streams: slot.broadcaster.clients.size,
+        });
+        slot.vmState = tr.next_state;
+        slot.vmEpoch += 1;
+        return tr;
+      },
       async ensurePanelSize() {
         if (slot.panelSynced || !slot.adbSerial) return;
         try {
@@ -274,8 +292,16 @@ export function createSandboxGateway({
       },
       async ensureAwake() {
         slot.lastActivityAt = Date.now();
-        if (slot.autoPaused || !slot.knownRunning) {
+        if (slot.vmState === MobileSandboxVmState.Paused || !slot.knownRunning) {
           const vm = await client.getVmState();
+          if (vm.state === "INTERNAL_ERROR") {
+            slot.transitionVm(MobileSandboxVmEvent.Fault);
+            throw Object.assign(new Error("emulator reported an internal error"), { status: 503, code: "vm_faulted" });
+          }
+          const wake = slot.transitionVm(MobileSandboxVmEvent.Wake);
+          if (wake.status !== MobileSandboxVmTransitionStatus.Allowed) {
+            throw Object.assign(new Error("emulator is faulted; recover before waking"), { status: 503, code: "vm_faulted" });
+          }
           if (vm.state !== "RUNNING") {
             const t0 = Date.now();
             await client.setVmState("RUNNING");
@@ -294,14 +320,18 @@ export function createSandboxGateway({
   const idleTimer = idlePauseMs > 0 ? setInterval(async () => {
     const now = Date.now();
     for (const s of slots.values()) {
-      if (s.autoPaused || s.agentRunning || s.broadcaster.clients.size > 0) continue;
-      if (now - s.lastActivityAt >= idlePauseMs) {
-        const vm = await s.grpcClient.getVmState().catch(() => null);
+      if (now - s.lastActivityAt < idlePauseMs) continue;
+      if (s.agentRunning || s.broadcaster.clients.size > 0 || s.vmState !== MobileSandboxVmState.Running) continue;
+      const epoch = s.vmEpoch;
+      const vm = await s.grpcClient.getVmState().catch(() => null);
+      if (s.vmEpoch !== epoch || s.agentRunning || s.broadcaster.clients.size > 0 || s.vmState !== MobileSandboxVmState.Running) continue;
+      const tr = s.transitionVm(MobileSandboxVmEvent.IdleTimeout);
+      if (tr.status === MobileSandboxVmTransitionStatus.Allowed && tr.should_call_pause) {
         if (vm?.state === "RUNNING") {
           await s.grpcClient.setVmState("PAUSED").catch(() => {});
-          s.autoPaused = true;
-          s.knownRunning = false;
         }
+        s.autoPaused = true;
+        s.knownRunning = false;
       }
     }
   }, Math.min(idlePauseMs, 15_000)) : null;
@@ -310,6 +340,72 @@ export function createSandboxGateway({
   const pickSlot = (urlObj, req) => {
     const requested = urlObj.searchParams.get("phone") || req.headers["x-sandbox-phone-id"] || req.headers["x-pa-phone-id"] || "";
     return requested ? slots.get(String(requested).trim()) || null : defaultSlot;
+  };
+
+  const validateVerifyConfig = (values = {}) => {
+    if (!values || typeof values !== "object" || Array.isArray(values)) {
+      throw Object.assign(new Error("verify config must be a JSON object"), { status: 400, code: "invalid_verify" });
+    }
+    if (values.bundle !== undefined) {
+      throw Object.assign(new Error("caller-supplied bundle is not accepted on /verify; evidence must be captured from the device"), { status: 400, code: "untrusted_bundle_rejected" });
+    }
+    if (values.l0_checks !== undefined) {
+      throw Object.assign(new Error("caller-supplied l0_checks are not accepted on /verify"), { status: 400, code: "untrusted_l0_rejected" });
+    }
+    const rubric = normalizeRubric(values.rubric);
+    const hasRubricItems = ["essential", "important", "optional", "pitfall"].some((k) => rubric[k].length > 0);
+    if (hasRubricItems) {
+      throw Object.assign(new Error("rubric criteria require an external judge; gateway /verify runs deterministic L0 Android checks only"), { status: 400, code: "judge_required" });
+    }
+    const nonce = String(values.nonce || "").trim();
+    const expectedPackage = String(values.expected_package || "").trim();
+    const expectedTimezone = String(values.expected_timezone || "").trim();
+    const expectedSender = String(values.expected_sender || "").trim();
+    const settingsKeys = Array.isArray(values.settings_keys) ? values.settings_keys : [];
+    if (values.expected_package !== undefined && !validatePackageName(expectedPackage)) {
+      throw Object.assign(new Error("invalid expected_package"), { status: 400, code: "invalid_package" });
+    }
+    if (values.expected_timezone !== undefined && !expectedTimezone) {
+      throw Object.assign(new Error("expected_timezone must be non-empty"), { status: 400, code: "invalid_timezone" });
+    }
+    if (!nonce && !expectedPackage && !expectedTimezone && settingsKeys.length === 0) {
+      throw Object.assign(new Error("at least one verification assertion is required (nonce, expected_package, expected_timezone, or settings_keys)"), { status: 400, code: "missing_verification_assertion" });
+    }
+    return {
+      nonce,
+      expectedPackage,
+      expectedTimezone,
+      expectedSender,
+      checkSms: Boolean(values.check_sms),
+      smsLimit: values.sms_limit || 5,
+      minSmsDateMs: Number(values.min_sms_date_ms) || 0,
+      settingsKeys,
+      rubric,
+    };
+  };
+
+  const verifyAndroid = async (slot, { goal, cfg, beforePng = null, afterPng = null, beforeSms = null }) => {
+    const captured = await captureAndroidEvidence({
+      grpc: slot.grpcClient, adbBin, serial: slot.adbSerial, execAdb,
+      nonce: cfg.nonce,
+      expectedPackage: cfg.expectedPackage,
+      expectedTimezone: cfg.expectedTimezone,
+      expectedSender: cfg.expectedSender,
+      checkSms: cfg.checkSms,
+      smsLimit: cfg.smsLimit,
+      minSmsDateMs: cfg.minSmsDateMs,
+      beforeSms,
+      settingsKeys: cfg.settingsKeys,
+      beforePng,
+      afterPng,
+    });
+    const verification = await verifyTask({
+      goal: goal || "verify android state",
+      rubric: cfg.rubric,
+      bundle: captured.bundle,
+      swapCheck: false,
+    });
+    return { verification, evidence: captured.bundle, meta: captured.meta || {} };
   };
 
   const server = http.createServer(async (req, res) => {
@@ -470,7 +566,18 @@ export function createSandboxGateway({
       }
       if (method === "POST" && pathname === "/power") {
         const b = await readJsonBody(req), state = String(b.state || "").toLowerCase();
-        if (state !== "pause" && state !== "resume") return sendJson(res, 400, { ok: false, error: "invalid_state" });
+        const event = state === "pause" ? MobileSandboxVmEvent.ManualPause
+          : state === "resume" ? MobileSandboxVmEvent.ManualResume
+            : state === "recover" ? MobileSandboxVmEvent.Recover : null;
+        if (event === null) return sendJson(res, 400, { ok: false, error: "invalid_state" });
+        const tr = slot.transitionVm(event);
+        if (tr.status === MobileSandboxVmTransitionStatus.Conflict) return sendJson(res, 409, { ok: false, error: "agent_busy" });
+        if (tr.status === MobileSandboxVmTransitionStatus.Rejected) return sendJson(res, 503, { ok: false, error: "vm_faulted" });
+        if (event === MobileSandboxVmEvent.Recover) {
+          slot.autoPaused = true;
+          slot.knownRunning = false;
+          return sendJson(res, 200, { ok: true, vm_state: "PAUSED" });
+        }
         const vm = await grpcClient.setVmState(state === "pause" ? 3 : 1);
         slot.autoPaused = state === "pause";
         slot.knownRunning = state !== "pause";
@@ -478,18 +585,45 @@ export function createSandboxGateway({
       }
       if (method === "POST" && pathname === "/agent/run") {
         const b = await readJsonBody(req);
+        const verifyCfg = b.verify !== undefined && b.verify !== null ? validateVerifyConfig(b.verify) : null;
         if (slot.agentRunning) return sendJson(res, 409, { ok: false, error: "agent_busy" });
+        const start = slot.transitionVm(MobileSandboxVmEvent.AgentStart);
+        if (start.status === MobileSandboxVmTransitionStatus.Conflict) return sendJson(res, 409, { ok: false, error: "agent_busy" });
+        if (start.status === MobileSandboxVmTransitionStatus.Rejected) return sendJson(res, 503, { ok: false, error: "vm_faulted" });
         slot.agentRunning = true;
         try {
           await slot.ensureAwake();
+          const beforePng = verifyCfg
+            ? await grpcClient.getScreenshot({ width: slot.width, height: slot.height, format: 0 }).catch(() => null)
+            : null;
+          const beforeSms = verifyCfg?.checkSms
+            ? await readSmsInbox({ limit: verifyCfg.smsLimit, adbBin, serial: slot.adbSerial, execAdb }).catch(() => [])
+            : null;
           const result = await runVisionTask({
             goal: b.goal, maxSteps: b.max_steps || 8, perception: b.perception || "hybrid",
             grpc: grpcClient, adbBin, adbSerial: slot.adbSerial, width: slot.width, height: slot.height,
             settleMs: b.settle_ms ?? 500, fetchImpl, execAdb, dumpHierarchy,
           });
+          if (verifyCfg) {
+            const afterPng = result.final_screenshot_b64 ? Buffer.from(result.final_screenshot_b64, "base64") : null;
+            const verified = await verifyAndroid(slot, { goal: b.goal, cfg: verifyCfg, beforePng, afterPng, beforeSms });
+            result.verification = verified.verification;
+            result.evidence = verified.evidence;
+            result.verify_meta = verified.meta;
+          }
           slot.lastTask = result;
           return sendJson(res, 200, result);
-        } finally { slot.agentRunning = false; }
+        } finally {
+          slot.agentRunning = false;
+          slot.transitionVm(MobileSandboxVmEvent.AgentFinish);
+        }
+      }
+      if (method === "POST" && pathname === "/verify") {
+        const b = await readJsonBody(req);
+        const cfg = validateVerifyConfig(b);
+        await slot.ensureAwake();
+        const verified = await verifyAndroid(slot, { goal: b.goal, cfg });
+        return sendJson(res, 200, { ok: true, phone_id: slot.id, ...verified });
       }
       return sendJson(res, 404, { ok: false, error: "not_found" });
     } catch (err) {

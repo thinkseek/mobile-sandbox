@@ -1,0 +1,18 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": "zig-cc-llvm",
+  "compiler": "0.14.1",
+  "sources": [
+    {"path": "sandbox_kernel.ca", "sha256": "ad69f9ad1f562ee174dbe2851629643aebeafd0626e26dcd8799466d1ecc0109"}
+  ],
+  "canonical_ir_sha256": "0862f42604f3358f48141817fc7c1a2f5ff4f002d904500e15f469628a6f2708",
+  "verify_llvm_ir_sha256": "ad3b7cfcd75853ee846ac9e93d054d1dfbe0efa884d6bb5116a29e3a3f880867",
+  "release_llvm_ir_sha256": "f079d7766ee152400e4771bb8f90b9fa99fe8cdb2f69e8565dcf5c8639344729",
+  "header_sha256": "aa0785330cd7c0d6dffb170e618292d2e0f9b7902e26352cf558d362cf46ec2e",
+  "ts_sha256": "1e4ff4fa420a4a5fba5faf0d4ba41e4298b48534144d6c1eea1642a09661e47b",
+  "native_archive_sha256": "e0fac80e5dc2cc5f7371dbfe4b907fed651c575f7ca45b57ff807116b6cd4aff",
+  "verified_cases": 13536,
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_bindings": []
+}

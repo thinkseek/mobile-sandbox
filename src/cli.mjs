@@ -9,7 +9,7 @@ import { dumpAndroidHierarchy, formatElementTable, parseUiHierarchy } from "./hy
 import { createSandboxGateway } from "./gateway.mjs";
 import { AccountVault } from "./vault.mjs";
 import { runKernelInvariantChecks } from "./verifier.mjs";
-import { runHoneypotScenarios } from "./honeypots.mjs";
+import { runHoneypotScenarios } from "../benchmarks/web_honeypots.mjs";
 import { runVisionTask } from "./vision_agent.mjs";
 
 const argv = process.argv.slice(2);

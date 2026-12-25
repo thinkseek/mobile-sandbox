@@ -125,11 +125,11 @@ export async function injectSms({ sender, message, adbBin = findAdbBin(), serial
  * Reads recent SMS inbox entries via Android ContentProvider so test harnesses
  * can verify OTP extraction without external carrier gateways.
  */
-export async function readSmsInbox({ limit = 10, adbBin = findAdbBin(), serial = "", execAdb = runAdb } = {}) {
+export async function readSmsInbox({ limit = 10, adbBin = findAdbBin(), serial = "", execAdb = runAdb, timeoutMs = 15_000 } = {}) {
   const max = Math.max(1, Math.min(50, Math.trunc(Number(limit) || 10)));
   const { stdout } = await execAdb(
     ["shell", "content", "query", "--uri", "content://sms/inbox", "--projection", "address:body:date", "--sort", "'date DESC'"],
-    { adbBin, serial, timeoutMs: 6000 },
+    { adbBin, serial, timeoutMs },
   );
   if (/\[ERROR\]|Unsupported argument/i.test(String(stdout || ""))) {
     throw new Error(`SMS inbox query failed: ${String(stdout).trim().slice(0, 160)}`);
@@ -149,17 +149,27 @@ export async function readSmsInbox({ limit = 10, adbBin = findAdbBin(), serial =
 
 /**
  * Applies realistic device persona attributes (timezone, locale, GPS fix).
+ * Falls back to `su 0 setprop` when unrooted adbd shell lacks persist.sys.* write permission.
  */
 export async function applyPersona({ timezone = "", locale = "", lat = null, lon = null, adbBin = findAdbBin(), serial = "", execAdb = runAdb } = {}) {
+  const setProp = async (prop, val) => {
+    try {
+      await execAdb(["shell", "setprop", prop, val], { adbBin, serial, timeoutMs: 5000 });
+    } catch {
+      await execAdb(["shell", "su", "0", "setprop", prop, val], { adbBin, serial, timeoutMs: 5000 });
+    }
+  };
   const applied = {};
   if (timezone) {
     if (!TZ_RE.test(timezone)) throw new Error("invalid timezone");
-    await execAdb(["shell", "setprop", "persist.sys.timezone", timezone], { adbBin, serial, timeoutMs: 5000 });
+    // Disable carrier NITZ auto_time_zone so simulated SMS/network events do not revert the persona timezone.
+    await execAdb(["shell", "settings", "put", "global", "auto_time_zone", "0"], { adbBin, serial, timeoutMs: 5000 }).catch(() => {});
+    await setProp("persist.sys.timezone", timezone);
     applied.timezone = timezone;
   }
   if (locale) {
     if (!LOCALE_RE.test(locale)) throw new Error("invalid locale");
-    await execAdb(["shell", "setprop", "persist.sys.locale", locale.replace("_", "-")], { adbBin, serial, timeoutMs: 5000 });
+    await setProp("persist.sys.locale", locale.replace("_", "-"));
     applied.locale = locale.replace("_", "-");
   }
   if (lat !== null && lon !== null) {

@@ -7,11 +7,20 @@
 // 3. Mandatory `escalate_l2` when AB/BA order-swap disagrees or rollouts conflict.
 // 4. Mandatory `calibration_locked` when a honeypot calibration failure trips.
 
+import { MobileSandboxVerifyVerdict, mobile_sandbox_decide_verification } from "./generated/cairn_verified.ts";
+
 export const VERDICT_NAMES = Object.freeze({
   pass: "pass",
   fail: "fail",
   escalate_l2: "escalate_l2",
   calibration_locked: "calibration_locked",
+});
+
+const KERNEL_VERDICT_NAMES = Object.freeze({
+  [MobileSandboxVerifyVerdict.Pass]: VERDICT_NAMES.pass,
+  [MobileSandboxVerifyVerdict.Fail]: VERDICT_NAMES.fail,
+  [MobileSandboxVerifyVerdict.EscalateL2]: VERDICT_NAMES.escalate_l2,
+  [MobileSandboxVerifyVerdict.CalibrationLocked]: VERDICT_NAMES.calibration_locked,
 });
 
 const WRITE_METHOD_RE = /^(POST|PUT|PATCH|DELETE)$/i;
@@ -56,10 +65,10 @@ export function decideVerifiedOutcome(input = {}) {
   const judge_confident = Boolean(input.judge_confident);
   const rollouts_agree = Boolean(input.rollouts_agree);
   const essential_missing = toNonNegInt(input.essential_missing);
-  const important_hits = Math.max(0, toNonNegInt(input.important_hits ?? 0));
-  const optional_hits = Math.max(0, toNonNegInt(input.optional_hits ?? 0));
-  const important_total = Math.max(important_hits, Math.max(0, toNonNegInt(input.important_total ?? 0)));
-  const optional_total = Math.max(optional_hits, Math.max(0, toNonNegInt(input.optional_total ?? 0)));
+  const important_hits = toNonNegInt(input.important_hits ?? 0);
+  const optional_hits = toNonNegInt(input.optional_hits ?? 0);
+  const important_total = toNonNegInt(input.important_total ?? Math.max(0, important_hits));
+  const optional_total = toNonNegInt(input.optional_total ?? Math.max(0, optional_hits));
 
   const evidence = {
     l0_ok,
@@ -76,27 +85,35 @@ export function decideVerifiedOutcome(input = {}) {
     rollouts_agree,
   };
 
-  if (honeypot_tripped) {
-    return { verdict: VERDICT_NAMES.calibration_locked, score: 0, evidence };
-  }
-  if (!l0_ok || !evidence_grounded || !persistence_ok || pitfall_hit || essential_missing < 0) {
-    return { verdict: VERDICT_NAMES.fail, score: 0, evidence };
-  }
+  const countsValid = important_hits >= 0 && important_total >= 0 && optional_hits >= 0 && optional_total >= 0;
+  const maxBonusWeight = countsValid ? (Math.max(important_hits, important_total) * 2 + Math.max(optional_hits, optional_total)) : 0;
+  const earnedBonusWeight = countsValid ? (important_hits * 2 + optional_hits) : 0;
+  const bonus_pct = !countsValid
+    ? 0
+    : maxBonusWeight > 0
+      ? Math.min(100, Math.round((earnedBonusWeight * 100) / maxBonusWeight))
+      : 100;
 
-  const maxBonusWeight = important_total * 2 + optional_total;
-  const earnedBonusWeight = important_hits * 2 + optional_hits;
-  const bonusRatio = maxBonusWeight > 0 ? Math.min(1, earnedBonusWeight / maxBonusWeight) : 1;
-
-  if (essential_missing > 0) {
-    const partial = Math.min(49, Math.round(bonusRatio * 49));
-    return { verdict: VERDICT_NAMES.fail, score: partial, evidence };
-  }
-
-  const score = Math.min(100, Math.round(70 + bonusRatio * 30));
-  if (!judge_confident || !rollouts_agree) {
-    return { verdict: VERDICT_NAMES.escalate_l2, score, evidence };
-  }
-  return { verdict: VERDICT_NAMES.pass, score, evidence };
+  const outcome = mobile_sandbox_decide_verification({
+    l0_ok,
+    evidence_grounded,
+    persistence_ok,
+    pitfall_hit,
+    honeypot_tripped,
+    judge_confident,
+    rollouts_agree,
+    essential_missing,
+    important_hits,
+    important_total,
+    optional_hits,
+    optional_total,
+    bonus_pct,
+  });
+  return {
+    verdict: KERNEL_VERDICT_NAMES[outcome.verdict] || VERDICT_NAMES.fail,
+    score: outcome.score,
+    evidence,
+  };
 }
 
 /**
@@ -260,6 +277,28 @@ export async function evaluateRubricPacked({
   };
 }
 
+export function normalizeRubric(rubric) {
+  if (rubric === undefined || rubric === null) {
+    return { essential: [], important: [], optional: [], pitfall: [] };
+  }
+  if (typeof rubric !== "object" || Array.isArray(rubric)) {
+    throw Object.assign(new Error("invalid rubric: expected plain object"), { status: 400, code: "invalid_rubric" });
+  }
+  const out = {};
+  for (const key of ["essential", "important", "optional", "pitfall"]) {
+    const val = rubric[key];
+    if (val === undefined) {
+      out[key] = [];
+      continue;
+    }
+    if (!Array.isArray(val) || !val.every((item) => item && typeof item === "object" && !Array.isArray(item) && typeof item.id === "string" && item.id.trim().length > 0)) {
+      throw Object.assign(new Error(`invalid rubric.${key}: expected array of { id } objects`), { status: 400, code: "invalid_rubric" });
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
 export async function verifyTask({
   goal,
   rubric,
@@ -270,6 +309,9 @@ export async function verifyTask({
   honeypotTripped = false,
   bypassL0ShortCircuit = false,
 }) {
+  const activeRubric = normalizeRubric(rubric);
+  const hasRubricItems = ["essential", "important", "optional", "pitfall"]
+    .some((key) => activeRubric[key].length > 0);
   if (!bypassL0ShortCircuit && (honeypotTripped || !bundle.l0_ok || !bundle.evidence_grounded || !bundle.persistence_ok)) {
     return {
       ...decideVerifiedOutcome({
@@ -281,8 +323,8 @@ export async function verifyTask({
         essential_missing: 0,
         important_hits: 0,
         optional_hits: 0,
-        important_total: (rubric.important || []).length,
-        optional_total: (rubric.optional || []).length,
+        important_total: activeRubric.important.length,
+        optional_total: activeRubric.optional.length,
         judge_confident: false,
         rollouts_agree: rolloutsAgree,
       }),
@@ -291,7 +333,22 @@ export async function verifyTask({
     };
   }
 
-  const judged = await evaluateRubricPacked({ goal, rubric, bundle, callJudge, swapCheck, hardened: true });
+  const l0Only = (callJudge === undefined || callJudge === null) && !hasRubricItems;
+  if (hasRubricItems && typeof callJudge !== "function") {
+    throw Object.assign(new Error("callJudge is required when rubric has criteria"), { status: 400, code: "judge_required" });
+  }
+  const judged = l0Only
+    ? {
+        checks: { essential: {}, important: {}, optional: {}, pitfall: {} },
+        essential_missing: 0,
+        important_hits: 0,
+        important_total: 0,
+        optional_hits: 0,
+        optional_total: 0,
+        pitfall_hit: false,
+        judge_confident: true,
+      }
+    : await evaluateRubricPacked({ goal, rubric: activeRubric, bundle, callJudge, swapCheck, hardened: true });
   return {
     ...decideVerifiedOutcome({
       l0_ok: bundle.l0_ok,
@@ -307,15 +364,15 @@ export async function verifyTask({
       judge_confident: judged.judge_confident,
       rollouts_agree: rolloutsAgree,
     }),
-    judge_calls: swapCheck ? 2 : 1,
-    short_circuited: false,
+    judge_calls: l0Only ? 0 : (swapCheck ? 2 : 1),
+    short_circuited: l0Only,
     checks: judged.checks,
   };
 }
 
 /**
  * Pure unit checks for the decision kernel invariants (NOT a substitute for real honeypot pages;
- * see `src/honeypots.mjs` for live browser + SQLite + HTTP adversarial scenarios).
+ * see `benchmarks/web_honeypots.mjs` for live browser + SQLite + HTTP adversarial scenarios).
  */
 export function runKernelInvariantChecks() {
   const cases = [

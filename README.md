@@ -1,29 +1,37 @@
 # `@thinkseek/mobile-sandbox`
 
-面向 AI Agent 与端到端自动化测试的 **零依赖 Android + iOS 沙箱运行时**：保留 `EmulatorController` HTTP/2 gRPC 极速抓帧与 QCOW2 CoW 秒级克隆，补齐 **UI 树 + 视觉双模感知**、**真实测试账号/OTP/Persona 生命周期**、**macOS iOS Simulator + `simslim` 安全瘦身** 以及 **标准 stdio MCP Server**。
+面向 AI Agent 与端到端自动化测试的 **最小可运行 Android + iOS 沙箱基础设施（零 npm 依赖，Node >= 22.18）**：保留 `EmulatorController` HTTP/2 gRPC 极速抓帧与 QCOW2 CoW 秒级克隆，内置 **Cairn 形式化验证内核**（Z3 `2^32` 证明的 VM 生命周期状态机、人机接管安全闸与防刷分判决核，原生导入零构建 TypeScript）、**标准 stdio MCP Server（11 工具含 `mobile_verify`）** 以及 **真机 Android 端到端验活套件**。
 
 ```mermaid
 flowchart LR
-  Agent["AI Agent / IDE (Claude Code, Codex, Cursor)"] -->|"stdio JSON-RPC 2.0"| MCP["src/mcp_server.mjs"]
-  Agent -->|"HTTP / MJPEG"| GW["src/gateway.mjs (127.0.0.1:8796)"]
+  Agent["AI Agent / IDE (Claude Code, Codex, Cursor)"] -->|"stdio JSON-RPC 2.0 (11 tools)"| MCP["src/mcp_server.mjs"]
+  Agent -->|"HTTP / MJPEG / /verify"| GW["src/gateway.mjs (127.0.0.1:8796)"]
   MCP --> GW
-  GW -->|"HTTP/2 gRPC (2ms wake, 17 FPS MTTCG-2)"| Emu["Android KVM / Docker / Redroid"]
-  GW -->|"UIAutomator XML + element_id"| Perc["src/hybrid_perception.mjs"]
+  Spec["spec/sandbox_kernel.ca"] -->|"cairnc Z3 2^32 + 13,536 native cases"| Kernel["src/generated/cairn_verified.ts"]
+  Kernel -->|"VM FSM · Action Guard · Verifier"| GW
+  GW -->|"HTTP/2 gRPC (7ms wake, 17 FPS MTTCG-2)"| Emu["Android KVM / Docker / Redroid"]
+  GW -->|"dumpsys · getprop · SMS · SQLite diff"| Ev["src/evidence_collector.mjs"]
   GW -->|"SMS OTP / Locale / TZ / GPS"| DrvA["src/driver_android.mjs"]
   DrvA --> Vault["src/vault.mjs (0600 local only)"]
-  CLI["src/cli.mjs"] --> DrvI["src/driver_ios.mjs (macOS simctl + simslim)"]
 ```
 
 ## 快速开始
 
-### 1. 环境自检（零安装）
+### 1. 环境自检与全量验收（零安装）
 
 ```bash
 node src/cli.mjs doctor
-npm run calibrate                       # 8 项纯 JS 判决核不变量单测
-node src/cli.mjs honeypots --count 40   # 40 场景 8 大类真实 Chrome+SQLite 基准（支持扩展至 80/120+）
-npm run eval:export                     # 导出 40 场景 120 条不透明盲测分片 prompt 与截图
-npm test
+npm run cairn:verify    # 零外部依赖校验 spec/sandbox_kernel.ca -> cairn_verified.ts SHA-256 链
+npm run calibrate       # 8 项 Cairn 内核判决不变量校验
+npm test                # 12 项单元与集成测试（含安全闸、VM 状态机与 MCP 验真）
+npm run e2e:android     # 真机 Android 端到端验活（stdio MCP -> gRPC 唤醒抓图 -> Settings/Persona/SMS OTP -> Cairn 正反验真）
+npm run eval:export     # 导出 benchmarks/ 40 场景 8 大类不透明盲测分片
+```
+
+修改 [spec/sandbox_kernel.ca](spec/sandbox_kernel.ca) 后（需本机安装 `cairnc`）：
+
+```bash
+npm run cairn:build     # Z3 + LLVM 重新证明并同步 src/generated/cairn_verified.ts + cairn.proof.json
 ```
 
 输出会明确探测：Android（`/dev/kvm`、`/dev/binder`、`docker`、`adb` 与推荐后端）以及 iOS（macOS `xcrun`/`simslim`/`lume`/`tart` 或 Linux 无头 Swift/C-FFI）。
@@ -73,7 +81,7 @@ MOBILE_SANDBOX_GRPC_URL=http://127.0.0.1:8554 node src/cli.mjs serve
 }
 ```
 
-提供 10 个标准工具：`mobile_screenshot`、`mobile_tap`、`mobile_swipe`、`mobile_type`、`mobile_launch`、`mobile_sms_send`、`mobile_sms_inbox`、`mobile_snapshot`、`mobile_persona`、`mobile_run_task`。
+提供 11 个标准工具：`mobile_screenshot`、`mobile_tap`、`mobile_swipe`、`mobile_type`、`mobile_launch`、`mobile_sms_send`、`mobile_sms_inbox`、`mobile_snapshot`、`mobile_persona`、`mobile_run_task`、`mobile_verify`。
 
 ## 真实测试账号与状态管理
 

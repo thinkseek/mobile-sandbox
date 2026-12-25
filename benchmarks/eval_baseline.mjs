@@ -8,15 +8,15 @@
 // scenario IDs or naive/hardened labels, plus per-family FPR/FNR/Accuracy/Cost reporting.
 //
 // Usage:
-//   node src/eval_baseline.mjs --export-dir ./artifacts/eval-40 --count 40 --seed 20261225 --shards 4
-//   node src/eval_baseline.mjs --score-file ./artifacts/eval-40/responses.json --scenarios-file ./artifacts/eval-40/scenarios.json
-//   node src/eval_baseline.mjs --merge-dir ./artifacts/eval-40 --scenarios-file ./artifacts/eval-40/scenarios.json
-//   node src/eval_baseline.mjs --judge-url URL --judge-model MODEL --judge-token-env ENV --count 40
+//   node benchmarks/eval_baseline.mjs --export-dir ./artifacts/eval-40 --count 40 --seed 20261225 --shards 4
+//   node benchmarks/eval_baseline.mjs --score-file ./artifacts/eval-40/responses.json --scenarios-file ./artifacts/eval-40/scenarios.json
+//   node benchmarks/eval_baseline.mjs --merge-dir ./artifacts/eval-40 --scenarios-file ./artifacts/eval-40/scenarios.json
+//   node benchmarks/eval_baseline.mjs --judge-url URL --judge-model MODEL --judge-token-env ENV --count 40
 
 import fs from "node:fs";
 import path from "node:path";
-import { runHoneypotScenarios } from "./honeypots.mjs";
-import { buildRubricPrompt, decideVerifiedOutcome, evaluateRubricPacked, verifyTask } from "./verifier.mjs";
+import { runHoneypotScenarios } from "./web_honeypots.mjs";
+import { buildRubricPrompt, decideVerifiedOutcome, evaluateRubricPacked, verifyTask } from "../src/verifier.mjs";
 
 const argv = process.argv.slice(2);
 const flag = (name, fallback = "") => {

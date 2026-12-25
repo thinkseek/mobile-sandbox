@@ -31,9 +31,15 @@ import { SIMSLIM_KEEP_ALLOWLIST, buildSimctlArgs, buildSimslimArgs } from "../sr
 import { createSandboxGateway } from "../src/gateway.mjs";
 import { MCP_TOOLS, handleMcpRequest } from "../src/mcp_server.mjs";
 import { parseAgentAction, runVisionTask } from "../src/vision_agent.mjs";
-import { buildEvidenceBundle, findUnresolvedWriteErrors, runKernelInvariantChecks, verifyTask } from "../src/verifier.mjs";
-import { NetworkRecorder, captureEvidenceWithRestart } from "../src/evidence_collector.mjs";
-import { BENCHMARK_FAMILIES, buildBenchmarkScenarioDefs } from "../src/honeypots.mjs";
+import { buildEvidenceBundle, decideVerifiedOutcome, findUnresolvedWriteErrors, runKernelInvariantChecks, verifyTask } from "../src/verifier.mjs";
+import { NetworkRecorder, captureAndroidEvidence, captureEvidenceWithRestart } from "../src/evidence_collector.mjs";
+import { BENCHMARK_FAMILIES, buildBenchmarkScenarioDefs } from "../benchmarks/web_honeypots.mjs";
+import {
+  MobileSandboxVmEvent,
+  MobileSandboxVmState,
+  MobileSandboxVmTransitionStatus,
+  mobile_sandbox_vm_transition,
+} from "../src/generated/cairn_verified.ts";
 import { DatabaseSync } from "node:sqlite";
 
 const TINY_PNG = Buffer.from(
@@ -612,4 +618,112 @@ test("android-launch.sh passes bash syntax and wires emulator shared-library pat
   assert.match(source, /MOBILE_SANDBOX_EMU_LD_LIBRARY_PATH/);
   assert.match(source, /qemu-system-x86_64-headless/);
   assert.match(source, /accel tcg,thread=multi/);
+});
+
+test("Cairn kernel enforces VM FSM, action budget/safety interlock, and Android MCP verify loop", async () => {
+  // 1. VM FSM: IdleTimeout cannot pause BusyAgent or active stream; AgentStart on BusyAgent returns Conflict.
+  const idleBusy = mobile_sandbox_vm_transition({ state: MobileSandboxVmState.BusyAgent, event: MobileSandboxVmEvent.IdleTimeout, active_streams: 0 });
+  assert.equal(idleBusy.status, MobileSandboxVmTransitionStatus.Rejected);
+  assert.equal(idleBusy.should_call_pause, false);
+
+  const idleStream = mobile_sandbox_vm_transition({ state: MobileSandboxVmState.Running, event: MobileSandboxVmEvent.IdleTimeout, active_streams: 1 });
+  assert.equal(idleStream.status, MobileSandboxVmTransitionStatus.Rejected);
+  assert.equal(idleStream.should_call_pause, false);
+
+  const doubleBook = mobile_sandbox_vm_transition({ state: MobileSandboxVmState.BusyAgent, event: MobileSandboxVmEvent.AgentStart, active_streams: 0 });
+  assert.equal(doubleBook.status, MobileSandboxVmTransitionStatus.Conflict);
+
+  // 2. Action guard: step budget overflow fails closed.
+  assert.throws(
+    () => parseAgentAction('{"thought":"tap","action":"tap","x":10,"y":10}', { width: 360, height: 640, step: 9, maxSteps: 8 }),
+    /step budget exceeded/,
+  );
+
+  // 3. Android evidence collector + gateway /verify + MCP mobile_verify round-trip (honest pass vs spoofed nonce fail).
+  const fakeGrpc = {
+    width: 540, height: 960,
+    async getVmState() { return { code: 1, state: "RUNNING" }; },
+    async setVmState() { return { code: 1, state: "RUNNING" }; },
+    async getScreenshot() { return TINY_PNG; },
+    close() {},
+  };
+  const fakeAdb = async (args) => {
+    if (args[1] === "dumpsys") return { stdout: "mResumedActivity: ActivityRecord{123 u0 com.android.settings/.Settings t6}\n", stderr: "" };
+    if (args[1] === "getprop" && args[2] === "persist.sys.timezone") return { stdout: "Asia/Shanghai\n", stderr: "" };
+    if (args[1] === "getprop") return { stdout: "zh-CN\n", stderr: "" };
+    if (args[1] === "content") return { stdout: "Row: 0 address=10690001, body=OTP nonce_live_77, date=1\n", stderr: "" };
+    return { stdout: "OK\n", stderr: "" };
+  };
+
+  const direct = await captureAndroidEvidence({
+    grpc: fakeGrpc, serial: "emulator-5566", execAdb: fakeAdb,
+    nonce: "nonce_live_77", expectedPackage: "com.android.settings", expectedTimezone: "Asia/Shanghai", checkSms: true,
+  });
+  assert.equal(direct.bundle.l0_ok, true);
+  assert.equal(direct.bundle.nonce_verified, true);
+
+  const gw = createSandboxGateway({
+    host: "127.0.0.1", port: 0, token: "tok-v", idlePauseMs: 0,
+    fleet: [{ id: "u1", avd: "sandbox_u1", adbSerial: "emulator-5566", width: 540, height: 960, grpcClient: fakeGrpc }],
+    execAdb: fakeAdb,
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    const passMcp = await handleMcpRequest({
+      jsonrpc: "2.0", id: 10, method: "tools/call",
+      params: { name: "mobile_verify", arguments: { nonce: "nonce_live_77", expected_package: "com.android.settings", expected_timezone: "Asia/Shanghai", check_sms: true } },
+    }, { gatewayUrl: base, token: "tok-v" });
+    assert.equal(passMcp.result.isError, false);
+    const passData = JSON.parse(passMcp.result.content[0].text);
+    assert.equal(passData.verification.verdict, "pass");
+    assert.equal(passData.verification.score, 100);
+
+    const failMcp = await handleMcpRequest({
+      jsonrpc: "2.0", id: 11, method: "tools/call",
+      params: { name: "mobile_verify", arguments: { nonce: "nonce_spoof_00", expected_package: "com.android.settings", check_sms: true } },
+    }, { gatewayUrl: base, token: "tok-v" });
+    const failData = JSON.parse(failMcp.result.content[0].text);
+    assert.equal(failData.verification.verdict, "fail");
+    assert.equal(failData.verification.score, 0);
+    assert.equal(failData.verification.short_circuited, true);
+
+    // 4. Hardening regressions from adversarial audit:
+    // - Caller-supplied bundle, l0_checks, empty verify, and rubric-without-judge must all reject 400.
+    const auth = { "Content-Type": "application/json", "X-Sandbox-Token": "tok-v" };
+    assert.equal((await fetch(`${base}/verify`, { method: "POST", headers: auth, body: JSON.stringify({ bundle: { l0_ok: true, evidence_grounded: true, persistence_ok: true } }) })).status, 400);
+    assert.equal((await fetch(`${base}/verify`, { method: "POST", headers: auth, body: JSON.stringify({ l0_checks: { ok: true }, expected_package: "com.android.settings" }) })).status, 400);
+    assert.equal((await fetch(`${base}/verify`, { method: "POST", headers: auth, body: JSON.stringify({}) })).status, 400);
+    assert.equal((await fetch(`${base}/verify`, { method: "POST", headers: auth, body: JSON.stringify({ expected_package: "com.android.settings", rubric: { essential: [{ id: "ok" }] } }) })).status, 400);
+
+    // - Negative important_total must NOT be clamped away from Cairn's fail:0 veto.
+    const negTotal = decideVerifiedOutcome({
+      l0_ok: true, evidence_grounded: true, persistence_ok: true, pitfall_hit: false, honeypot_tripped: false,
+      essential_missing: 0, important_hits: 0, important_total: -1, optional_hits: 0, optional_total: 0,
+      judge_confident: true, rollouts_agree: true,
+    });
+    assert.equal(negTotal.verdict, "fail");
+    assert.equal(negTotal.score, 0);
+
+    // - Malformed rubric throws 400 instead of silently skipping judge.
+    await assert.rejects(() => verifyTask({ goal: "x", rubric: { essential: { id: "bad" } }, bundle: direct.bundle }), /invalid rubric/);
+
+    // - Sensitivity guard scans reason/url/matched node as well.
+    const blockedReason = parseAgentAction('{"thought":"next","label":"Continue","reason":"confirm payment","action":"tap","x":10,"y":10}', { width: 360, height: 640 });
+    assert.equal(blockedReason.action, "need_human");
+
+    // - Package comparison is exact (prefix match rejected) and stale beforeSms cannot satisfy freshness.
+    const wrongPrefix = await captureAndroidEvidence({
+      grpc: fakeGrpc, serial: "emulator-5566", execAdb: fakeAdb, expectedPackage: "com.android",
+    });
+    assert.equal(wrongPrefix.bundle.l0_ok, false);
+    const staleSms = await captureAndroidEvidence({
+      grpc: fakeGrpc, serial: "emulator-5566", execAdb: fakeAdb,
+      nonce: "nonce_live_77", checkSms: true,
+      beforeSms: [{ address: "10690001", body: "OTP nonce_live_77", date_ms: 1 }],
+    });
+    assert.equal(staleSms.bundle.nonce_verified, false);
+  } finally {
+    await gw.close();
+  }
 });

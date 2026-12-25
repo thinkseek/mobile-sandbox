@@ -5,7 +5,7 @@
   "type": "module",
   "license": "MIT",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.18.0"
   },
   "bin": {
     "mobile-sandbox": "./src/cli.mjs",
@@ -17,7 +17,7 @@
     "./agent": "./src/vision_agent.mjs",
     "./android": "./src/driver_android.mjs",
     "./evidence": "./src/evidence_collector.mjs",
-    "./honeypots": "./src/honeypots.mjs",
+    "./kernel": "./src/generated/cairn_verified.ts",
     "./ios": "./src/driver_ios.mjs",
     "./vault": "./src/vault.mjs",
     "./verifier": "./src/verifier.mjs",
@@ -26,9 +26,12 @@
   },
   "scripts": {
     "test": "node --test tests/unit.test.mjs",
+    "cairn:verify": "node scripts/cairn-sync.mjs --check",
+    "cairn:build": "node scripts/cairn-sync.mjs --build",
     "doctor": "node src/cli.mjs doctor",
     "calibrate": "node src/cli.mjs calibrate",
-    "eval:export": "node src/eval_baseline.mjs --export-dir ./artifacts/eval-40 --count 40 --seed 20261225 --shards 4",
+    "e2e:android": "node scripts/e2e-android.mjs",
+    "eval:export": "node benchmarks/eval_baseline.mjs --export-dir ./artifacts/eval-40 --count 40 --seed 20261225 --shards 4",
     "serve": "node src/cli.mjs serve",
     "mcp": "node src/mcp_server.mjs"
   }

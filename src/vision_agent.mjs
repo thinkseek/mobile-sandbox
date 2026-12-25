@@ -7,12 +7,28 @@ import fs from "node:fs";
 import path from "node:path";
 import { clampCoord, findAdbBin, mapKeyName, runAdb, sleep } from "./grpc_client.mjs";
 import { dumpAndroidHierarchy, formatElementTable, parseUiHierarchy } from "./hybrid_perception.mjs";
+import {
+  MobileSandboxAgentActionKind,
+  MobileSandboxActionGuardVerdict,
+  mobile_sandbox_guard_action,
+} from "./generated/cairn_verified.ts";
 
 export const DEFAULT_VLM_URL = "http://127.0.0.1:18080/v1/chat/completions";
 export const DEFAULT_VLM_MODEL = "gpt-6-sol";
 export const ALLOWED_ACTIONS = new Set([
   "tap", "swipe", "type", "key", "open_app", "open_url", "wait", "done", "need_human",
 ]);
+const ACTION_KINDS = Object.freeze({
+  tap: MobileSandboxAgentActionKind.Tap,
+  swipe: MobileSandboxAgentActionKind.Swipe,
+  type: MobileSandboxAgentActionKind.TypeText,
+  key: MobileSandboxAgentActionKind.Key,
+  open_app: MobileSandboxAgentActionKind.OpenApp,
+  open_url: MobileSandboxAgentActionKind.OpenUrl,
+  wait: MobileSandboxAgentActionKind.Wait,
+  done: MobileSandboxAgentActionKind.Done,
+  need_human: MobileSandboxAgentActionKind.NeedHuman,
+});
 export const SETTINGS_INTENT_MAP = Object.freeze({
   main: "android.settings.SETTINGS",
   wireless: "android.settings.WIRELESS_SETTINGS",
@@ -83,19 +99,33 @@ function extractFirstJsonObject(rawText) {
   throw new Error("unterminated JSON object in VLM reply");
 }
 
-export function enforceHumanTakeoverSafety(act) {
+function collectSensitiveSurface(act, matchedNode = null) {
+  return [
+    act?.thought,
+    act?.label,
+    act?.text,
+    act?.summary,
+    act?.reason,
+    act?.url,
+    matchedNode?.text,
+    matchedNode?.desc,
+    matchedNode?.resId,
+  ].filter(Boolean).join("\n");
+}
+
+export function enforceHumanTakeoverSafety(act, matchedNode = null) {
   if (act.action === "need_human") {
     const reason = act.reason || act.summary || HUMAN_TAKEOVER_DEFAULT_REASON;
     return { ...act, label: act.label || DEFAULT_LABELS.need_human, reason, summary: act.summary || reason };
   }
   if (act.action === "done" || act.action === "wait") return act;
-  if (SENSITIVE_BYPASS_RE.test(`${act.thought}\n${act.label}\n${act.text}`)) {
+  if (SENSITIVE_BYPASS_RE.test(collectSensitiveSurface(act, matchedNode))) {
     return { ...act, action: "need_human", label: DEFAULT_LABELS.need_human, reason: HUMAN_TAKEOVER_DEFAULT_REASON, summary: HUMAN_TAKEOVER_DEFAULT_REASON };
   }
   return act;
 }
 
-export function parseAgentAction(rawText, { width = 540, height = 960, elements = [] } = {}) {
+export function parseAgentAction(rawText, { width = 540, height = 960, elements = [], step = 1, maxSteps = 16 } = {}) {
   const obj = typeof rawText === "string" ? extractFirstJsonObject(rawText) : rawText;
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("parsed VLM action must be a JSON object");
   const action = String(obj.action || "").trim().toLowerCase();
@@ -104,12 +134,13 @@ export function parseAgentAction(rawText, { width = 540, height = 960, elements 
   const rawElemId = obj.element_id;
   const hasElemId = rawElemId !== undefined && rawElemId !== null && rawElemId !== "" && Number(rawElemId) !== 0;
   const elemId = hasElemId && Number.isInteger(Number(rawElemId)) && Number(rawElemId) > 0 ? Number(rawElemId) : 0;
-  if (hasElemId && !elemId) throw new Error(`invalid element_id: ${rawElemId}`);
   const matched = elemId ? elements.find((e) => e.id === elemId) : null;
-  if (hasElemId && !matched) throw new Error(`unknown element_id: ${elemId}`);
-  if (action === "tap" && !matched && (obj.x === undefined || obj.y === undefined || !Number.isFinite(Number(obj.x)) || !Number.isFinite(Number(obj.y)))) {
-    throw new Error("tap action requires valid element_id or numeric x and y coordinates");
-  }
+  const elementError = hasElemId && !elemId
+    ? `invalid element_id: ${rawElemId}`
+    : hasElemId && !matched ? `unknown element_id: ${elemId}` : "";
+  const hasCoords = obj.x !== undefined && obj.y !== undefined
+    && Number.isFinite(Number(obj.x)) && Number.isFinite(Number(obj.y));
+
   const out = {
     thought: String(obj.thought || "").slice(0, 400),
     label: String(obj.label || "").trim().slice(0, 80) || DEFAULT_LABELS[action] || "Device action",
@@ -128,10 +159,44 @@ export function parseAgentAction(rawText, { width = 540, height = 960, elements 
     summary: String(obj.summary || "").trim().slice(0, 600),
     reason: String(obj.reason || "").trim().slice(0, 400),
   };
-  if (action === "open_app" && !out.package) throw new Error("invalid or missing package name for open_app");
-  if (action === "open_url" && !out.url) throw new Error("invalid or missing http(s) url for open_url");
-  if (action === "key" && !out.key) throw new Error("missing key name for key action");
-  return enforceHumanTakeoverSafety(out);
+  const hasValidTarget = action === "open_app" ? Boolean(out.package)
+    : action === "open_url" ? Boolean(out.url)
+      : action === "key" ? Boolean(out.key) : true;
+  const guardStep = Number(step);
+  const guardMaxSteps = Number(maxSteps);
+  const guard = mobile_sandbox_guard_action({
+    action: ACTION_KINDS[action],
+    sensitive_detected: SENSITIVE_BYPASS_RE.test(collectSensitiveSurface(out, matched)),
+    has_coords: hasCoords,
+    has_element_id: Boolean(matched),
+    has_valid_target: hasValidTarget,
+    step: Number.isInteger(guardStep) ? guardStep : 0,
+    max_steps: Number.isInteger(guardMaxSteps) ? guardMaxSteps : 0,
+  });
+  if (guard.verdict === MobileSandboxActionGuardVerdict.DenyBudget) {
+    throw new Error(`agent action step budget exceeded: step ${step}, maxSteps ${maxSteps}`);
+  }
+  if (elementError) throw new Error(elementError);
+  if (guard.verdict === MobileSandboxActionGuardVerdict.DenyInvalid) {
+    if (action === "tap") throw new Error("tap action requires valid element_id or numeric x and y coordinates");
+    if (action === "open_app") throw new Error("invalid or missing package name for open_app");
+    if (action === "open_url") throw new Error("invalid or missing http(s) url for open_url");
+    if (action === "key") throw new Error("missing key name for key action");
+    throw new Error(`invalid target for agent action: ${action}`);
+  }
+  if (guard.verdict === MobileSandboxActionGuardVerdict.ForceNeedHuman) {
+    const reason = out.action === "need_human"
+      ? (out.reason || out.summary || HUMAN_TAKEOVER_DEFAULT_REASON)
+      : HUMAN_TAKEOVER_DEFAULT_REASON;
+    return {
+      ...out,
+      action: "need_human",
+      label: out.action === "need_human" ? (out.label || DEFAULT_LABELS.need_human) : DEFAULT_LABELS.need_human,
+      reason,
+      summary: out.action === "need_human" ? (out.summary || reason) : reason,
+    };
+  }
+  return out;
 }
 
 const buildSystemPrompt = (w, h, hybrid) => [
@@ -296,7 +361,7 @@ export async function runVisionTask({
     totalPromptTokens += vlmResp.usage.prompt_tokens;
     totalCompletionTokens += vlmResp.usage.completion_tokens;
 
-    const rawAct = parseAgentAction(vlmResp.text, { width: vlmWidth, height: vlmHeight, elements });
+    const rawAct = parseAgentAction(vlmResp.text, { width: vlmWidth, height: vlmHeight, elements, step: stepNum, maxSteps: limit });
     const act = {
       ...rawAct,
       x: clampCoord(Math.round(rawAct.x * scaleX), width),

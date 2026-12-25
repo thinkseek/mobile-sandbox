@@ -15,7 +15,8 @@ export const MCP_TOOLS = Object.freeze([
   { name: "mobile_sms_inbox", description: "Read recent SMS messages from the test emulator inbox.", inputSchema: { type: "object", properties: { limit: { type: "number" }, phone: { type: "string" } } } },
   { name: "mobile_snapshot", description: "List, save, or load a named emulator snapshot.", inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["list", "save", "load"] }, name: { type: "string" }, phone: { type: "string" } } } },
   { name: "mobile_persona", description: "Set emulator timezone, locale, or GPS coordinates.", inputSchema: { type: "object", properties: { timezone: { type: "string" }, locale: { type: "string" }, lat: { type: "number" }, lon: { type: "number" }, phone: { type: "string" } } } },
-  { name: "mobile_run_task", description: "Run the autonomous hybrid vision+UI-tree operator with need_human safety gate.", inputSchema: { type: "object", required: ["goal"], properties: { goal: { type: "string" }, max_steps: { type: "number" }, perception: { type: "string", enum: ["hybrid", "vision"] }, phone: { type: "string" } } } },
+  { name: "mobile_run_task", description: "Run the autonomous hybrid vision+UI-tree operator with need_human safety gate.", inputSchema: { type: "object", required: ["goal"], properties: { goal: { type: "string" }, max_steps: { type: "number" }, perception: { type: "string", enum: ["hybrid", "vision"] }, verify: { type: "object", description: "Optional deterministic Android side-effect verification: nonce, expected_package, expected_timezone, expected_sender, check_sms, settings_keys." }, phone: { type: "string" } } } },
+  { name: "mobile_verify", description: "Verify real Android side effects and persistence with the Cairn-verified decision kernel.", inputSchema: { type: "object", properties: { goal: { type: "string" }, nonce: { type: "string" }, expected_package: { type: "string" }, expected_timezone: { type: "string" }, expected_sender: { type: "string" }, check_sms: { type: "boolean" }, min_sms_date_ms: { type: "number" }, settings_keys: { type: "array", items: { type: "object" } }, phone: { type: "string" } } } },
 ]);
 
 export async function handleMcpRequest(msg, {
@@ -88,7 +89,20 @@ export async function handleMcpRequest(msg, {
     }
     if (name === "mobile_snapshot") return post("/snapshot", { action: args.action, name: args.name });
     if (name === "mobile_persona") return post("/persona", { timezone: args.timezone, locale: args.locale, lat: args.lat, lon: args.lon });
-    if (name === "mobile_run_task") return post("/agent/run", { goal: args.goal, max_steps: args.max_steps, perception: args.perception || "hybrid" });
+    if (name === "mobile_run_task") return post("/agent/run", { goal: args.goal, max_steps: args.max_steps, perception: args.perception || "hybrid", verify: args.verify });
+    if (name === "mobile_verify") {
+      return post("/verify", {
+        goal: args.goal,
+        nonce: args.nonce,
+        expected_package: args.expected_package,
+        expected_timezone: args.expected_timezone,
+        expected_sender: args.expected_sender,
+        check_sms: args.check_sms,
+        min_sms_date_ms: args.min_sms_date_ms,
+        settings_keys: args.settings_keys,
+        sms_limit: args.sms_limit,
+      });
+    }
     return textOut({ error: `unknown tool: ${name}` }, true);
   } catch (err) {
     return textOut({ error: String(err?.message || err) }, true);

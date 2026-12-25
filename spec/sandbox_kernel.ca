@@ -1,0 +1,207 @@
+// Mobile Sandbox Formal Safety, Lifecycle & Verification Kernel (Cairn .ca)
+// Formally proved over the full 2^32 domain via Z3 (QF_LIA) + native machine-code verification.
+// Emits zero-dependency TypeScript (`src/generated/cairn_verified.ts`) imported natively by Node 22.
+
+unit mobile.sandbox v1
+
+type VmState = Paused | Running | BusyAgent | Faulted
+type VmEvent = Wake | IdleTimeout | AgentStart | AgentFinish | ManualPause | ManualResume | Fault | Recover
+type VmTransitionStatus = Allowed | Conflict | Rejected
+
+type VmTransitionReq = {
+  state: VmState,
+  event: VmEvent,
+  active_streams: i32
+}
+
+type VmTransitionOut = {
+  status: VmTransitionStatus,
+  next_state: VmState,
+  should_call_resume: bool,
+  should_call_pause: bool
+}
+
+type AgentActionKind = Tap | Swipe | TypeText | Key | OpenApp | OpenUrl | Wait | Done | NeedHuman
+type ActionGuardVerdict = Allow | ForceNeedHuman | DenyBudget | DenyInvalid
+
+type ActionGuardReq = {
+  action: AgentActionKind,
+  sensitive_detected: bool,
+  has_coords: bool,
+  has_element_id: bool,
+  has_valid_target: bool,
+  step: i32,
+  max_steps: i32
+}
+
+type ActionGuardOut = {
+  verdict: ActionGuardVerdict
+}
+
+type VerifyVerdict = Pass | Fail | EscalateL2 | CalibrationLocked
+
+type VerifyInput = {
+  l0_ok: bool,
+  evidence_grounded: bool,
+  persistence_ok: bool,
+  pitfall_hit: bool,
+  honeypot_tripped: bool,
+  judge_confident: bool,
+  rollouts_agree: bool,
+  essential_missing: i32,
+  important_hits: i32,
+  important_total: i32,
+  optional_hits: i32,
+  optional_total: i32,
+  bonus_pct: i32
+}
+
+type VerifyOutcome = {
+  verdict: VerifyVerdict,
+  score: i32
+}
+
+// 1. Emulator VM Lifecycle State Machine
+// Guarantees:
+// - IdleTimeout NEVER pauses a BusyAgent or an emulator with active MJPEG stream clients.
+// - AgentStart on BusyAgent ALWAYS returns Conflict (HTTP 409) and preserves BusyAgent.
+// - Faulted NEVER accepts Wake/AgentStart/ManualPause/ManualResume until explicit Recover.
+// - Resume and Pause commands are strictly mutually exclusive.
+op vm_transition(req: VmTransitionReq) -> VmTransitionOut
+  budget mem <= 64B, steps <= 48
+  trace  forbid io
+  rule   when req.event == VmEvent.Fault => out.status == VmTransitionStatus.Allowed && out.next_state == VmState.Faulted && out.should_call_resume == false && out.should_call_pause == false
+  rule   when req.state == VmState.Faulted && req.event != VmEvent.Fault && req.event != VmEvent.Recover => out.status == VmTransitionStatus.Rejected && out.next_state == VmState.Faulted && out.should_call_resume == false && out.should_call_pause == false
+  rule   when req.event == VmEvent.IdleTimeout && (req.state == VmState.BusyAgent || req.active_streams > 0) => out.status == VmTransitionStatus.Rejected && out.next_state == req.state && out.should_call_pause == false
+  rule   when req.state == VmState.BusyAgent && req.event == VmEvent.AgentStart => out.status == VmTransitionStatus.Conflict && out.next_state == VmState.BusyAgent
+  rule   when req.state == VmState.Paused && req.event == VmEvent.AgentStart => out.status == VmTransitionStatus.Allowed && out.next_state == VmState.BusyAgent && out.should_call_resume == true && out.should_call_pause == false
+  rule   when out.should_call_resume == true => out.should_call_pause == false
+{
+  if req.event == VmEvent.Fault {
+    return VmTransitionOut { status: VmTransitionStatus.Allowed, next_state: VmState.Faulted, should_call_resume: false, should_call_pause: false };
+  }
+  if req.state == VmState.Faulted {
+    if req.event == VmEvent.Recover {
+      return VmTransitionOut { status: VmTransitionStatus.Allowed, next_state: VmState.Paused, should_call_resume: false, should_call_pause: false };
+    }
+    return VmTransitionOut { status: VmTransitionStatus.Rejected, next_state: VmState.Faulted, should_call_resume: false, should_call_pause: false };
+  }
+  if req.event == VmEvent.IdleTimeout {
+    if req.state == VmState.BusyAgent || req.active_streams > 0 || req.state == VmState.Paused {
+      return VmTransitionOut { status: VmTransitionStatus.Rejected, next_state: req.state, should_call_resume: false, should_call_pause: false };
+    }
+    return VmTransitionOut { status: VmTransitionStatus.Allowed, next_state: VmState.Paused, should_call_resume: false, should_call_pause: true };
+  }
+  if req.event == VmEvent.AgentStart {
+    if req.state == VmState.BusyAgent {
+      return VmTransitionOut { status: VmTransitionStatus.Conflict, next_state: VmState.BusyAgent, should_call_resume: false, should_call_pause: false };
+    }
+    if req.state == VmState.Paused {
+      return VmTransitionOut { status: VmTransitionStatus.Allowed, next_state: VmState.BusyAgent, should_call_resume: true, should_call_pause: false };
+    }
+    return VmTransitionOut { status: VmTransitionStatus.Allowed, next_state: VmState.BusyAgent, should_call_resume: false, should_call_pause: false };
+  }
+  if req.event == VmEvent.AgentFinish {
+    if req.state == VmState.BusyAgent {
+      return VmTransitionOut { status: VmTransitionStatus.Allowed, next_state: VmState.Running, should_call_resume: false, should_call_pause: false };
+    }
+    return VmTransitionOut { status: VmTransitionStatus.Rejected, next_state: req.state, should_call_resume: false, should_call_pause: false };
+  }
+  if req.event == VmEvent.Wake || req.event == VmEvent.ManualResume {
+    if req.state == VmState.Paused {
+      return VmTransitionOut { status: VmTransitionStatus.Allowed, next_state: VmState.Running, should_call_resume: true, should_call_pause: false };
+    }
+    return VmTransitionOut { status: VmTransitionStatus.Allowed, next_state: req.state, should_call_resume: false, should_call_pause: false };
+  }
+  if req.event == VmEvent.ManualPause {
+    if req.state == VmState.BusyAgent {
+      return VmTransitionOut { status: VmTransitionStatus.Conflict, next_state: VmState.BusyAgent, should_call_resume: false, should_call_pause: false };
+    }
+    return VmTransitionOut { status: VmTransitionStatus.Allowed, next_state: VmState.Paused, should_call_resume: false, should_call_pause: true };
+  }
+  return VmTransitionOut { status: VmTransitionStatus.Rejected, next_state: req.state, should_call_resume: false, should_call_pause: false };
+}
+
+// 2. Agent Action & Human-Takeover Safety Interlock
+// Guarantees:
+// - Out-of-budget steps ALWAYS fail closed (DenyBudget).
+// - Sensitive actions (CAPTCHA, OTP, payment, password) ALWAYS force NeedHuman on interactive ops.
+// - Tap without grounded element_id or coordinates ALWAYS returns DenyInvalid.
+// - OpenApp/OpenUrl/Key without a validated target ALWAYS returns DenyInvalid.
+op guard_action(req: ActionGuardReq) -> ActionGuardOut
+  budget mem <= 32B, steps <= 32
+  trace  forbid io
+  rule   when req.step <= 0 || req.max_steps <= 0 || req.step > req.max_steps => out.verdict == ActionGuardVerdict.DenyBudget
+  rule   when req.step >= 1 && req.max_steps >= 1 && req.step <= req.max_steps && req.action == AgentActionKind.NeedHuman => out.verdict == ActionGuardVerdict.ForceNeedHuman
+  rule   when req.step >= 1 && req.max_steps >= 1 && req.step <= req.max_steps && req.sensitive_detected == true && req.action != AgentActionKind.Done && req.action != AgentActionKind.Wait => out.verdict == ActionGuardVerdict.ForceNeedHuman
+  rule   when out.verdict == ActionGuardVerdict.Allow => req.step >= 1 && req.step <= req.max_steps && req.action != AgentActionKind.NeedHuman && (req.sensitive_detected == false || req.action == AgentActionKind.Done || req.action == AgentActionKind.Wait)
+  rule   when out.verdict == ActionGuardVerdict.Allow && req.action == AgentActionKind.Tap => req.has_coords == true || req.has_element_id == true
+  rule   when out.verdict == ActionGuardVerdict.Allow && (req.action == AgentActionKind.OpenApp || req.action == AgentActionKind.OpenUrl || req.action == AgentActionKind.Key) => req.has_valid_target == true
+{
+  if req.step <= 0 || req.max_steps <= 0 || req.step > req.max_steps {
+    return ActionGuardOut { verdict: ActionGuardVerdict.DenyBudget };
+  }
+  if req.action == AgentActionKind.NeedHuman {
+    return ActionGuardOut { verdict: ActionGuardVerdict.ForceNeedHuman };
+  }
+  if req.action == AgentActionKind.Done || req.action == AgentActionKind.Wait {
+    return ActionGuardOut { verdict: ActionGuardVerdict.Allow };
+  }
+  if req.sensitive_detected {
+    return ActionGuardOut { verdict: ActionGuardVerdict.ForceNeedHuman };
+  }
+  if req.action == AgentActionKind.Tap && req.has_coords == false && req.has_element_id == false {
+    return ActionGuardOut { verdict: ActionGuardVerdict.DenyInvalid };
+  }
+  if (req.action == AgentActionKind.OpenApp || req.action == AgentActionKind.OpenUrl || req.action == AgentActionKind.Key) && req.has_valid_target == false {
+    return ActionGuardOut { verdict: ActionGuardVerdict.DenyInvalid };
+  }
+  return ActionGuardOut { verdict: ActionGuardVerdict.Allow };
+}
+
+// 3. Fail-Closed Open-Ended Task Verification Kernel
+// Guarantees:
+// - Honeypot trip ALWAYS locks calibration at score 0.
+// - Any L0 failure, ungrounded evidence, missing persistence, pitfall hit, or negative/invalid count ALWAYS fails at score 0.
+// - Missing essential criteria ALWAYS fails and caps score at <= 49.
+// - Tasks with 0 important and 0 optional criteria pass at score 100 when essential_missing == 0.
+// - AB/BA judge disagreement or rollout conflict ALWAYS escalates to EscalateL2.
+op decide_verification(v: VerifyInput) -> VerifyOutcome
+  budget mem <= 64B, steps <= 48
+  trace  forbid io
+  rule   when v.honeypot_tripped == true => out.verdict == VerifyVerdict.CalibrationLocked && out.score == 0
+  rule   when v.honeypot_tripped == false && (v.l0_ok == false || v.evidence_grounded == false || v.persistence_ok == false || v.pitfall_hit == true || v.essential_missing < 0 || v.important_hits < 0 || v.important_total < 0 || v.optional_hits < 0 || v.optional_total < 0 || v.bonus_pct < 0 || v.bonus_pct > 100) => out.verdict == VerifyVerdict.Fail && out.score == 0
+  rule   when v.honeypot_tripped == false && v.l0_ok == true && v.evidence_grounded == true && v.persistence_ok == true && v.pitfall_hit == false && v.essential_missing > 0 && v.important_hits >= 0 && v.important_total >= 0 && v.optional_hits >= 0 && v.optional_total >= 0 && v.bonus_pct >= 0 && v.bonus_pct <= 100 => out.verdict == VerifyVerdict.Fail && out.score >= 0 && out.score <= 49
+  rule   when out.verdict == VerifyVerdict.Pass => v.honeypot_tripped == false && v.l0_ok == true && v.evidence_grounded == true && v.persistence_ok == true && v.pitfall_hit == false && v.essential_missing == 0 && v.judge_confident == true && v.rollouts_agree == true && out.score >= 70 && out.score <= 100
+  rule   when v.honeypot_tripped == false && v.l0_ok == true && v.evidence_grounded == true && v.persistence_ok == true && v.pitfall_hit == false && v.essential_missing == 0 && v.important_hits >= 0 && v.important_total == 0 && v.optional_hits >= 0 && v.optional_total == 0 && v.bonus_pct >= 0 && v.bonus_pct <= 100 => out.score == 100
+  rule   when out.verdict == VerifyVerdict.EscalateL2 => v.essential_missing == 0 && (v.judge_confident == false || v.rollouts_agree == false) && out.score >= 70 && out.score <= 100
+{
+  if v.honeypot_tripped {
+    return VerifyOutcome { verdict: VerifyVerdict.CalibrationLocked, score: 0 };
+  }
+  if v.l0_ok == false || v.evidence_grounded == false || v.persistence_ok == false || v.pitfall_hit {
+    return VerifyOutcome { verdict: VerifyVerdict.Fail, score: 0 };
+  }
+  if v.essential_missing < 0 || v.important_hits < 0 || v.important_total < 0 || v.optional_hits < 0 || v.optional_total < 0 || v.bonus_pct < 0 || v.bonus_pct > 100 {
+    return VerifyOutcome { verdict: VerifyVerdict.Fail, score: 0 };
+  }
+  let pct: i32 = v.bonus_pct;
+  if v.important_total == 0 && v.optional_total == 0 {
+    pct = 100;
+  }
+  if v.essential_missing > 0 {
+    let partial: i32 = (pct * 49 + 50) / 100;
+    if partial > 49 {
+      partial = 49;
+    }
+    return VerifyOutcome { verdict: VerifyVerdict.Fail, score: partial };
+  }
+  let score: i32 = 70 + (pct * 30 + 50) / 100;
+  if score > 100 {
+    score = 100;
+  }
+  if v.judge_confident == false || v.rollouts_agree == false {
+    return VerifyOutcome { verdict: VerifyVerdict.EscalateL2, score: score };
+  }
+  return VerifyOutcome { verdict: VerifyVerdict.Pass, score: score };
+}

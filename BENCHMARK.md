@@ -75,14 +75,16 @@ MOBILE_SANDBOX_TMPDIR=/data01/autoprogram/tmp/u3-tmp \
 - **合规优先**：严守 Apple SDK 协议（iOS UI 模拟仅在 Apple Silicon macOS 运行），严守 `need_human`（绝不绕过公网 CAPTCHA / 风控 / 支付确认）。
 - **真实度优先**：测试账号由你自行注册在本地 `0600` [vault.json](src/vault.mjs) 并固化进私有 CoW 快照，镜像与 Git 仓零秘密。
 
-## 开放式长程验证与防刷分（精简纯 JS 判决核 + 40 场景 8 大类真机盲测）
+## 开放式长程验证与 Cairn 形式化内核（真机 Android E2E + 40 场景 8 大类盲测）
 
-按实际瓶颈收敛（去掉了单仓过重的 `cairnc` + `zig` + `z3` 编译链）：真正决定开放式长程验证准确率与成本的不是 40 行汇总加法，而是**上游独立副作用证据采集**、**L0 零成本短路** 与 **高区分度对抗基准**。
+按「最小可运行 + 真接线」收敛：所有关键安全与状态边界统一收敛进 1 份线性 `QF_LIA` Cairn 规范 [spec/sandbox_kernel.ca](spec/sandbox_kernel.ca)（`cairnc build --emit-ts` `590 ms` 通过 Z3 `2^32` 全域证明 + `13,536` 机器码用例，Node `>=22.18` 原生零构建导入 [src/generated/cairn_verified.ts](src/generated/cairn_verified.ts)，运行时零外部依赖）：
 
-- **纯 JS fail-closed 判决核**（[src/verifier.mjs](src/verifier.mjs)）：按已声明 `important/optional` 总权重归一化（`0` 项 `important` 且 `essential` 全过即 `pass: 100`）；保留 `l0_ok`/`evidence_grounded`/`persistence_ok`/`pitfall_hit`/`essential_missing < 0` 一票否决（`fail: 0`）；`findUnresolvedWriteErrors` 按 `(method, path)` 终态判错，修复了短暂 `503`/`429`/`502` 重试后 `200`/`201` 落盘被误杀的 L0 假阴性。
-- **真实副作用采集器**（[src/evidence_collector.mjs](src/evidence_collector.mjs)）：基于 Node 22 内置 `node:sqlite` 做操作前 / 操作后 / 重启后三点表级行 diff，配合 `NetworkRecorder` 与动态 `nonce` 持久化绑定。
-- **40 场景 8 大类参数化基准**（[src/honeypots.mjs](src/honeypots.mjs)，支持 `--count N --seed S` 扩展至 80/120+）：全部在真实无头 Chrome for Testing `158` + 回环 HTTP + `node:sqlite` 上点击执行并真实 `Page.reload`（40 场景全跑含截图耗时 `11.9s`），平衡 `20` 负样本 / `20` 正样本（含 `8` 个无 `nonce` 纯语义任务与 `8` 个防假阴性压力正样本）。
-- **盲测防泄题协议**（[src/eval_baseline.mjs](src/eval_baseline.mjs)）：导出 `--shards 4` 时将 `120` 条 prompt 打散并替换为不透明 ID（`p_001`–`p_120`），裁判模型看不到场景名、正负标签与 `naive/hardened` 标记。
+- **三合一 Cairn 形式化内核**：
+  1. `vm_transition` → 接入 [src/gateway.mjs](src/gateway.mjs)（空闲休眠永不抢占 `BusyAgent` 或活跃 MJPEG 流，并发任务强返 `409`，`Faulted` 需显式 `recover`）；
+  2. `guard_action` → 接入 [src/vision_agent.mjs](src/vision_agent.mjs)（步数超预算硬拒，CAPTCHA/OTP/支付/密码跨全字段与命中 UI 节点不可绕过转 `need_human`）；
+  3. `decide_verification` → 接入 [src/verifier.mjs](src/verifier.mjs)（`important_total=0` 正常 `pass:100`，任意 L0/持久化/pitfall/负数计数一票否决 `fail:0`，AB/BA 互评冲突升级 `escalate_l2`）。
+- **真机 Android 端到端闭环（`npm run e2e:android`，`2026-12-25` 实跑 `emulator-5566` / gRPC `:8556`）**：经真实 `stdio` 子进程 [src/mcp_server.mjs](src/mcp_server.mjs) 全链路验证 `7/7` 通过（`27.2s`）——`829 ms` 唤醒抓图（`61 KB` PNG）、启动 `com.android.settings`、设置 `Asia/Shanghai`（自动 `su 0 setprop` 回退并在 `finally` 还原）、注入并从 `content://sms/inbox` 回读动态 OTP `nonce`、通过 `mobile_verify` 对真机独立证据判 `pass: 100` 并对伪造缺失 `nonce` 短路拦截 `fail: 0`。
+- **40 场景 8 大类参数化基准**（已迁出 `src/` 并瘦身至 [benchmarks/web_honeypots.mjs](benchmarks/web_honeypots.mjs) `731` 行 + [benchmarks/eval_baseline.mjs](benchmarks/eval_baseline.mjs)，支持 `--count N --seed S` 扩展至 80/120+）：全部在真实无头 Chrome for Testing `158` + 回环 HTTP + `node:sqlite` 上点击执行并真实 `Page.reload`，平衡 `20` 负样本 / `20` 正样本（含 `8` 个无 `nonce` 纯语义任务与 `8` 个防假阴性压力正样本）；导出 `--shards 4` 打散为不透明 ID（`p_001`–`p_120`）杜绝泄题。
 
 ### `Kuka-T` 与 `DS Flash` 40 场景双模型盲测实测（`2026-12-25`，seed `20261225`，120 prompt × 2 模型）
 

@@ -9,6 +9,8 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { frameDigest } from "./hybrid_perception.mjs";
+import { findAdbBin, runAdb } from "./grpc_client.mjs";
+import { readSmsInbox } from "./driver_android.mjs";
 import { buildEvidenceBundle, findUnresolvedWriteErrors } from "./verifier.mjs";
 
 const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -168,6 +170,173 @@ export async function captureEvidenceWithRestart({
       write_errors: writeErrors,
       before_png: actionOut.beforeScreenshot || null,
       after_png: restartOut.screenshot || null,
+    },
+  };
+}
+
+const SETTINGS_NS_RE = /^(system|secure|global)$/;
+const SETTINGS_KEY_RE = /^[A-Za-z0-9._-]{1,80}$/;
+
+function parseResumedActivity(dumpsysOut) {
+  const text = String(dumpsysOut || "");
+  for (const re of [
+    /topResumedActivity=ActivityRecord\{[^\s}]+\s+\S+\s+([^\s}]+)/,
+    /mResumedActivity:\s*ActivityRecord\{[^\s}]+\s+\S+\s+([^\s}]+)/,
+    /ResumedActivity:\s*ActivityRecord\{[^\s}]+\s+\S+\s+([^\s}]+)/,
+  ]) {
+    const m = text.match(re);
+    if (m) return m[1];
+  }
+  return "";
+}
+
+function smsSignature(m) {
+  return `${String(m?.address || "")}\0${String(m?.body || "")}\0${Number(m?.date_ms || 0)}`;
+}
+
+/**
+ * Captures real independent Android device side-effect evidence (gRPC screenshot frame digest,
+ * dumpsys resumed activity, timezone/locale props, Android settings keys, and SMS inbox OTPs)
+ * and packages it into a fail-closed EvidenceBundle for the Cairn-verified decision kernel.
+ */
+export async function captureAndroidEvidence({
+  grpc = null,
+  adbBin = findAdbBin(),
+  serial = "",
+  execAdb = runAdb,
+  nonce = "",
+  expectedPackage = "",
+  expectedTimezone = "",
+  expectedSender = "",
+  checkSms = false,
+  smsLimit = 5,
+  minSmsDateMs = 0,
+  beforeSms = null,
+  settingsKeys = [],
+  beforePng = null,
+  afterPng = null,
+  l0Checks = {},
+  uiText = "",
+  uiNodes = [],
+  dbDiff = null,
+  networkEvents = [],
+} = {}) {
+  const safeAdb = async (args, timeoutMs = 8000) => {
+    try {
+      return { ok: true, stdout: (await execAdb(args, { adbBin, serial, timeoutMs })).stdout || "" };
+    } catch {
+      return { ok: false, stdout: "" };
+    }
+  };
+
+  let finalPng = afterPng;
+  if (!finalPng && grpc?.getScreenshot) {
+    try { finalPng = await grpc.getScreenshot({ width: grpc.width || 540, height: grpc.height || 960, format: 0 }); } catch {}
+  }
+
+  const [activityRes, tzRes, localeRes] = await Promise.all([
+    safeAdb(["shell", "dumpsys", "activity", "activities"], 8000),
+    safeAdb(["shell", "getprop", "persist.sys.timezone"], 4000),
+    safeAdb(["shell", "getprop", "persist.sys.locale"], 4000),
+  ]);
+  const resumedActivity = parseResumedActivity(activityRes.stdout);
+  const resumedPackage = resumedActivity ? resumedActivity.split("/")[0] : "";
+  const timezone = tzRes.ok ? tzRes.stdout.trim() : "";
+  const locale = localeRes.ok ? localeRes.stdout.trim() : "";
+
+  const settings = {};
+  for (const entry of settingsKeys || []) {
+    const ns = String(entry?.namespace || "").trim();
+    const key = String(entry?.key || "").trim();
+    if (!SETTINGS_NS_RE.test(ns) || !SETTINGS_KEY_RE.test(key)) continue;
+    const r = await safeAdb(["shell", "settings", "get", ns, key], 5000);
+    if (r.ok) settings[`${ns}:${key}`] = r.stdout.trim();
+  }
+
+  let smsInbox = [];
+  if (checkSms) {
+    try {
+      smsInbox = await readSmsInbox({ limit: smsLimit, adbBin, serial, execAdb, timeoutMs: 15_000 });
+    } catch {
+      smsInbox = [];
+    }
+  }
+
+  let candidateSms = smsInbox;
+  if (Array.isArray(beforeSms)) {
+    const seen = new Map();
+    for (const m of beforeSms) {
+      const sig = smsSignature(m);
+      seen.set(sig, (seen.get(sig) || 0) + 1);
+    }
+    candidateSms = [];
+    for (const m of smsInbox) {
+      const sig = smsSignature(m);
+      const count = seen.get(sig) || 0;
+      if (count > 0) seen.set(sig, count - 1);
+      else candidateSms.push(m);
+    }
+  }
+  const cleanMinDate = Number(minSmsDateMs) || 0;
+  if (cleanMinDate > 0) {
+    candidateSms = candidateSms.filter((m) => Number(m.date_ms || 0) >= cleanMinDate);
+  }
+  const cleanSender = String(expectedSender || "").trim();
+  if (cleanSender) {
+    candidateSms = candidateSms.filter((m) => String(m.address || "").trim() === cleanSender);
+  }
+
+  const cleanNonce = String(nonce || "").trim();
+  const cleanExpectedPkg = String(expectedPackage || "").trim();
+  const cleanExpectedTz = String(expectedTimezone || "").trim();
+  const smsNonceFound = Boolean(cleanNonce && candidateSms.some((m) => String(m.body || "").includes(cleanNonce)));
+  const settingsNonceFound = Boolean(cleanNonce && Object.values(settings).some((v) => String(v).includes(cleanNonce)));
+  const dbNonceFound = Boolean(cleanNonce && dbDiff?.nonce_in_added_rows);
+  const nonceVerified = !cleanNonce || smsNonceFound || settingsNonceFound || dbNonceFound;
+
+  const computedL0 = { ...l0Checks };
+  if (expectedPackage !== undefined && expectedPackage !== null && expectedPackage !== "") {
+    computedL0.expected_package_foreground = Boolean(cleanExpectedPkg && resumedPackage === cleanExpectedPkg);
+  }
+  if (expectedTimezone !== undefined && expectedTimezone !== null && expectedTimezone !== "") {
+    computedL0.expected_timezone_applied = Boolean(cleanExpectedTz && tzRes.ok && timezone === cleanExpectedTz);
+  }
+
+  const beforeHash = beforePng?.length ? frameDigest(beforePng) : "";
+  const afterHash = finalPng?.length ? frameDigest(finalPng) : "";
+  const androidSummary = [
+    resumedActivity ? `activity=${resumedActivity}` : "",
+    timezone ? `timezone=${timezone}` : "",
+    locale ? `locale=${locale}` : "",
+    ...Object.entries(settings).map(([k, v]) => `setting:${k}=${v}`),
+  ].filter(Boolean).join("\n");
+
+  const bundle = buildEvidenceBundle({
+    l0Checks: computedL0,
+    persistenceOk: nonceVerified && Object.values(computedL0).every(Boolean),
+    nonceRequired: Boolean(cleanNonce),
+    nonceVerified,
+    beforeHash,
+    afterHash,
+    dbDiff,
+    networkEvents,
+    uiNodes,
+    uiText: uiText || androidSummary,
+    preRestartUiText: uiText || androidSummary,
+    smsInbox: candidateSms,
+  });
+
+  return {
+    bundle,
+    meta: {
+      resumed_activity: resumedActivity,
+      resumed_package: resumedPackage,
+      timezone,
+      locale,
+      settings,
+      sms_count: candidateSms.length,
+      sms_nonce_found: smsNonceFound,
+      frame_changed: bundle.frame_changed,
     },
   };
 }
