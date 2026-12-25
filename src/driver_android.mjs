@@ -44,24 +44,67 @@ export async function probeAndroidHost() {
 }
 
 export async function probeDeviceCapabilities({ adbBin = findAdbBin(), serial = "", execAdb = runAdb } = {}) {
+  // Under software emulation (TCG) the device is heavily loaded and eight
+  // parallel `getprop <name>` calls can each exceed a short timeout, producing
+  // false negatives. Pull the whole property dump in one round trip and parse it.
+  const probeTimeoutMs = Math.max(2000, Number(process.env.MOBILE_SANDBOX_PROBE_TIMEOUT_MS) || 10000);
+  const props = Object.create(null);
+  const parsePropDump = (stdout) => {
+    for (const line of String(stdout || "").split(/\r?\n/)) {
+      const m = /^\[(.*?)\]: \[(.*)\]$/.exec(line.trim());
+      if (m && !(m[1] in props)) props[m[1]] = m[2];
+    }
+  };
+  try {
+    const { stdout } = await execAdb(["shell", "getprop"], { adbBin, serial, timeoutMs: probeTimeoutMs });
+    parsePropDump(stdout);
+  } catch { /* fall through to per-property lookups */ }
+  if (Object.keys(props).length === 0) {
+    try {
+      const { stdout } = await execAdb(["shell", "getprop"], { adbBin, serial, timeoutMs: probeTimeoutMs });
+      parsePropDump(stdout);
+    } catch { /* per-property fallback below */ }
+  }
   const getProp = async (name) => {
-    try { return (await execAdb(["shell", "getprop", name], { adbBin, serial, timeoutMs: 4000 })).stdout.trim(); }
+    if (props[name] !== undefined) return String(props[name]).trim();
+    try { return (await execAdb(["shell", "getprop", name], { adbBin, serial, timeoutMs: probeTimeoutMs })).stdout.trim(); }
     catch { return ""; }
   };
-  const [release, sdk, abilist, bridge, model] = await Promise.all([
+  const [release, sdk, abilist, abilist64, bridge, bridgeExec, ndkVersion, model] = await Promise.all([
     getProp("ro.build.version.release"),
     getProp("ro.build.version.sdk"),
     getProp("ro.product.cpu.abilist"),
+    getProp("ro.product.cpu.abilist64"),
     getProp("ro.dalvik.vm.native.bridge"),
+    getProp("ro.enable.native.bridge.exec"),
+    getProp("ro.ndk_translation.version"),
     getProp("ro.product.model"),
   ]);
+  const parseAbiList = (raw) => String(raw || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const abis = parseAbiList(abilist);
+  const abis64 = parseAbiList(abilist64);
+  // "0"/"none"/empty all mean no bridge; preserve the raw value for compatibility (e.g. "0").
+  const bridgeRaw = bridge.trim();
+  const bridgeName = bridgeRaw && bridgeRaw.toLowerCase() !== "0" && bridgeRaw.toLowerCase() !== "none"
+    ? bridgeRaw : "";
+  const bridgeExecDisabled = bridgeExec.trim() === "0";
+  const nativeBridgeActive = Boolean(bridgeName) && !bridgeExecDisabled;
+  const arm64Listed = abis.includes("arm64-v8a") || abis64.includes("arm64-v8a");
   return {
     release,
     sdk: Number(sdk) || 0,
     model,
-    abilist: abilist ? abilist.split(",").map((s) => s.trim()).filter(Boolean) : [],
-    native_bridge: bridge || "none",
-    arm64_capable: /\barm64-v8a\b/.test(abilist) || (bridge && bridge !== "0" && bridge !== "none"),
+    abilist: abis,
+    abilist64: abis64,
+    // Legacy field: raw bridge prop, "none" only when the property is unset.
+    native_bridge: bridgeRaw || "none",
+    native_bridge_active: nativeBridgeActive,
+    native_bridge_exec_enabled: bridgeExec.trim() === "" ? null : !bridgeExecDisabled,
+    ndk_translation_version: ndkVersion || "",
+    arm64_v8a_listed: arm64Listed,
+    // An arm64 ABI entry is authoritative for package matching; an active bridge
+    // alone (e.g. arm32-only translation) still counts as a translated runtime.
+    arm64_capable: arm64Listed || nativeBridgeActive,
   };
 }
 
