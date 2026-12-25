@@ -727,6 +727,17 @@ test("Cairn kernel enforces VM FSM, action budget/safety interlock, and Android 
       beforeSms: [{ address: "10690001", body: "OTP nonce_live_77", date_ms: 1 }],
     });
     assert.equal(staleSms.bundle.nonce_verified, false);
+    // Observational settings_keys read must not spoof nonce_verified.
+    const fakeSettingsNonce = await captureAndroidEvidence({
+      grpc: fakeGrpc, serial: "emulator-5566",
+      execAdb: async (args) => {
+        if (args[1] === "settings") return { stdout: "1\n", stderr: "" };
+        return fakeAdb(args);
+      },
+      nonce: "1",
+      settingsKeys: [{ namespace: "global", key: "airplane_mode_on" }],
+    });
+    assert.equal(fakeSettingsNonce.bundle.nonce_verified, false);
   } finally {
     await gw.close();
   }

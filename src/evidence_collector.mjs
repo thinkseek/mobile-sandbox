@@ -295,9 +295,8 @@ export async function captureAndroidEvidence({
   const cleanExpectedPkg = String(expectedPackage || "").trim();
   const cleanExpectedTz = String(expectedTimezone || "").trim();
   const smsNonceFound = Boolean(cleanNonce && candidateSms.some((m) => String(m.body || "").includes(cleanNonce)));
-  const settingsNonceFound = Boolean(cleanNonce && Object.values(settings).some((v) => String(v).includes(cleanNonce)));
   const dbNonceFound = Boolean(cleanNonce && dbDiff?.nonce_in_added_rows);
-  const nonceVerified = !cleanNonce || smsNonceFound || settingsNonceFound || dbNonceFound;
+  const nonceVerified = !cleanNonce || smsNonceFound || dbNonceFound;
 
   const computedL0 = { ...l0Checks, ...settingL0 };
   if (expectedPackage !== undefined && expectedPackage !== null && expectedPackage !== "") {
