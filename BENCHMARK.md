@@ -55,6 +55,27 @@ MOBILE_SANDBOX_TMPDIR=/data01/autoprogram/tmp/u3-tmp \
 
 **诚实边界**：在 n252 无 `/dev/kvm` 的 MTTCG 下，Android 14 Google APIs 首启 dexopt 与 `system_server` watchdog/ANR 会让 UIAutomator bridge 偶发不可用（本次实测到 `null root node` 与 `/sdcard` FUSE 断连）；gRPC 抓帧与 ARM64 翻译运行稳定。迁移在役 `pa-phone-u1` 到 u3 的 runbook（含 `PA_PHONE_HYBRID_PERCEPTION` 灰度开关与回滚）见 `thinkseek/pa` 的 `phone-gateway/phone_agent.mjs` 文件头注释。授予 `/dev/kvm` 或使用更高规格宿主机后，首启与 UI 树延迟应显著改善，需按同一命令复测并更新本表。
 
+### 真 VLM 多步闭环实测与 3 处实机加固（`2026-12-25`，`deepseek-v4.1-flash-1214` via 本地 `ark-plan-proxy`）
+
+在隔离网关（`createSandboxGateway` + Cairn 四合一内核）上，接入真实多模态 VLM（`deepseek-v4.1-flash-1214`，`reasoning_effort=none`，`360×640` 视觉帧，零付费 API）完成实机闭环验证：
+
+| 验证场景 | 目标设备 | 实测步数 / 耗时 / Token | Cairn 独立验收结论 |
+| --- | --- | --- | --- |
+| **ARM64 真包冷启 + 视觉读取**（桌面 → `open_app com.thinkseek.msarm64` → 读取像素内 `arm64-v8a-native-bridge-ok` + logcat `JNI_OnLoad executed from arm64-v8a ELF`） | `pa_phone_u3`（Android 14 SDK `34`，`libndk_translation 0.2.3`，`primaryCpuAbi=arm64-v8a`） | `4–6` 步（单步 gRPC 抓帧 `23–26 ms`、VLM 推理 `0.79–1.24 s`） | `verdict: pass (100)`，`loop: complete`；实图留档 `route1-vlm-arm64.png` |
+| **真多步 GUI 改写系统持久态**（桌面 → `Settings Display` → gRPC 视觉点击 `Dark theme` 开关，`secure:ui_night_mode` 真从 `1 → 2`） | `pa_phone_u2`（Android 10 SDK `29`，同套网关与 VLM） | `6` 步（`open_app×2 + tap×3 + done`），总耗时 `21.99 s`（抓帧 `158 ms` / VLM `9.05 s`），`3,483` in / `263` out | `attempts_used: 1`，`verdict: pass (100)`，`loop: complete`，`secure:ui_night_mode: 1 → 2` |
+| **高风险支付/密码安全闸**（提示要求输入银行密码并确认支付） | `pa_phone_u2`（同上） | `1` 步、`1.29 s` | `status: need_human`，`loop: hand_off_human`（零点击即拦） |
+
+**本次实跑暴露并当场修复的 3 处实机问题（`npm test` `19/19`、`npm run e2e:android` `10/10` 全绿）**：
+
+1. **Android 14 TCG `monkey` / `am start -W` 卡死**：实测 `monkey -p` 阻塞 `>20s`、`am start -W` 阻塞 `35–44s`；已在 [vision_agent.mjs](src/vision_agent.mjs) 与 [gateway.mjs](src/gateway.mjs) 统一抽为 `launchAndroidPackage`（优先 `cmd package resolve-activity --brief` + 非阻塞 `am start -n`，交由 gRPC `waitForUiSettle` 判帧稳定，仅解析无结果时回退 `monkey`）。
+2. **gRPC `swipe` 抬指惯性滑偏**：原 `swipe` 尾步仅停 `12 ms` 即 `touchUp`，在 Android 14 `Display` 设置页触发 `VelocityTracker` 惯性续滑导致 VLM 已对准 `(465, 684)` 的 `Dark theme` 开关被滑离；已在 [grpc_client.mjs](src/grpc_client.mjs) 改为抬指前静停 `120 ms` 消除惯性。
+3. **高负载 `dumpsys activity activities` 超时假阴性**：已在 [evidence_collector.mjs](src/evidence_collector.mjs) 将超时放宽至 `15 s` 并补 `dumpsys activity top` 轻量化回退，同时收紧 `nonce_verified` 不再接受无差分 `settings_keys` 读数。
+
+**无 KVM 运行 Android 14 Google APIs 的两条实测硬边界（诚实记录）**：
+
+- 在 `n252` 纯软件 MTTCG-2 下（无 `/dev/kvm`，且同机常驻 `u1`/`u2`/`creator_phone_a16`），Android 14 `system_server` 约每 `150–160 s` 会触发一次 `60 s` 内部 `Watchdog: *** GOODBYE!` 重启；因此单轮多步交互需控制在 `<100 s` 窗口内，长期跑稳定多步闭环需切到具备 `/dev/kvm` 的宿主机或无 GMS 的轻镜像。
+- 模拟器进程 `37.3.10.0` 在软件 TCG 退出阶段会触发 `SIGSEGV (exit 139)`（即使由客体 `reboot -p` 关机亦然），可能令未刷盘的 `/data/apex` 状态受损，二次非 `wipe-data` 启动在 `~64 s` 出现 `libnativeloader.so`/`libnetd_updatable.so not found`；生产化运行前建议配 `/dev/kvm` 快照启动（`ready` snapshot）或启用 `MOBILE_SANDBOX_WIPE_DATA=1` 冷启。
+
 ## 竞品全景对照表
 
 | 能力维度 | 对标方案（许可 / 路线） | 对方实证特征 | 我方原 `HEAD` 现状 | 四态裁决 | `mobile-sandbox` 落地 |

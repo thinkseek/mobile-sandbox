@@ -30,7 +30,7 @@ import { applyPersona, injectSms, probeDeviceCapabilities, readSmsInbox } from "
 import { SIMSLIM_KEEP_ALLOWLIST, buildSimctlArgs, buildSimslimArgs } from "../src/driver_ios.mjs";
 import { createSandboxGateway } from "../src/gateway.mjs";
 import { MCP_TOOLS, handleMcpRequest } from "../src/mcp_server.mjs";
-import { parseAgentAction, runVerifiedLoop, runVisionTask } from "../src/vision_agent.mjs";
+import { launchAndroidPackage, parseAgentAction, runVerifiedLoop, runVisionTask } from "../src/vision_agent.mjs";
 import { buildEvidenceBundle, decideVerifiedOutcome, findUnresolvedWriteErrors, runKernelInvariantChecks, verifyTask } from "../src/verifier.mjs";
 import { NetworkRecorder, captureAndroidEvidence, captureEvidenceWithRestart } from "../src/evidence_collector.mjs";
 import { BENCHMARK_FAMILIES, buildBenchmarkScenarioDefs } from "../benchmarks/web_honeypots.mjs";
@@ -851,4 +851,30 @@ test("Cairn loop_next governs self-correcting retry, no-progress circuit breaker
   } finally {
     await gw.close();
   }
+});
+
+test("launchAndroidPackage prefers resolve-activity + non-blocking am start and falls back to monkey", async () => {
+  const calls1 = [];
+  await launchAndroidPackage("com.thinkseek.msarm64", {
+    adbSerial: "emulator-5570",
+    execAdb: async (args) => {
+      calls1.push(args);
+      if (args.includes("resolve-activity")) {
+        return { stdout: "priority=0 preferredOrder=0\ncom.thinkseek.msarm64/.MainActivity\n", stderr: "" };
+      }
+      return { stdout: "Starting: Intent { cmp=com.thinkseek.msarm64/.MainActivity }\n", stderr: "" };
+    },
+  });
+  assert.deepEqual(calls1[1], ["shell", "am", "start", "-n", "com.thinkseek.msarm64/.MainActivity"]);
+
+  const calls2 = [];
+  await launchAndroidPackage("com.example.fallback", {
+    adbSerial: "emulator-5570",
+    execAdb: async (args) => {
+      calls2.push(args);
+      if (args.includes("resolve-activity")) return { stdout: "No activity found\n", stderr: "" };
+      return { stdout: "Events injected: 1\n", stderr: "" };
+    },
+  });
+  assert.deepEqual(calls2[1], ["shell", "monkey", "-p", "com.example.fallback", "-c", "android.intent.category.LAUNCHER", "1"]);
 });

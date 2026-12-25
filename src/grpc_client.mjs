@@ -345,10 +345,11 @@ export class EmulatorGrpcClient {
     const n = Math.max(2, Math.min(24, Math.trunc(Number(steps) || 8)));
     await this.touchDown(x1, y1);
     for (let i = 1; i <= n; i++) {
-      await sleep(14);
+      await sleep(18);
       await this.touchMove(x1 + ((x2 - x1) * i) / n, y1 + ((y2 - y1) * i) / n);
     }
-    await sleep(12);
+    // Brief hold at release point zeroes Android VelocityTracker so scrolling stops cleanly without fling coasting.
+    await sleep(120);
     await this.touchUp(x2, y2);
   }
 

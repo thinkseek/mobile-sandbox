@@ -275,6 +275,25 @@ async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReas
   } finally { clearTimeout(timer); }
 }
 
+export async function launchAndroidPackage(pkg, { adbBin = findAdbBin(), adbSerial = "", execAdb = runAdb } = {}) {
+  // Prefer `cmd package resolve-activity --brief` + non-blocking `am start -n` over `monkey` / `-W`:
+  // Android 14 under software TCG can stall `monkey` (>20s) or `am start -W` (>35s);
+  // `waitForUiSettle` watches real gRPC frame transitions cleanly afterward.
+  const resolved = await execAdb(
+    ["shell", "cmd", "package", "resolve-activity", "--brief", "-c", "android.intent.category.LAUNCHER", pkg],
+    { adbBin, serial: adbSerial, timeoutMs: 20_000 },
+  ).catch(() => null);
+  const compLine = String(resolved?.stdout || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .reverse()
+    .find((l) => /^[a-zA-Z0-9._]+\/[a-zA-Z0-9._$]+$/.test(l));
+  if (compLine) {
+    return execAdb(["shell", "am", "start", "-n", compLine], { adbBin, serial: adbSerial, timeoutMs: 15_000 });
+  }
+  return execAdb(["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], { adbBin, serial: adbSerial, timeoutMs: 15_000 });
+}
+
 async function executeAction(act, { grpc, adbBin, adbSerial, execAdb }) {
   if (act.action === "tap") return grpc.tap(act.x, act.y);
   if (act.action === "swipe") return grpc.swipe(act.x, act.y, act.x2, act.y2, 8);
@@ -284,12 +303,12 @@ async function executeAction(act, { grpc, adbBin, adbSerial, execAdb }) {
   if (act.action === "open_app") {
     if (act.package === "com.android.settings") {
       const intent = SETTINGS_INTENT_MAP[act.page] || SETTINGS_INTENT_MAP.main;
-      return execAdb(["shell", "am", "start", "-W", "-a", intent], { adbBin, serial: adbSerial, timeoutMs: 8000 });
+      return execAdb(["shell", "am", "start", "-a", intent], { adbBin, serial: adbSerial, timeoutMs: 15_000 });
     }
-    return execAdb(["shell", "monkey", "-p", act.package, "-c", "android.intent.category.LAUNCHER", "1"], { adbBin, serial: adbSerial, timeoutMs: 8000 });
+    return launchAndroidPackage(act.package, { adbBin, adbSerial, execAdb });
   }
   if (act.action === "open_url") {
-    return execAdb(["shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", posixSingleQuote(act.url)], { adbBin, serial: adbSerial, timeoutMs: 8000 });
+    return execAdb(["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", posixSingleQuote(act.url)], { adbBin, serial: adbSerial, timeoutMs: 15_000 });
   }
 }
 

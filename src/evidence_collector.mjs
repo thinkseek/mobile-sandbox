@@ -183,6 +183,7 @@ function parseResumedActivity(dumpsysOut) {
     /topResumedActivity=ActivityRecord\{[^\s}]+\s+\S+\s+([^\s}]+)/,
     /mResumedActivity:\s*ActivityRecord\{[^\s}]+\s+\S+\s+([^\s}]+)/,
     /ResumedActivity:\s*ActivityRecord\{[^\s}]+\s+\S+\s+([^\s}]+)/,
+    /^\s*ACTIVITY\s+([A-Za-z0-9._]+\/[A-Za-z0-9._$]+)/m,
   ]) {
     const m = text.match(re);
     if (m) return m[1];
@@ -235,11 +236,15 @@ export async function captureAndroidEvidence({
   }
 
   const [activityRes, tzRes, localeRes] = await Promise.all([
-    safeAdb(["shell", "dumpsys", "activity", "activities"], 10_000),
+    safeAdb(["shell", "dumpsys", "activity", "activities"], 15_000),
     safeAdb(["shell", "getprop", "persist.sys.timezone"], 8_000),
     safeAdb(["shell", "getprop", "persist.sys.locale"], 8_000),
   ]);
-  const resumedActivity = parseResumedActivity(activityRes.stdout);
+  let resumedActivity = parseResumedActivity(activityRes.stdout);
+  if (!resumedActivity && expectedPackage) {
+    const topRes = await safeAdb(["shell", "dumpsys", "activity", "top"], 10_000);
+    resumedActivity = parseResumedActivity(topRes.stdout);
+  }
   const resumedPackage = resumedActivity ? resumedActivity.split("/")[0] : "";
   const timezone = tzRes.ok ? tzRes.stdout.trim() : "";
   const locale = localeRes.ok ? localeRes.stdout.trim() : "";
@@ -250,7 +255,7 @@ export async function captureAndroidEvidence({
     const ns = String(entry?.namespace || "").trim();
     const key = String(entry?.key || "").trim();
     if (!SETTINGS_NS_RE.test(ns) || !SETTINGS_KEY_RE.test(key)) continue;
-    const r = await safeAdb(["shell", "settings", "get", ns, key], 5000);
+    const r = await safeAdb(["shell", "settings", "get", ns, key], 10_000);
     const val = r.ok ? r.stdout.trim() : "";
     if (r.ok) settings[`${ns}:${key}`] = val;
     if (entry.expected !== undefined) {

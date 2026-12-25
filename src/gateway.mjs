@@ -11,7 +11,7 @@ import { spawn } from "node:child_process";
 import { EmulatorGrpcClient, clampCoord, findAdbBin, mapKeyName, runAdb, sleep } from "./grpc_client.mjs";
 import { applyPersona, injectSms, probeAndroidHost, probeDeviceCapabilities, readSmsInbox } from "./driver_android.mjs";
 import { dumpAndroidHierarchy, frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
-import { posixSingleQuote, runVerifiedLoop, runVisionTask, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
+import { launchAndroidPackage, posixSingleQuote, runVerifiedLoop, runVisionTask, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
 import { captureAndroidEvidence } from "./evidence_collector.mjs";
 import { normalizeRubric, verifyTask } from "./verifier.mjs";
 import {
@@ -545,7 +545,7 @@ export function createSandboxGateway({
         }
         const pkg = validatePackageName(b.package);
         if (!pkg) return sendJson(res, 400, { ok: false, error: "invalid_package" });
-        await execAdb(["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], { adbBin, serial: slot.adbSerial, timeoutMs: 8000 });
+        await launchAndroidPackage(pkg, { adbBin, adbSerial: slot.adbSerial, execAdb });
         return sendJson(res, 200, { ok: true, launched: "package", package: pkg });
       }
       if (method === "POST" && pathname === "/apk/install") {
