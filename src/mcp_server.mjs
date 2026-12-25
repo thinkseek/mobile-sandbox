@@ -2,8 +2,19 @@
 // Zero-dependency stdio MCP JSON-RPC 2.0 server exposing mobile-sandbox tools
 // to AI coding agents (Claude Code, Codex, Cursor, etc.). Thin adapter over the HTTP gateway.
 
+import fs from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const PKG_VERSION = (() => {
+  try {
+    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "package.json");
+    return String(JSON.parse(fs.readFileSync(pkgPath, "utf8")).version || "0.1.1");
+  } catch {
+    return "0.1.1";
+  }
+})();
 
 export const MCP_TOOLS = Object.freeze([
   { name: "mobile_screenshot", description: "Capture current screen PNG (base64) + UI hierarchy summary.", inputSchema: { type: "object", properties: { phone: { type: "string" }, include_hierarchy: { type: "boolean" } } } },
@@ -40,7 +51,7 @@ export async function handleMcpRequest(msg, {
   };
 
   if (method === "initialize") {
-    return { jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "mobile-sandbox-mcp", version: "0.1.0" } } };
+    return { jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "mobile-sandbox-mcp", version: PKG_VERSION } } };
   }
   if (method === "ping") {
     return { jsonrpc: "2.0", id, result: {} };

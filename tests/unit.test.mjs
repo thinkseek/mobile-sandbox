@@ -6,6 +6,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
+  EmulatorGrpcClient,
   GrpcFrameDecoder,
   decodeImageResponse,
   decodeSnapshotList,
@@ -267,6 +268,7 @@ test("gateway enforces security guards, APK jail, SMS/hierarchy/persona, and MCP
     // MCP JSON-RPC 2.0 round-trip
     const init = await handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "initialize" }, { gatewayUrl: base, token: "tok-xyz" });
     assert.equal(init.result.serverInfo.name, "mobile-sandbox-mcp");
+    assert.equal(init.result.serverInfo.version, "0.1.1");
     const tools = await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, { gatewayUrl: base, token: "tok-xyz" });
     assert.equal(tools.result.tools.length, MCP_TOOLS.length);
     const shot = await handleMcpRequest({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "mobile_screenshot", arguments: {} } }, { gatewayUrl: base, token: "tok-xyz" });
@@ -877,4 +879,82 @@ test("launchAndroidPackage prefers resolve-activity + non-blocking am start and 
     },
   });
   assert.deepEqual(calls2[1], ["shell", "monkey", "-p", "com.example.fallback", "-c", "android.intent.category.LAUNCHER", "1"]);
+
+  // Gateway POST /launch also delegates through launchAndroidPackage.
+  const gwCalls = [];
+  const fakeGrpc = {
+    width: 540, height: 960,
+    async getVmState() { return { code: 1, state: "RUNNING" }; },
+    async setVmState() { return { code: 1, state: "RUNNING" }; },
+    close() {},
+  };
+  const gw = createSandboxGateway({
+    host: "127.0.0.1", port: 0, idlePauseMs: 0,
+    fleet: [{ id: "u1", avd: "pa_phone_u3", adbSerial: "emulator-5570", width: 540, height: 960, grpcClient: fakeGrpc }],
+    execAdb: async (args) => {
+      gwCalls.push(args);
+      if (args.includes("resolve-activity")) return { stdout: "com.thinkseek.msarm64/.MainActivity\n", stderr: "" };
+      return { stdout: "Starting: Intent\n", stderr: "" };
+    },
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  try {
+    const base = `http://127.0.0.1:${gw.server.address().port}`;
+    const res = await fetch(`${base}/launch`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ package: "com.thinkseek.msarm64" }),
+    });
+    assert.equal(res.status, 200);
+    assert.ok(gwCalls.some((a) => a.includes("resolve-activity") && a.includes("com.thinkseek.msarm64")));
+    assert.ok(gwCalls.some((a) => a.includes("am") && a.includes("-n") && a.includes("com.thinkseek.msarm64/.MainActivity")));
+    assert.ok(!gwCalls.some((a) => a.includes("monkey")));
+  } finally {
+    await gw.close();
+  }
+});
+
+test("swipe holds >=100ms before touchUp to avoid Android fling coasting", async () => {
+  const client = new EmulatorGrpcClient({ grpcUrl: "http://127.0.0.1:1", width: 540, height: 960 });
+  const events = [];
+  client.unary = async (method, payload) => {
+    const top = parseProtoFields(payload).find((f) => f.field === 1);
+    const inner = parseProtoFields(top.value);
+    const pressure = inner.find((f) => f.field === 4)?.value ?? 0;
+    events.push({ method, pressure, t: Date.now() });
+    return Buffer.alloc(0);
+  };
+  await client.swipe(270, 780, 270, 330, 2);
+  assert.equal(events.length, 4); // down + 2 moves + up
+  assert.equal(events[0].pressure, 512);
+  assert.equal(events[2].pressure, 512);
+  assert.equal(events[3].pressure, 0);
+  const holdMs = events[3].t - events[2].t;
+  assert.ok(holdMs >= 100, `expected >=100ms pre-release hold to zero fling velocity, got ${holdMs}ms`);
+});
+
+test("captureAndroidEvidence falls back to dumpsys activity top when activities times out", async () => {
+  const fakeGrpc = { width: 540, height: 960, async getScreenshot() { return TINY_PNG; } };
+  const calls = [];
+  const res = await captureAndroidEvidence({
+    grpc: fakeGrpc,
+    serial: "emulator-5570",
+    expectedPackage: "com.thinkseek.msarm64",
+    execAdb: async (args) => {
+      calls.push(args.join(" "));
+      if (args.includes("activities")) throw new Error("Command failed: timeout");
+      if (args.includes("top")) {
+        return {
+          stdout: "TASK null id=9 userId=0\n  ACTIVITY com.thinkseek.msarm64/.MainActivity 3525592 pid=4283\n",
+          stderr: "",
+        };
+      }
+      if (args.includes("persist.sys.timezone")) return { stdout: "Etc/UTC\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.ok(calls.some((c) => c.includes("dumpsys activity activities")));
+  assert.ok(calls.some((c) => c.includes("dumpsys activity top")));
+  assert.equal(res.meta.resumed_activity, "com.thinkseek.msarm64/.MainActivity");
+  assert.equal(res.meta.resumed_package, "com.thinkseek.msarm64");
+  assert.equal(res.bundle.l0_ok, true);
 });

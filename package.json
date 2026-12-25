@@ -1,6 +1,6 @@
 {
   "name": "@thinkseek/mobile-sandbox",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "High-performance Android & iOS vision-agent sandbox with HTTP/2 gRPC capture, CoW snapshots, hybrid UI perception, test-account vault, and stdio MCP server.",
   "type": "module",
   "license": "MIT",
