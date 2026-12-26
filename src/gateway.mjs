@@ -358,9 +358,17 @@ export function createSandboxGateway({
   }, Math.min(idlePauseMs, 15_000)) : null;
   idleTimer?.unref?.();
 
+  const requestedSlotId = (urlObj, req) => String(
+    urlObj.searchParams.get("phone_id")
+      || urlObj.searchParams.get("phone")
+      || req.headers["x-sandbox-phone-id"]
+      || req.headers["x-pa-phone-id"]
+      || "",
+  ).trim();
+
   const pickSlot = (urlObj, req) => {
-    const requested = urlObj.searchParams.get("phone") || req.headers["x-sandbox-phone-id"] || req.headers["x-pa-phone-id"] || "";
-    return requested ? slots.get(String(requested).trim()) || null : defaultSlot;
+    const requested = requestedSlotId(urlObj, req);
+    return requested ? slots.get(requested) || null : defaultSlot;
   };
 
   const validateVerifyConfig = (values = {}) => {
@@ -497,14 +505,37 @@ export function createSandboxGateway({
         return sendJson(res, 200, { ok: true, host: await probeAndroidHost() });
       }
 
+      const requestedPhone = requestedSlotId(urlObj, req);
       const slot = pickSlot(urlObj, req);
       if (!slot) return sendJson(res, 404, { ok: false, error: "phone_not_found" });
-      const { grpcClient, broadcaster } = slot;
 
       if (method === "GET" && pathname === "/health") {
-        const vm = await grpcClient.getVmState().then((v) => ({ ready: true, state: v.state })).catch(() => ({ ready: false, state: "OFFLINE" }));
-        return sendJson(res, 200, { ok: true, phone_id: slot.id, emulator_ready: vm.ready, vm_state: vm.state, width: slot.width, height: slot.height, fleet_size: slots.size });
+        const probes = await Promise.all(Array.from(slots.values()).map(async (s) => {
+          const vm = await s.grpcClient.getVmState()
+            .then((v) => ({ ready: true, state: v.state }))
+            .catch(() => ({ ready: false, state: "OFFLINE" }));
+          return { slot: s, ...vm };
+        }));
+        const selected = requestedPhone
+          ? probes.find((p) => p.slot.id === slot.id)
+          : probes.find((p) => p.ready && p.state === "RUNNING")
+            || probes.find((p) => p.ready)
+            || probes[0];
+        const online = probes.filter((p) => p.ready).length;
+        return sendJson(res, 200, {
+          ok: true,
+          phone_id: selected.slot.id,
+          emulator_ready: selected.ready,
+          vm_state: selected.state,
+          width: selected.slot.width,
+          height: selected.slot.height,
+          fleet_online: online,
+          fleet_offline: probes.length - online,
+          fleet_size: probes.length,
+          slots: probes.map((p) => ({ phone_id: p.slot.id, ready: p.ready, vm_state: p.state })),
+        });
       }
+      const { grpcClient, broadcaster } = slot;
       if (method === "GET" && pathname === "/capabilities") {
         return sendJson(res, 200, { ok: true, phone_id: slot.id, ...(await probeDeviceCapabilities({ adbBin, serial: slot.adbSerial, execAdb })) });
       }

@@ -46,6 +46,8 @@ docker compose up -d --build
 curl -s http://127.0.0.1:8796/health
 ```
 
+多槽位部署中，未指定槽位的 `/health` 会探测全部槽位，优先选择首个 `RUNNING`（其次为其他可连接槽位），并返回 `fleet_online`、`fleet_offline`、`fleet_size` 与逐槽位 `slots` 摘要。`?phone_id=u1` 严格探测并返回指定槽位，不会自动切换到 `u3`；原有 `?phone=u1` 参数继续兼容。
+
 宿主机已加载 `binder_linux` 内核模块且需更高密度时，可启用可选 `redroid` 后端：
 
 ```bash
