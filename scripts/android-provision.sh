@@ -109,7 +109,7 @@ EMU_LOG="${AVD_DIR}/provision-emu.log"
 mkdir -p "$AVD_DIR"
 
 # Refuse to overwrite or collide with a running emulator for this AVD.
-if pgrep -f -- "-avd ${AVD}( |$)" >/dev/null 2>&1; then
+if ps -eo pid=,comm=,args= | awk -v avd="$AVD" '$2 ~ /^(emulator|qemu-system)/ && $0 ~ ("-avd " avd "( |$)") { found=1 } END { exit !found }'; then
   echo "android-provision: emulator for AVD '${AVD}' is already running" >&2
   exit 1
 fi

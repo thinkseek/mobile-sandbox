@@ -42,7 +42,7 @@ TGT_INI="${AVD_ROOT}/${TARGET}.ini"
 
 # Guard against cloning from a live/locked base AVD to prevent backing-file corruption.
 BASE_LOCKED=0
-if pgrep -f -- "-avd ${BASE}( |$)" >/dev/null 2>&1; then
+if ps -eo pid=,comm=,args= | awk -v avd="$BASE" '$2 ~ /^(emulator|qemu-system)/ && $0 ~ ("-avd " avd "( |$)") { found=1 } END { exit !found }'; then
   BASE_LOCKED=1
 fi
 for lockf in "${BASE_DIR}/hardware-qemu.ini.lock" "${BASE_DIR}/multiinstance.lock"; do
