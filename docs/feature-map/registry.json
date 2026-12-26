@@ -1,0 +1,276 @@
+{
+  "schema_version": 1,
+  "initiative_id": "mobile-sandbox-v1",
+  "boundary": {
+    "project_name": "Mobile Sandbox",
+    "description": "Zero-dependency Node 22 Android/iOS mobile sandbox with Cairn Z3-verified VM kernel, HTTP/2 gRPC multi-phone gateway, and 11-tool stdio MCP server.",
+    "included_categories": [
+      "tracked-source",
+      "tests",
+      "docs",
+      "config",
+      "scripts"
+    ],
+    "exclusions": [
+      {
+        "id": "vcs-metadata",
+        "pattern": ".git/**",
+        "category": "vcs",
+        "reason": "Git internal object store."
+      },
+      {
+        "id": "rust-build-output",
+        "pattern": "**/target/**",
+        "category": "build-cache",
+        "reason": "Cargo build outputs."
+      },
+      {
+        "id": "cargo-lock",
+        "pattern": "**/Cargo.lock",
+        "category": "build-cache",
+        "reason": "Generated lockfile."
+      },
+      {
+        "id": "node-modules",
+        "pattern": "**/node_modules/**",
+        "category": "dependency-cache",
+        "reason": "Third-party packages."
+      },
+      {
+        "id": "python-cache",
+        "pattern": "**/__pycache__/**",
+        "category": "build-cache",
+        "reason": "Python bytecode cache."
+      },
+      {
+        "id": "spawn-state",
+        "pattern": "**/.spawn/**",
+        "category": "runtime-state",
+        "reason": "Ephemeral Spawn agent state."
+      },
+      {
+        "id": "secrets-env",
+        "pattern": "**/*.env",
+        "category": "secrets",
+        "reason": "Environment secrets excluded."
+      },
+      {
+        "id": "secrets-key",
+        "pattern": "**/*.key",
+        "category": "secrets",
+        "reason": "Private keys excluded."
+      },
+      {
+        "id": "transient-logs",
+        "pattern": "**/*.log",
+        "category": "transient",
+        "reason": "Runtime log files."
+      },
+      {
+        "id": "eval-artifacts",
+        "pattern": "artifacts/**",
+        "category": "build-cache",
+        "reason": "Ephemeral benchmark and evaluation screenshots generated locally."
+      }
+    ]
+  },
+  "intent": [
+    {
+      "id": "intent-verified-mobile-infra",
+      "statement": "AI agents operate persistent Android/iOS sandboxes deterministically via MCP with formally verified safety gates and real side-effect verification."
+    }
+  ],
+  "features": [
+    {
+      "id": "domain-mobile-sandbox",
+      "title": "Mobile Sandbox Infrastructure",
+      "kind": "domain",
+      "summary": "Formally verified mobile emulator gateway, vision/hierarchy operator, and standard MCP server.",
+      "files": [],
+      "relations": [
+        {
+          "kind": "contains",
+          "target": "cap-ms-cairn-kernel"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-ms-gateway-and-mcp"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-ms-vision-and-verifier"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      }
+    },
+    {
+      "id": "cap-ms-cairn-kernel",
+      "title": "Cairn Z3-Verified VM Lifecycle & Action Safety Kernel",
+      "kind": "capability",
+      "parent": "domain-mobile-sandbox",
+      "summary": "Formally proven 2^32 VM transition, human-handoff safety gate, and anti-gaming verifier compiled from sandbox_kernel.ca.",
+      "chain_tier": "main",
+      "tags": [
+        "cairn",
+        "cross-repo"
+      ],
+      "files": [
+        "scripts/cairn-sync.mjs",
+        "spec/sandbox_kernel.ca",
+        "src/generated/cairn.proof.json",
+        "src/generated/cairn_verified.ts"
+      ],
+      "relations": [],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "node --test tests/unit.test.mjs"
+        }
+      },
+      "derives_from": [
+        "intent-verified-mobile-infra"
+      ],
+      "effect_probe": {
+        "kind": "cross_repo_consumer",
+        "consumers": [
+          "thinkseek/mobile-sandbox",
+          "n252:mobile-sandbox.service"
+        ]
+      }
+    },
+    {
+      "id": "cap-ms-gateway-and-mcp",
+      "title": "Multi-Phone HTTP/2 gRPC Gateway & 11-Tool MCP Server",
+      "kind": "capability",
+      "parent": "domain-mobile-sandbox",
+      "summary": "Resident multi-phone gateway (u1/u2/u3), persistent ffmpeg MJPEG stream, and standard stdio MCP server for coding agents.",
+      "chain_tier": "main",
+      "tags": [
+        "mcp",
+        "protocol",
+        "cross-repo"
+      ],
+      "files": [
+        "src/cli.mjs",
+        "src/gateway.mjs",
+        "src/grpc_client.mjs",
+        "src/mcp_server.mjs",
+        "src/vault.mjs"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-ms-cairn-kernel"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "node --test tests/unit.test.mjs"
+        }
+      },
+      "derives_from": [
+        "intent-verified-mobile-infra"
+      ],
+      "effect_probe": {
+        "kind": "service_active",
+        "host": "n252",
+        "unit": "mobile-sandbox.service"
+      }
+    },
+    {
+      "id": "cap-ms-vision-and-verifier",
+      "title": "Hybrid Perception, Vision Agent & Deterministic Verifier",
+      "kind": "capability",
+      "parent": "domain-mobile-sandbox",
+      "summary": "Android/iOS drivers, UI hierarchy + vision hybrid loop, side-effect evidence collector, and benchmarks.",
+      "chain_tier": "core",
+      "tags": [
+        "verification"
+      ],
+      "files": [
+        ".gitignore",
+        "BENCHMARK.md",
+        "LICENSE",
+        "README.md",
+        "benchmarks/eval_baseline.mjs",
+        "benchmarks/web_honeypots.mjs",
+        "docker/Dockerfile.android-kvm",
+        "docker/docker-compose.yml",
+        "docker/entrypoint.sh",
+        "docs/feature-map/registry.json",
+        "package.json",
+        "scripts/android-clone.sh",
+        "scripts/android-launch.sh",
+        "scripts/e2e-android.mjs",
+        "scripts/ios-simslim.sh",
+        "src/driver_android.mjs",
+        "src/driver_ios.mjs",
+        "src/evidence_collector.mjs",
+        "src/hybrid_perception.mjs",
+        "src/verifier.mjs",
+        "src/vision_agent.mjs",
+        "tests/unit.test.mjs"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-ms-gateway-and-mcp"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "node --test tests/unit.test.mjs"
+        }
+      },
+      "derives_from": [
+        "intent-verified-mobile-infra"
+      ],
+      "effect_probe": {
+        "kind": "http_health",
+        "url": "http://127.0.0.1:8796/health",
+        "expect_status": 200
+      }
+    }
+  ]
+}

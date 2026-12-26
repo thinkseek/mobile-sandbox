@@ -236,6 +236,30 @@ function resolveJailedApkPath(rawPath, apkDir) {
   return { ok: true, path: real };
 }
 
+function parseFleetFromEnv({ adbSerial, grpc }) {
+  const raw = process.env.MOBILE_SANDBOX_FLEET_JSON;
+  if (raw && raw.trim()) {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed.map((item) => ({
+        id: String(item.id || "u1"),
+        avd: String(item.avd || item.id || "u1"),
+        grpcUrl: String(item.grpcUrl || "http://127.0.0.1:8554"),
+        adbSerial: String(item.adbSerial || ""),
+        width: Number(item.width || 540),
+        height: Number(item.height || 960),
+        grpcClient: null,
+      }));
+    }
+  }
+  return [{
+    id: "u1", avd: process.env.MOBILE_SANDBOX_AVD || process.env.PA_PHONE_AVD || "u1",
+    grpcUrl: process.env.MOBILE_SANDBOX_GRPC_URL || process.env.PA_PHONE_GRPC_URL || "http://127.0.0.1:8554",
+    adbSerial, width: Number(process.env.MOBILE_SANDBOX_WIDTH || 540), height: Number(process.env.MOBILE_SANDBOX_HEIGHT || 960),
+    grpcClient: grpc || null,
+  }];
+}
+
 export function createSandboxGateway({
   host = process.env.MOBILE_SANDBOX_HOST || "127.0.0.1",
   port = Number(process.env.MOBILE_SANDBOX_PORT || 8796),
@@ -252,12 +276,7 @@ export function createSandboxGateway({
   vlmUrl,
   vlmModel,
 } = {}) {
-  const rawFleet = fleet || [{
-    id: "u1", avd: process.env.MOBILE_SANDBOX_AVD || process.env.PA_PHONE_AVD || "u1",
-    grpcUrl: process.env.MOBILE_SANDBOX_GRPC_URL || process.env.PA_PHONE_GRPC_URL || "http://127.0.0.1:8554",
-    adbSerial, width: Number(process.env.MOBILE_SANDBOX_WIDTH || 540), height: Number(process.env.MOBILE_SANDBOX_HEIGHT || 960),
-    grpcClient: grpc || null,
-  }];
+  const rawFleet = fleet || parseFleetFromEnv({ adbSerial, grpc });
 
   const slots = new Map();
   const userBindings = new Map();
