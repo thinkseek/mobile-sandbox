@@ -1,0 +1,257 @@
+// Zero-dependency Node 22 PNG coordinate-grid & last-tap crosshair annotator.
+// Gives vision-only VLMs exact pixel grounding (100px labeled ruler + previous-tap feedback)
+// without ADB/UIAutomator overhead. Fails safe by returning the original buffer for unsupported PNGs.
+
+import zlib from "node:zlib";
+
+const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+// Standard 5x7 bitmap glyphs for digits 0-9 (5 bits wide per row, MSB left).
+const DIGITS_5X7 = {
+  "0": [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+  "1": [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+  "2": [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
+  "3": [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e],
+  "4": [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+  "5": [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
+  "6": [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
+  "7": [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+  "8": [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+  "9": [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+};
+
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makeChunk(type, data) {
+  const tBuf = Buffer.from(type, "ascii");
+  const len = Buffer.allocUnsafe(4);
+  len.writeUInt32BE(data.length, 0);
+  const crcInput = Buffer.concat([tBuf, data]);
+  const crc = Buffer.allocUnsafe(4);
+  crc.writeUInt32BE(crc32(crcInput), 0);
+  return Buffer.concat([len, crcInput, crc]);
+}
+
+function paeth(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+  return pa <= pb && pa <= pc ? a : (pb <= pc ? b : c);
+}
+
+function decodePng(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIG)) return null;
+  let width = 0, height = 0, bitDepth = 0, colorType = 0, interlace = 0;
+  const idats = [];
+  let off = 8;
+  while (off + 12 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.subarray(off + 4, off + 8).toString("ascii");
+    const dataStart = off + 8;
+    const dataEnd = dataStart + len;
+    if (dataEnd + 4 > buf.length) return null;
+    if (type === "IHDR") {
+      if (len < 13) return null;
+      width = buf.readUInt32BE(dataStart);
+      height = buf.readUInt32BE(dataStart + 4);
+      bitDepth = buf[dataStart + 8];
+      colorType = buf[dataStart + 9];
+      interlace = buf[dataStart + 12];
+    } else if (type === "IDAT") {
+      idats.push(buf.subarray(dataStart, dataEnd));
+    } else if (type === "IEND") {
+      break;
+    }
+    off = dataEnd + 4;
+  }
+  if (!width || !height || width < 64 || height < 64 || width > 4096 || height > 4096 || width * height > 8_388_608 || bitDepth !== 8 || interlace !== 0) return null;
+  if (colorType !== 2 && colorType !== 6) return null;
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  const expectedRawLen = (stride + 1) * height;
+  const raw = zlib.inflateSync(Buffer.concat(idats), { maxOutputLength: expectedRawLen });
+  if (raw.length < expectedRawLen) return null;
+
+  const pixels = Buffer.allocUnsafe(stride * height);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const srcOff = y * (stride + 1) + 1;
+    const dstOff = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const val = raw[srcOff + x];
+      const a = x >= bpp ? pixels[dstOff + x - bpp] : 0;
+      const b = y > 0 ? pixels[dstOff - stride + x] : 0;
+      const c = (x >= bpp && y > 0) ? pixels[dstOff - stride + x - bpp] : 0;
+      let recon = val;
+      if (filter === 1) recon = (val + a) & 0xff;
+      else if (filter === 2) recon = (val + b) & 0xff;
+      else if (filter === 3) recon = (val + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) recon = (val + paeth(a, b, c)) & 0xff;
+      else if (filter !== 0) return null;
+      pixels[dstOff + x] = recon;
+    }
+  }
+  return { width, height, colorType, bpp, stride, pixels };
+}
+
+function encodePng({ width, height, colorType, stride, pixels }) {
+  const ihdr = Buffer.allocUnsafe(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = colorType;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  // Filter type 1 (Sub) compresses UI screenshots much faster and smaller than 0.
+  const bpp = colorType === 6 ? 4 : 3;
+  const raw = Buffer.allocUnsafe((stride + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const srcOff = y * stride;
+    const dstOff = y * (stride + 1);
+    raw[dstOff] = 1;
+    for (let x = 0; x < stride; x++) {
+      const left = x >= bpp ? pixels[srcOff + x - bpp] : 0;
+      raw[dstOff + 1 + x] = (pixels[srcOff + x] - left) & 0xff;
+    }
+  }
+  const compressed = zlib.deflateSync(raw, { level: 1 });
+  return Buffer.concat([PNG_SIG, makeChunk("IHDR", ihdr), makeChunk("IDAT", compressed), makeChunk("IEND", Buffer.alloc(0))]);
+}
+
+function blendPixel(img, x, y, r, g, b, a) {
+  if (x < 0 || y < 0 || x >= img.width || y >= img.height) return;
+  const idx = y * img.stride + x * img.bpp;
+  const inv = 1 - a;
+  img.pixels[idx] = Math.round(img.pixels[idx] * inv + r * a);
+  img.pixels[idx + 1] = Math.round(img.pixels[idx + 1] * inv + g * a);
+  img.pixels[idx + 2] = Math.round(img.pixels[idx + 2] * inv + b * a);
+}
+
+function drawLabel(img, text, x0, y0, scale = 1) {
+  const s = String(text);
+  const sc = Math.max(1, Math.trunc(scale));
+  const pad = sc;
+  const w = s.length * (6 * sc) + pad * 2 - sc;
+  const h = 7 * sc + pad * 2;
+  const bx = Math.max(0, Math.min(img.width - w, Math.round(x0)));
+  const by = Math.max(0, Math.min(img.height - h, Math.round(y0)));
+  for (let dy = 0; dy < h; dy++) {
+    for (let dx = 0; dx < w; dx++) blendPixel(img, bx + dx, by + dy, 10, 14, 24, 0.80);
+  }
+  for (let ci = 0; ci < s.length; ci++) {
+    const rows = DIGITS_5X7[s[ci]];
+    if (!rows) continue;
+    const cx = bx + pad + ci * (6 * sc);
+    const cy = by + pad;
+    for (let ry = 0; ry < 7; ry++) {
+      const bits = rows[ry];
+      for (let rx = 0; rx < 5; rx++) {
+        if ((bits >> (4 - rx)) & 1) {
+          for (let sy = 0; sy < sc; sy++) {
+            for (let sx = 0; sx < sc; sx++) {
+              blendPixel(img, cx + rx * sc + sx, cy + ry * sc + sy, 0, 245, 255, 0.98);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+export function isBlankTransitionFrame(pngBuf) {
+  try {
+    const img = decodePng(pngBuf);
+    if (!img) return false;
+    // Fine 4px interior scan (skip top 8% status bar & bottom 8% nav bar) to detect true
+    // solid-color Activity transition blanks without false-flagging minimalist text/button UIs.
+    const x0 = Math.floor(img.width * 0.06), x1 = Math.floor(img.width * 0.94);
+    const y0 = Math.floor(img.height * 0.08), y1 = Math.floor(img.height * 0.92);
+    const step = 4;
+    const refIdx = y0 * img.stride + x0 * img.bpp;
+    const rr = img.pixels[refIdx], rg = img.pixels[refIdx + 1], rb = img.pixels[refIdx + 2];
+    let total = 0, ink = 0;
+    for (let y = y0; y < y1; y += step) {
+      const rowOff = y * img.stride;
+      for (let x = x0; x < x1; x += step) {
+        const idx = rowOff + x * img.bpp;
+        const diff = Math.abs(img.pixels[idx] - rr) + Math.abs(img.pixels[idx + 1] - rg) + Math.abs(img.pixels[idx + 2] - rb);
+        if (diff > 28) ink += 1;
+        total += 1;
+      }
+    }
+    if (total === 0) return false;
+    // Require near-zero visible ink (<0.15% and <=20 sampled pixels) to classify as a blank frame.
+    return ink <= 20 && (ink / total) < 0.0015;
+  } catch {
+    return false;
+  }
+}
+
+export function annotateVisionScreenshot(pngBuf, { gridStep = 100, lastTap = null } = {}) {
+  try {
+    const img = decodePng(pngBuf);
+    if (!img) return pngBuf;
+    const step = Math.max(50, Math.min(300, Math.trunc(Number(gridStep) || 100)));
+    const labelScale = img.width >= 480 ? 2 : 1;
+    const labelH = 7 * labelScale + labelScale * 2;
+
+    // 1. Subtle dashed coordinate grid (cyan with dark shadow so visible on both white and black UIs).
+    for (let x = step; x < img.width; x += step) {
+      for (let y = 0; y < img.height; y++) {
+        if ((y & 7) < 4) {
+          blendPixel(img, x, y, 0, 210, 230, 0.34);
+          blendPixel(img, x + 1, y, 0, 0, 0, 0.16);
+        }
+      }
+      drawLabel(img, x, x - 9 * labelScale, 2, labelScale);
+      drawLabel(img, x, x - 9 * labelScale, img.height - labelH - 2, labelScale);
+    }
+    for (let y = step; y < img.height; y += step) {
+      for (let x = 0; x < img.width; x++) {
+        if ((x & 7) < 4) {
+          blendPixel(img, x, y, 0, 210, 230, 0.34);
+          blendPixel(img, x, y + 1, 0, 0, 0, 0.16);
+        }
+      }
+      drawLabel(img, y, 2, y - Math.floor(labelH / 2), labelScale);
+    }
+
+    // 2. High-contrast red crosshair showing exact pixel where the previous tap landed.
+    if (lastTap && Number.isFinite(Number(lastTap.x)) && Number.isFinite(Number(lastTap.y))) {
+      const tx = Math.max(0, Math.min(img.width - 1, Math.round(Number(lastTap.x))));
+      const ty = Math.max(0, Math.min(img.height - 1, Math.round(Number(lastTap.y))));
+      // White halo + bright red crosshair lines
+      for (let d = -18; d <= 18; d++) {
+        for (const o of [-1, 0, 1]) {
+          blendPixel(img, tx + d, ty + o, o === 0 ? 255 : 255, o === 0 ? 32 : 255, o === 0 ? 48 : 255, o === 0 ? 0.95 : 0.75);
+          blendPixel(img, tx + o, ty + d, o === 0 ? 255 : 255, o === 0 ? 32 : 255, o === 0 ? 48 : 255, o === 0 ? 0.95 : 0.75);
+        }
+      }
+      // Radius-11 target ring
+      for (let dy = -12; dy <= 12; dy++) {
+        for (let dx = -12; dx <= 12; dx++) {
+          const dist = Math.hypot(dx, dy);
+          if (dist >= 9.5 && dist <= 11.8) blendPixel(img, tx + dx, ty + dy, 255, 24, 48, 0.95);
+        }
+      }
+    }
+
+    return encodePng(img);
+  } catch {
+    return pngBuf;
+  }
+}

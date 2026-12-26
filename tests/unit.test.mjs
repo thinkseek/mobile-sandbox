@@ -1060,3 +1060,275 @@ test("launchAndroidPackage sanitizes missing-app errors and runVerifiedLoop enri
   assert.equal(budgetRes.loop.budget_exhausted, true);
   assert.equal(budgetRes.loop.attempts_used, 1);
 });
+
+test("long-horizon agent upgrades: maxSteps>16, scratchpad memory, long_press/clear_text, installed apps, stall warning, open_app recovery, and 429 retry", async () => {
+  const ops = [];
+  const fakeGrpc = {
+    width: 540, height: 1200,
+    async getScreenshot() { return TINY_PNG; },
+    async tap(x, y) { ops.push(["tap", x, y]); },
+    async longPress(x, y, ms) { ops.push(["long_press", x, y, ms]); },
+    async typeText(t) { ops.push(["type", t]); },
+    async sendKey(k) { ops.push(["key", k.key]); },
+  };
+  const fakeAdb = async (args) => {
+    ops.push(["adb", args.join(" ")]);
+    if (args.includes("packages")) return { stdout: "package:net.osmand\npackage:com.arduia.expense\n", stderr: "" };
+    if (args.includes("resolve-activity") && args.includes("net.osmand.plus")) return { stdout: "No activity found\n", stderr: "" };
+    if (args.includes("monkey") && args.includes("net.osmand.plus")) throw new Error("No activities found to run, monkey aborted");
+    if (args.includes("resolve-activity") && args.includes("net.osmand")) return { stdout: "net.osmand/.MapActivity\n", stderr: "" };
+    return { stdout: "OK\n", stderr: "" };
+  };
+  const seenPrompts = [];
+  let fetchCalls = 0;
+  let turn = 0;
+  const script = [
+    // Step 1: wrong package guess -> recovered (not fatal crash!)
+    '{"action":"open_app","package":"net.osmand.plus","label":"Open OsmAnd","memory":"Need waypoints: A, B"}',
+    // Step 2: recovers using Installed Apps list + updates scratchpad
+    '{"action":"open_app","package":"net.osmand","label":"Open real OsmAnd","memory":"Opened net.osmand; next long press"}',
+    // Step 3: long_press
+    '{"action":"long_press","x":200,"y":400,"ms":800,"label":"Long press item"}',
+    // Step 4: type with replace + submit (triggers clear_text + typeText + Enter)
+    '{"action":"type","text":"Bendern","replace":true,"submit":true,"label":"Search Bendern"}',
+    // Step 5: done
+    '{"action":"done","label":"Finished","summary":"Completed all steps"}',
+  ];
+  const res = await runVisionTask({
+    goal: "Multi-step long-horizon task",
+    maxSteps: 60,
+    perception: "vision",
+    grpc: fakeGrpc,
+    adbSerial: "emulator-5572",
+    width: 540,
+    height: 1200,
+    vlmWidth: 540,
+    vlmHeight: 1200,
+    settleMs: 0,
+    execAdb: fakeAdb,
+    fetchImpl: async (_url, opts) => {
+      fetchCalls += 1;
+      // Simulate transient 429 on very first call -> callVlm retries automatically!
+      if (fetchCalls === 1) {
+        return new Response('{"error":"quota_exhausted in 0s"}', { status: 429, headers: { "Retry-After": "0.01" } });
+      }
+      seenPrompts.push(JSON.parse(opts.body).messages[1].content[0].text);
+      const content = script[turn++];
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200 });
+    },
+  });
+  assert.equal(res.status, "done");
+  assert.equal(res.steps.length, 5);
+  assert.equal(fetchCalls, 6); // 1 transient 429 + 5 valid turns
+  assert.equal(res.scratchpad, "Opened net.osmand; next long press");
+  // Step 1 saw Installed Apps and maxSteps=60 (not capped at 16!)
+  assert.match(seenPrompts[0], /Step: 1\/60/);
+  assert.match(seenPrompts[0], /Installed Apps: com\.arduia\.expense, net\.osmand/);
+  // Step 2 saw step 1 open_app ERROR (with package target) + scratchpad; step 3 saw STALL WARNING after 2 unchanged frames
+  assert.match(seenPrompts[1], /\[open_app net\.osmand\.plus ERROR\]/);
+  assert.match(seenPrompts[1], /Working Memory \(scratchpad\):\nNeed waypoints: A, B/);
+  assert.match(seenPrompts[2], /STALL WARNING/);
+  // Verify long_press, keycombination clear_text, typeText, and submit Enter executed
+  assert.ok(ops.some((o) => o[0] === "long_press" && o[1] === 200 && o[2] === 400 && o[3] === 800));
+  assert.ok(ops.some((o) => o[0] === "adb" && o[1].includes("keycombination 113 29")));
+  assert.ok(ops.some((o) => o[0] === "type" && o[1] === "Bendern"));
+  assert.ok(ops.some((o) => o[0] === "key" && o[1] === "Enter"));
+});
+
+test("Kuka-T review hardening: memory/res_id sensitivity, strict bools, type/clear focus, clear fail-closed, am-start recovery, and didAct", async () => {
+  // 1. Sensitive content inside `memory` forces need_human on actionable steps.
+  const memBlocked = parseAgentAction('{"action":"tap","x":10,"y":10,"memory":"OTP 482901"}', { width: 540, height: 1200 });
+  assert.equal(memBlocked.action, "need_human");
+
+  // 2. Matched node `res_id` (snake_case from parseUiHierarchy) blocks tap/type/clear_text on OTP/password inputs.
+  const otpElems = [{ id: 1, role: "input", text: "", desc: "", res_id: "com.demo:id/otp_code_input", cx: 200, cy: 300 }];
+  assert.equal(parseAgentAction('{"action":"type","element_id":1,"text":"123456"}', { width: 540, height: 1200, elements: otpElems }).action, "need_human");
+  assert.equal(parseAgentAction('{"action":"clear_text","element_id":1}', { width: 540, height: 1200, elements: otpElems }).action, "need_human");
+
+  // 3. String "false" / "0" must NOT turn replace/submit into true; invalid values throw.
+  const parsedFalse = parseAgentAction('{"action":"type","text":"hi","replace":"false","submit":"0"}', { width: 540, height: 1200 });
+  assert.equal(parsedFalse.replace, false);
+  assert.equal(parsedFalse.submit, false);
+  assert.throws(() => parseAgentAction('{"action":"type","text":"hi","replace":"maybe"}', { width: 540, height: 1200 }), /invalid boolean/);
+
+  // 4. type/clear_text with explicit non-zero coords taps target first; clear_text failure throws instead of appending.
+  const events = [];
+  const g1 = {
+    width: 540, height: 1200,
+    async getScreenshot() { return TINY_PNG; },
+    async tap(x, y) { events.push(["tap", x, y]); },
+    async typeText(t) { events.push(["type", t]); },
+  };
+  let turn1 = 0;
+  await runVisionTask({
+    goal: "type into field",
+    perception: "vision",
+    grpc: g1,
+    width: 540,
+    height: 1200,
+    vlmWidth: 540,
+    vlmHeight: 1200,
+    settleMs: 0,
+    execAdb: async (args) => {
+      events.push(["adb", args.join(" ")]);
+      return { stdout: "", stderr: "" };
+    },
+    fetchImpl: async () => {
+      turn1 += 1;
+      const content = turn1 === 1
+        ? '{"action":"type","x":210,"y":320,"text":"Car Insurance","replace":true,"label":"Fill name"}'
+        : '{"action":"done","summary":"ok"}';
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200 });
+    },
+  });
+  const tapIdx = events.findIndex((e) => e[0] === "tap" && e[1] === 210 && e[2] === 320);
+  const clrIdx = events.findIndex((e) => e[0] === "adb" && e[1].includes("keycombination 113 29"));
+  const typIdx = events.findIndex((e) => e[0] === "type" && e[1] === "Car Insurance");
+  assert.ok(tapIdx >= 0 && clrIdx > tapIdx && typIdx > clrIdx, `expected tap -> clear -> type, got ${JSON.stringify(events)}`);
+
+  // If clearing fails completely, type(replace:true) must throw before typing.
+  const typedOnFail = [];
+  await assert.rejects(() => runVisionTask({
+    goal: "replace text",
+    perception: "vision",
+    grpc: { width: 540, height: 1200, async getScreenshot() { return TINY_PNG; }, async typeText(t) { typedOnFail.push(t); } },
+    settleMs: 0,
+    execAdb: async (args) => {
+      if (args.includes("packages")) return { stdout: "", stderr: "" };
+      throw new Error("adb offline");
+    },
+    fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"type","text":"new","replace":true}' } }] }), { status: 200 }),
+  }), /clear_text_failed/);
+  assert.equal(typedOnFail.length, 0);
+
+  // 5. Generic am start -n rejection normalizes to launch_failed -> recoverable on first attempt, AND recovered errors do NOT count as didAct in runVerifiedLoop.
+  let loopCalls = 0;
+  const loopRes = await runVerifiedLoop({
+    goal: "open app",
+    perception: "vision",
+    maxAttempts: 3,
+    maxNoProgress: 2,
+    maxSteps: 2,
+    grpc: { width: 540, height: 1200, async getScreenshot() { return TINY_PNG; } },
+    settleMs: 0,
+    execAdb: async (args) => {
+      if (args.includes("packages")) return { stdout: "", stderr: "" };
+      if (args.includes("resolve-activity")) return { stdout: "com.bad/.Main\n", stderr: "" };
+      throw new Error("am start crashed");
+    },
+    fetchImpl: async () => {
+      loopCalls += 1;
+      const content = loopCalls % 2 === 1
+        ? '{"action":"open_app","package":"com.bad","label":"Open bad"}'
+        : '{"action":"done","summary":"gave up"}';
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200 });
+    },
+    verifyAttempt: async () => ({
+      verification: { verdict: "fail", score: 0 },
+      evidence: { failed_l0: ["expected_package"], frame_changed: false, nonce_verified: true },
+      meta: { resumed_package: "com.launcher" },
+    }),
+  });
+  assert.equal(loopRes.loop.decision, "stop_no_progress");
+  assert.equal(loopRes.loop.attempts_used, 2);
+
+  // 6. EmulatorGrpcClient.typeText uses sendKey only when no adbSerial is configured (short single-line ASCII),
+  // and prefers atomic setClipboard + paste whenever an ADB target is known or text is multiline/long.
+  const clipCalls = [];
+  const keyCalls = [];
+  const cNoAdb = new EmulatorGrpcClient({ grpcUrl: "http://127.0.0.1:1", adbSerial: "" });
+  cNoAdb.sendKey = async (o) => { keyCalls.push(o); };
+  cNoAdb.setClipboard = async (t) => { clipCalls.push(t); };
+  await cNoAdb.typeText("Car Insurance");
+  assert.equal(keyCalls.length, 1);
+  assert.equal(keyCalls[0].text, "Car Insurance");
+  assert.equal(clipCalls.length, 0);
+
+  // With adbSerial set, even short ASCII prefers atomic clipboard paste (fallback to Paste key if adb missing)
+  const c = new EmulatorGrpcClient({ grpcUrl: "http://127.0.0.1:1", adbSerial: "emulator-5572", adbBin: "/nonexistent-adb" });
+  c.sendKey = async (o) => { keyCalls.push(o); };
+  c.setClipboard = async (t) => { clipCalls.push(t); };
+  await c.typeText("Car Insurance");
+  assert.equal(clipCalls.length, 1);
+  assert.equal(clipCalls[0], "Car Insurance");
+  assert.equal(keyCalls[keyCalls.length - 1].key, "Paste");
+
+  // Multiline ASCII must use clipboard path (even without adbSerial)
+  cNoAdb.adbBin = "/nonexistent-adb";
+  await cNoAdb.typeText("line1\nline2");
+  assert.equal(clipCalls.length, 2);
+  assert.equal(clipCalls[1], "line1\nline2");
+
+  // Long (>24 chars) single-line ASCII must also use clipboard path
+  await cNoAdb.typeText("Fill pita pockets with lettuce, cucumber, tomato, feta, olives.");
+  assert.equal(clipCalls.length, 3);
+
+  // 7. Zero-dep PNG coordinate grid + red crosshair overlay & blank-transition frame detector.
+  const { annotateVisionScreenshot, isBlankTransitionFrame } = await import("../src/png_overlay.mjs");
+  assert.equal(annotateVisionScreenshot(TINY_PNG), TINY_PNG);
+  const notPng = Buffer.from("not-a-png");
+  assert.equal(annotateVisionScreenshot(notPng), notPng);
+  // Build a minimal valid 128x128 solid-black RGB PNG: blank detector returns true, annotated image becomes non-blank!
+  const zlib = await import("node:zlib");
+  const w = 128, h = 128, raw = Buffer.alloc((w * 3 + 1) * h, 0);
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1); crcTable[n] = c >>> 0; }
+  const chunk = (t, d) => {
+    const tb = Buffer.from(t, "ascii"), lb = Buffer.alloc(4), cb = Buffer.alloc(4), ci = Buffer.concat([tb, d]);
+    lb.writeUInt32BE(d.length, 0);
+    let c = 0xffffffff; for (let i = 0; i < ci.length; i++) c = crcTable[(c ^ ci[i]) & 0xff] ^ (c >>> 8);
+    cb.writeUInt32BE((c ^ 0xffffffff) >>> 0, 0);
+    return Buffer.concat([lb, ci, cb]);
+  };
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+  const samplePng = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
+  assert.equal(isBlankTransitionFrame(samplePng), true);
+  assert.equal(isBlankTransitionFrame(TINY_PNG), false);
+  const annotated = annotateVisionScreenshot(samplePng, { gridStep: 64, lastTap: { x: 64, y: 64 } });
+  assert.equal(annotated.subarray(0, 8).equals(samplePng.subarray(0, 8)), true);
+  assert.equal(annotated.readUInt32BE(16), w);
+  assert.equal(annotated.readUInt32BE(20), h);
+  assert.notEqual(Buffer.compare(annotated, samplePng), 0);
+  assert.equal(isBlankTransitionFrame(annotated), false);
+
+  // 8. Kuka-T v4 hardening regressions:
+  // - Standalone credential field nouns & camelCase resource IDs (`et_password`, `pin_entry`, `cvv`, `otpCodeInput`) and `memory: "password: hunter2"` all force need_human.
+  for (const resId of ["com.demo:id/password", "com.demo:id/et_password", "com.demo:id/pin_entry", "com.demo:id/cvv", "com.demo:id/otpCodeInput"]) {
+    const nodes = [{ id: 1, role: "input", text: "", desc: "", res_id: resId, cx: 100, cy: 100 }];
+    assert.equal(parseAgentAction('{"action":"type","element_id":1,"text":"1234"}', { width: 540, height: 1200, elements: nodes }).action, "need_human", `expected need_human for ${resId}`);
+    assert.equal(parseAgentAction('{"action":"tap","element_id":1}', { width: 540, height: 1200, elements: nodes }).action, "need_human", `expected need_human tap for ${resId}`);
+  }
+  assert.equal(parseAgentAction('{"action":"tap","x":10,"y":10,"memory":"password: hunter2"}', { width: 540, height: 1200 }).action, "need_human");
+  assert.equal(parseAgentAction('{"action":"tap","x":10,"y":10,"memory":"pin: 1234"}', { width: 540, height: 1200 }).action, "need_human");
+  // Non-credential map pin note must NOT false-trigger.
+  assert.equal(parseAgentAction('{"action":"tap","x":10,"y":10,"memory":"drop a map pin at Bendern"}', { width: 540, height: 1200 }).action, "tap");
+
+  // - Huge PNG dimensions rejected safely before decompression (returns original buffer).
+  const hugeIhdr = Buffer.alloc(13); hugeIhdr.writeUInt32BE(8192, 0); hugeIhdr.writeUInt32BE(8192, 4); hugeIhdr[8] = 8; hugeIhdr[9] = 2;
+  const hugePng = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", hugeIhdr), chunk("IDAT", zlib.deflateSync(Buffer.alloc(16))), chunk("IEND", Buffer.alloc(0))]);
+  assert.equal(annotateVisionScreenshot(hugePng), hugePng);
+  assert.equal(isBlankTransitionFrame(hugePng), false);
+
+  // - typeText falls back cleanly to sendKey for short ASCII when resolveAdbSerial or setClipboard throws.
+  const fbKeys = [];
+  const cFb = new EmulatorGrpcClient({ grpcUrl: "http://127.0.0.1:1", adbSerial: "emulator-5572", resolveAdbSerial: async () => { throw new Error("resolver boom"); } });
+  cFb.setClipboard = async () => { throw new Error("clipboard rpc boom"); };
+  cFb.sendKey = async (o) => { fbKeys.push(o); };
+  await cFb.typeText("ShortOK");
+  assert.equal(fbKeys.length, 1);
+  assert.equal(fbKeys[0].text, "ShortOK");
+
+  // - clear_text fails closed when keycombination fails and field length is unknown (no silent 48-char truncation).
+  await assert.rejects(() => runVisionTask({
+    goal: "clear unknown field",
+    perception: "vision",
+    grpc: { width: 540, height: 1200, async getScreenshot() { return TINY_PNG; } },
+    settleMs: 0,
+    execAdb: async (args) => {
+      if (args.includes("packages")) return { stdout: "", stderr: "" };
+      if (args.join(" ").includes("keycombination")) throw new Error("unsupported");
+      return { stdout: "", stderr: "" };
+    },
+    fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"clear_text"}' } }] }), { status: 200 }),
+  }), /clear_text_failed/);
+});

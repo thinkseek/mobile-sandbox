@@ -341,6 +341,13 @@ export class EmulatorGrpcClient {
 
   async tap(x, y) { await this.touchDown(x, y); await sleep(45); await this.touchUp(x, y); }
 
+  async longPress(x, y, durationMs = 750) {
+    const hold = Math.max(400, Math.min(2500, Math.trunc(Number(durationMs) || 750)));
+    await this.touchDown(x, y);
+    await sleep(hold);
+    await this.touchUp(x, y);
+  }
+
   async swipe(x1, y1, x2, y2, steps = 8) {
     const n = Math.max(2, Math.min(24, Math.trunc(Number(steps) || 8)));
     await this.touchDown(x1, y1);
@@ -363,21 +370,40 @@ export class EmulatorGrpcClient {
   async typeText(text, { adbSerial } = {}) {
     const str = String(text ?? "");
     if (!str) return;
-    if (/^[\x20-\x7e\t\n]+$/.test(str) && str.length <= 512) return this.sendKey({ text: str });
-    await this.setClipboard(str);
-    await sleep(60);
-    const serial = adbSerial || this.adbSerial || (this.resolveAdbSerial ? await this.resolveAdbSerial() : "");
+    const isShortAscii = /^[\x20-\x7e]+$/.test(str) && str.length <= 24;
+    let serial = adbSerial || this.adbSerial || "";
     let lastErr = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        await runAdb(["shell", "input", "keyevent", "279"], { adbBin: this.adbBin, serial, timeoutMs: 8000 });
-        return;
-      } catch (err) {
-        lastErr = err;
-        await sleep(220 * (attempt + 1));
-      }
+    if (!serial && this.resolveAdbSerial) {
+      try { serial = await this.resolveAdbSerial() || ""; } catch (err) { lastErr = err; }
     }
-    try { await this.sendKey({ key: "Paste" }); return; } catch {}
+    // Prefer atomic clipboard paste when an ADB target is known: on Android 14 emulators with
+    // hw.keyboard=no or closed keyboard lid, EmulatorController/sendKey({ text }) silently drops
+    // characters (and always drops `\n`/`\t`), whereas setClipboard + KEYCODE_PASTE (279) is
+    // lossless across short ASCII, multiline notes, long paragraphs, and Unicode.
+    if (!serial && isShortAscii) return this.sendKey({ text: str });
+    let clipboardReady = false;
+    try {
+      await this.setClipboard(str);
+      clipboardReady = true;
+      await sleep(60);
+    } catch (err) {
+      lastErr = err;
+    }
+    if (clipboardReady) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await runAdb(["shell", "input", "keyevent", "279"], { adbBin: this.adbBin, serial, timeoutMs: 20_000 });
+          return;
+        } catch (err) {
+          lastErr = err;
+          await sleep(220 * (attempt + 1));
+        }
+      }
+      try { await this.sendKey({ key: "Paste" }); return; } catch (err) { lastErr = err; }
+    }
+    if (isShortAscii) {
+      try { await this.sendKey({ text: str }); return; } catch (err) { lastErr = err; }
+    }
     throw lastErr || new Error("typeText failed");
   }
 

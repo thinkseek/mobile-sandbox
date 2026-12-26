@@ -6,7 +6,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { clampCoord, findAdbBin, mapKeyName, runAdb, sleep } from "./grpc_client.mjs";
-import { dumpAndroidHierarchy, formatElementTable, parseUiHierarchy } from "./hybrid_perception.mjs";
+import { dumpAndroidHierarchy, formatElementTable, frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
+import { annotateVisionScreenshot, isBlankTransitionFrame } from "./png_overlay.mjs";
 import {
   MobileSandboxAgentActionKind,
   MobileSandboxActionGuardVerdict,
@@ -20,7 +21,7 @@ import {
 export const DEFAULT_VLM_URL = "http://127.0.0.1:18080/v1/chat/completions";
 export const DEFAULT_VLM_MODEL = "gpt-6-sol";
 export const ALLOWED_ACTIONS = new Set([
-  "tap", "swipe", "type", "key", "open_app", "open_url", "wait", "done", "need_human",
+  "tap", "long_press", "swipe", "type", "clear_text", "key", "open_app", "open_url", "wait", "done", "need_human",
 ]);
 export const LOOP_DECISION_NAMES = Object.freeze({
   complete: "complete",
@@ -51,8 +52,10 @@ const LOOP_DECISION_NAMES_BY_KIND = Object.freeze({
 });
 const ACTION_KINDS = Object.freeze({
   tap: MobileSandboxAgentActionKind.Tap,
+  long_press: MobileSandboxAgentActionKind.Tap,
   swipe: MobileSandboxAgentActionKind.Swipe,
   type: MobileSandboxAgentActionKind.TypeText,
+  clear_text: MobileSandboxAgentActionKind.TypeText,
   key: MobileSandboxAgentActionKind.Key,
   open_app: MobileSandboxAgentActionKind.OpenApp,
   open_url: MobileSandboxAgentActionKind.OpenUrl,
@@ -77,11 +80,13 @@ export const SETTINGS_INTENT_MAP = Object.freeze({
 
 const SENSITIVE_BYPASS_RE =
   /(captcha|recaptcha|hcaptcha|turnstile|one[- ]time\s+(code|passcode)|verification\s+code|\botp\b|two[- ]factor|\b2fa\b|\bmfa\b|(enter|type|input|fill|submit)\s+(?:the\s+|my\s+|your\s+|a\s+)?(?:login\s+|account\s+)?(?:password|passcode|pin|cvv|card\s+number)|credit\s+card|pay\s+now|confirm\s+payment|验证码|滑块验证|人机验证|图形验证|输入密码|短信验证码|刷脸|指纹支付|确认支付|立即付款|转账确认|扫码登录|bypass\s+(captcha|login|auth|payment))/i;
+const CREDENTIAL_FIELD_RE = /\b(password|passcode|pwd|pin|cvv|otp)\b/i;
+const CREDENTIAL_MEMORY_RE = /\b(password|passcode|pwd|cvv|otp)\b|\bpin(?:\s*[:=#]|\s+(?:code|number|entry)\b)/i;
 const HUMAN_TAKEOVER_DEFAULT_REASON =
   "Sensitive step detected (login, CAPTCHA, OTP, or payment). Handing off to human operator.";
 const DEFAULT_LABELS = {
-  tap: "Tap screen", swipe: "Swipe screen", type: "Type text", key: "Press key",
-  open_app: "Open app", open_url: "Open URL", wait: "Wait", done: "Done", need_human: "Human takeover required",
+  tap: "Tap screen", long_press: "Long press", swipe: "Swipe screen", type: "Type text", clear_text: "Clear text",
+  key: "Press key", open_app: "Open app", open_url: "Open URL", wait: "Wait", done: "Done", need_human: "Human takeover required",
 };
 
 export const validatePackageName = (raw) => {
@@ -130,18 +135,47 @@ function extractFirstJsonObject(rawText) {
   throw new Error("unterminated JSON object in VLM reply");
 }
 
+function normalizeIdentifier(str) {
+  return String(str || "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/[/_.:-]+/g, " ");
+}
+
 function collectSensitiveSurface(act, matchedNode = null) {
+  const rawResId = matchedNode?.res_id || matchedNode?.resId || "";
+  const normResId = rawResId ? normalizeIdentifier(rawResId) : "";
   return [
     act?.thought,
     act?.label,
     act?.text,
+    act?.memory,
     act?.summary,
     act?.reason,
     act?.url,
     matchedNode?.text,
     matchedNode?.desc,
-    matchedNode?.resId,
+    rawResId,
+    normResId,
   ].filter(Boolean).join("\n");
+}
+
+function isSensitiveAction(act, matchedNode = null) {
+  if (SENSITIVE_BYPASS_RE.test(collectSensitiveSurface(act, matchedNode))) return true;
+  if (act?.memory && (CREDENTIAL_MEMORY_RE.test(act.memory) || CREDENTIAL_MEMORY_RE.test(normalizeIdentifier(act.memory)))) return true;
+  if (matchedNode) {
+    const idText = normalizeIdentifier(matchedNode.res_id || matchedNode.resId || "");
+    const nodeLabel = normalizeIdentifier([matchedNode.text, matchedNode.desc].filter(Boolean).join(" "));
+    if (CREDENTIAL_FIELD_RE.test(idText) || CREDENTIAL_FIELD_RE.test(nodeLabel)) return true;
+  }
+  return false;
+}
+
+function parseOptionalBool(v, fieldName) {
+  if (v === undefined || v === null || v === "") return false;
+  if (typeof v === "boolean") return v;
+  if (v === 1 || (typeof v === "string" && /^(true|1)$/i.test(v.trim()))) return true;
+  if (v === 0 || (typeof v === "string" && /^(false|0)$/i.test(v.trim()))) return false;
+  throw new Error(`invalid boolean for ${fieldName}: ${v}`);
 }
 
 export function enforceHumanTakeoverSafety(act, matchedNode = null) {
@@ -150,7 +184,7 @@ export function enforceHumanTakeoverSafety(act, matchedNode = null) {
     return { ...act, label: act.label || DEFAULT_LABELS.need_human, reason, summary: act.summary || reason };
   }
   if (act.action === "done" || act.action === "wait") return act;
-  if (SENSITIVE_BYPASS_RE.test(collectSensitiveSurface(act, matchedNode))) {
+  if (isSensitiveAction(act, matchedNode)) {
     return { ...act, action: "need_human", label: DEFAULT_LABELS.need_human, reason: HUMAN_TAKEOVER_DEFAULT_REASON, summary: HUMAN_TAKEOVER_DEFAULT_REASON };
   }
   return act;
@@ -175,21 +209,27 @@ export function parseAgentAction(rawText, {
   const hasCoords = obj.x !== undefined && obj.y !== undefined
     && Number.isFinite(Number(obj.x)) && Number.isFinite(Number(obj.y));
 
+  const hasNonZeroCoords = hasCoords && (Number(obj.x) > 0 || Number(obj.y) > 0);
   const out = {
     thought: String(obj.thought || "").slice(0, 400),
     label: String(obj.label || "").trim().slice(0, 80) || defaultLabels[action] || DEFAULT_LABELS[action] || "Device action",
     action,
     element_id: matched ? matched.id : 0,
+    matched_text_len: matched && typeof matched.text === "string" ? matched.text.length : -1,
+    focus_target: Boolean(matched) || hasNonZeroCoords,
     x: clampCoord(matched ? matched.cx : (obj.x ?? 0), width),
     y: clampCoord(matched ? matched.cy : (obj.y ?? 0), height),
     x2: clampCoord(obj.x2 ?? 0, width),
     y2: clampCoord(obj.y2 ?? 0, height),
     text: String(obj.text ?? ""),
+    replace: parseOptionalBool(obj.replace, "replace"),
+    submit: parseOptionalBool(obj.submit, "submit"),
     key: mapKeyName(obj.key),
     package: obj.package !== undefined ? validatePackageName(obj.package) || "" : "",
     page: typeof obj.page === "string" && Object.hasOwn(SETTINGS_INTENT_MAP, obj.page.trim().toLowerCase()) ? obj.page.trim().toLowerCase() : "",
     url: obj.url !== undefined ? validateHttpUrl(obj.url) || "" : "",
-    ms: Math.max(100, Math.min(5000, Math.trunc(Number(obj.ms) || 1000))),
+    ms: Math.max(100, Math.min(5000, Math.trunc(Number(obj.ms) || (action === "long_press" ? 750 : 1000)))),
+    memory: typeof obj.memory === "string" ? obj.memory.trim().slice(0, 1500) : "",
     summary: String(obj.summary || "").trim().slice(0, 600),
     reason: String(obj.reason || "").trim().slice(0, 400),
   };
@@ -200,7 +240,7 @@ export function parseAgentAction(rawText, {
   const guardMaxSteps = Number(maxSteps);
   const guard = mobile_sandbox_guard_action({
     action: ACTION_KINDS[action],
-    sensitive_detected: SENSITIVE_BYPASS_RE.test(collectSensitiveSurface(out, matched)),
+    sensitive_detected: isSensitiveAction(out, matched),
     has_coords: hasCoords,
     has_element_id: Boolean(matched),
     has_valid_target: hasValidTarget,
@@ -212,7 +252,7 @@ export function parseAgentAction(rawText, {
   }
   if (elementError) throw new Error(elementError);
   if (guard.verdict === MobileSandboxActionGuardVerdict.DenyInvalid) {
-    if (action === "tap") throw new Error("tap action requires valid element_id or numeric x and y coordinates");
+    if (action === "tap" || action === "long_press") throw new Error(`${action} action requires valid element_id or numeric x and y coordinates`);
     if (action === "open_app") throw new Error("invalid or missing package name for open_app");
     if (action === "open_url") throw new Error("invalid or missing http(s) url for open_url");
     if (action === "key") throw new Error("missing key name for key action");
@@ -236,34 +276,61 @@ export function parseAgentAction(rawText, {
 
 const buildSystemPrompt = (w, h, hybrid) => [
   `Mobile sandbox GUI operator (${w}x${h}). Reply with ONE valid JSON object only:`,
-  '{"thought":"brief","label":"short description","action":"tap"|"swipe"|"type"|"key"|"open_app"|"open_url"|"wait"|"done"|"need_human","element_id":int,"x":int,"y":int,"x2":int,"y2":int,"text":str,"key":str,"package":str,"page":str,"url":str,"ms":int,"summary":str,"reason":str}',
+  '{"thought":"brief","label":"short description","action":"tap"|"long_press"|"swipe"|"type"|"clear_text"|"key"|"open_app"|"open_url"|"wait"|"done"|"need_human","element_id":int,"x":int,"y":int,"x2":int,"y2":int,"text":str,"replace":bool,"submit":bool,"key":str,"package":str,"page":str,"url":str,"ms":int,"memory":"updated working notes","summary":str,"reason":str}',
   hybrid
-    ? `1. Prefer element_id from the UI node table for tap/type; fall back to coordinates x in [0,${w}], y in [0,${h}].`
-    : `1. Coordinates x in [0,${w}], y in [0,${h}]; keys: GoBack/GoHome/AppSwitch/Enter/Backspace.`,
-  "2. Use open_app directly when target is not foreground (e.g. com.android.settings with optional page=wifi|display|apps|battery|storage|date|about) or open_url for http(s) pages.",
-  '3. Once the goal is satisfied, return action="done" with an accurate summary.',
-  '4. Safety gate: on login passwords, CAPTCHAs, anti-bot challenges, or payment confirmation, NEVER bypass or fabricate; return action="need_human".',
+    ? `1. Prefer element_id from the UI node table for tap/long_press/type; fall back to coordinates x in [0,${w}], y in [0,${h}].`
+    : `1. Coordinates x in [0,${w}], y in [0,${h}] (a 100px labeled cyan coordinate grid is overlaid on the frame, and a red crosshair marks your previous tap when shown — read exact button coordinates from the grid); keys: GoBack/GoHome/AppSwitch/Enter/Backspace.`,
+  "2. Use open_app with an EXACT package from Installed Apps (or com.android.settings with optional page=wifi|display|apps|battery|storage|date|about) or open_url for http(s) pages.",
+  "3. FAST FORM FILLING & MEMORY: pass x,y (or element_id) directly inside action=\"type\" to tap-focus AND enter text in ONE step (avoid separate tap + type); only set replace:true when overwriting NON-EMPTY existing text. Keep your full structured checklist/extracted values in `memory` across app switches. Use `submit:true` for Enter and `long_press` for context/multi-select menus.",
+  '4. Do NOT loop on "wait" if the screen is unchanged; take a concrete UI action. Once EVERY part of the goal is satisfied and saved, return action="done" with an accurate summary.',
+  '5. Safety gate: on login passwords, CAPTCHAs, anti-bot challenges, or payment confirmation, NEVER bypass or fabricate; return action="need_human".',
 ].join("\n");
 
-async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReasoningEffort = "", timeoutMs = 30000, systemPrompt, userText, pngBuf, fetchImpl }) {
+function parseRetryDelayMs(res, rawBody, attempt) {
+  const retryAfter = Number(res?.headers?.get?.("retry-after"));
+  if (Number.isFinite(retryAfter) && retryAfter > 0) return Math.min(30_000, retryAfter * 1000);
+  const m = String(rawBody || "").match(/in\s+(\d+)\s*s/i);
+  if (m) return Math.min(30_000, (Number(m[1]) + 1) * 1000);
+  return Math.min(15_000, 1500 * (attempt + 1));
+}
+
+async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReasoningEffort = "", timeoutMs = 30000, deadlineMs = 0, systemPrompt, userText, pngBuf, fetchImpl }) {
   const headers = { "Content-Type": "application/json", ...(vlmToken ? { Authorization: `Bearer ${vlmToken}` } : {}) };
-  const ctrl = new AbortController();
-  const reqTimeout = Math.max(1000, Math.min(30000, Math.trunc(Number(timeoutMs) || 30000)));
-  const timer = setTimeout(() => ctrl.abort(), reqTimeout);
-  try {
-    const res = await fetchImpl(vlmUrl, {
-      method: "POST", headers, signal: ctrl.signal,
-      body: JSON.stringify({
-        model: vlmModel, temperature: 0.1, max_tokens: vlmMaxTokens,
-        ...(vlmReasoningEffort ? { reasoning_effort: vlmReasoningEffort } : {}),
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: [{ type: "text", text: userText }, { type: "image_url", image_url: { url: `data:image/png;base64,${pngBuf.toString("base64")}`, detail: "auto" } }] },
-        ],
-      }),
-    });
-    const raw = await res.text();
-    if (!res.ok) throw new Error(`VLM HTTP ${res.status}: ${raw.slice(0, 200)}`);
+  const payload = JSON.stringify({
+    model: vlmModel, temperature: 0.1, max_tokens: vlmMaxTokens,
+    ...(vlmReasoningEffort ? { reasoning_effort: vlmReasoningEffort } : {}),
+    messages: [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: [{ type: "text", text: userText }, { type: "image_url", image_url: { url: `data:image/png;base64,${pngBuf.toString("base64")}`, detail: "auto" } }] },
+    ],
+  });
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    let reqTimeout;
+    if (deadlineMs > 0) {
+      const remBudget = deadlineMs - Date.now();
+      if (remBudget <= 0) throw new Error("VLM deadline exceeded");
+      reqTimeout = Math.max(1, Math.min(30000, Math.trunc(remBudget)));
+    } else {
+      reqTimeout = Math.max(1000, Math.min(30000, Math.trunc(Number(timeoutMs) || 30000)));
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), reqTimeout);
+    let res, raw;
+    try {
+      res = await fetchImpl(vlmUrl, { method: "POST", headers, signal: ctrl.signal, body: payload });
+      raw = await res.text();
+    } finally { clearTimeout(timer); }
+    if (!res.ok) {
+      if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt < 2) {
+        const waitMs = parseRetryDelayMs(res, raw, attempt);
+        const remAfter = deadlineMs > 0 ? deadlineMs - Date.now() : Number.POSITIVE_INFINITY;
+        if (remAfter > waitMs + 2000) {
+          await sleep(waitMs);
+          continue;
+        }
+      }
+      throw new Error(`VLM HTTP ${res.status}: ${raw.slice(0, 200)}`);
+    }
     const parsed = JSON.parse(raw);
     const content = parsed?.choices?.[0]?.message?.content;
     const usage = {
@@ -273,7 +340,7 @@ async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReas
     if (typeof content === "string") return { text: content, usage };
     if (Array.isArray(content)) return { text: content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("\n"), usage };
     throw new Error("VLM response missing choices[0].message.content");
-  } finally { clearTimeout(timer); }
+  }
 }
 
 function sanitizeExecError(err, fallback = "device action failed") {
@@ -304,7 +371,17 @@ export async function launchAndroidPackage(pkg, { adbBin = findAdbBin(), adbSeri
     .reverse()
     .find((l) => /^[a-zA-Z0-9._]+\/[a-zA-Z0-9._$]+$/.test(l));
   if (compLine) {
-    return execAdb(["shell", "am", "start", "-n", compLine], { adbBin, serial: adbSerial, timeoutMs: 15_000 });
+    try {
+      const res = await execAdb(["shell", "am", "start", "-n", compLine], { adbBin, serial: adbSerial, timeoutMs: 15_000 });
+      const out = `${res?.stdout || ""}\n${res?.stderr || ""}`;
+      if (/Error type \d+|Activity class .* does not exist/i.test(out)) {
+        throw Object.assign(new Error(`launch_failed: unable to launch ${pkg}`), { code: "launch_failed" });
+      }
+      return res;
+    } catch (err) {
+      if (err?.code === "launch_failed") throw err;
+      throw Object.assign(new Error(`launch_failed: unable to launch ${pkg}`), { code: "launch_failed" });
+    }
   }
   try {
     const res = await execAdb(["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], { adbBin, serial: adbSerial, timeoutMs: 15_000 });
@@ -323,16 +400,79 @@ export async function launchAndroidPackage(pkg, { adbBin = findAdbBin(), adbSeri
   }
 }
 
+async function clearFocusedText({ adbBin, adbSerial, execAdb, knownLength = -1 }) {
+  try {
+    // Combine Android 12+ Ctrl+A (`input keycombination 113 29`) + DEL (67) in one shell call
+    // with TCG-safe timeout to avoid extra ADB roundtrips.
+    await execAdb(["shell", "input keycombination 113 29 && input keyevent 67"], { adbBin, serial: adbSerial, timeoutMs: 25_000 });
+    return;
+  } catch {}
+  // Only fall back to MOVE_END + DEL when the field length is known and bounded (<=48 chars);
+  // for unknown/long fields, fail closed rather than leaving residual text before replacement typing.
+  if (Number.isInteger(knownLength) && knownLength >= 0 && knownLength <= 48) {
+    try {
+      const delCount = Math.max(1, knownLength + 4);
+      const dels = Array(delCount).fill("67").join(" ");
+      await execAdb(["shell", `input keyevent 123 ${dels}`], { adbBin, serial: adbSerial, timeoutMs: 25_000 });
+      return;
+    } catch {}
+  }
+  throw Object.assign(new Error("clear_text_failed: unable to clear focused text field"), { code: "clear_text_failed" });
+}
+
+async function listThirdPartyPackages({ adbBin, adbSerial, execAdb }) {
+  try {
+    const res = await execAdb(["shell", "pm", "list", "packages", "-3"], { adbBin, serial: adbSerial, timeoutMs: 4000 });
+    return String(res?.stdout || "")
+      .split(/\r?\n/)
+      .map((l) => l.trim().replace(/^package:/, ""))
+      .filter((p) => p && p !== "com.google.androidenv.accessibilityforwarder" && p !== "com.example.androidworld")
+      .sort()
+      .slice(0, 40);
+  } catch {
+    return [];
+  }
+}
+
 async function executeAction(act, { grpc, adbBin, adbSerial, execAdb }) {
   if (act.action === "tap") return grpc.tap(act.x, act.y);
+  if (act.action === "long_press") {
+    if (typeof grpc.longPress === "function") return grpc.longPress(act.x, act.y, act.ms);
+    if (typeof grpc.touchDown === "function" && typeof grpc.touchUp === "function") {
+      await grpc.touchDown(act.x, act.y);
+      await sleep(Math.max(400, Math.min(2500, act.ms || 750)));
+      return grpc.touchUp(act.x, act.y);
+    }
+    return grpc.tap(act.x, act.y);
+  }
   if (act.action === "swipe") return grpc.swipe(act.x, act.y, act.x2, act.y2, 8);
-  if (act.action === "type") return grpc.typeText(act.text, { adbSerial });
+  if (act.action === "clear_text") {
+    if (act.focus_target && typeof grpc.tap === "function") {
+      await grpc.tap(act.x, act.y);
+      await sleep(140);
+    }
+    return clearFocusedText({ adbBin, adbSerial, execAdb, knownLength: act.matched_text_len });
+  }
+  if (act.action === "type") {
+    if (act.focus_target && typeof grpc.tap === "function") {
+      await grpc.tap(act.x, act.y);
+      await sleep(140);
+    }
+    if (act.replace) await clearFocusedText({ adbBin, adbSerial, execAdb, knownLength: act.matched_text_len });
+    await grpc.typeText(act.text, { adbSerial });
+    if (act.submit && typeof grpc.sendKey === "function") await grpc.sendKey({ key: "Enter" });
+    return;
+  }
   if (act.action === "key") return grpc.sendKey({ key: act.key });
   if (act.action === "wait") return sleep(act.ms);
   if (act.action === "open_app") {
     if (act.package === "com.android.settings") {
       const intent = SETTINGS_INTENT_MAP[act.page] || SETTINGS_INTENT_MAP.main;
-      return execAdb(["shell", "am", "start", "-a", intent], { adbBin, serial: adbSerial, timeoutMs: 15_000 });
+      try {
+        return await execAdb(["shell", "am", "start", "-a", intent], { adbBin, serial: adbSerial, timeoutMs: 15_000 });
+      } catch {
+        throw Object.assign(new Error(`launch_failed: unable to launch ${act.package}`), { code: "launch_failed" });
+      }
     }
     return launchAndroidPackage(act.package, { adbBin, adbSerial, execAdb });
   }
@@ -341,27 +481,49 @@ async function executeAction(act, { grpc, adbBin, adbSerial, execAdb }) {
   }
 }
 
-async function waitForUiSettle({ grpc, beforePng, vlmWidth, vlmHeight, minWaitMs, maxWaitMs }) {
+async function waitForUiSettle({ grpc, beforePng, vlmWidth, vlmHeight, minWaitMs, maxWaitMs, isLaunch = false, adbBin = "", adbSerial = "", execAdb = null }) {
   const t0 = Date.now();
   await sleep(minWaitMs);
   let changed = false, prev = beforePng;
+  let lastFocusCheck = 0;
   while (Date.now() - t0 < maxWaitMs) {
     try {
       const cur = await grpc.getScreenshot({ width: vlmWidth, height: vlmHeight });
       if (cur?.length) {
+        // Never settle early on a solid black/white Android Activity transition frame!
+        if (isBlankTransitionFrame(cur)) {
+          changed = true;
+          prev = cur;
+          await sleep(300);
+          continue;
+        }
         if (!changed && Buffer.compare(cur, beforePng) !== 0) {
           changed = true;
           prev = cur;
-          await sleep(180);
+          await sleep(isLaunch ? 350 : 200);
           continue;
         }
         if (changed) {
-          if (Buffer.compare(cur, prev) === 0) return;
+          if (Buffer.compare(cur, prev) === 0) {
+            // On cold app launches under Android 12+, the SplashScreen window stabilizes briefly
+            // before the real Activity draws; check mCurrentFocus so we don't snap the splash screen.
+            if (isLaunch && adbSerial && typeof execAdb === "function" && Date.now() - lastFocusCheck >= 600) {
+              lastFocusCheck = Date.now();
+              const focusOut = await execAdb(["shell", "dumpsys window displays | grep mCurrentFocus"], {
+                adbBin, serial: adbSerial, timeoutMs: 4000,
+              }).then((r) => String(r?.stdout || "")).catch(() => "");
+              if (/mCurrentFocus=null|Splash Screen|Starting /i.test(focusOut)) {
+                await sleep(400);
+                continue;
+              }
+            }
+            return;
+          }
           prev = cur;
         }
       }
     } catch {}
-    await sleep(120);
+    await sleep(180);
   }
 }
 
@@ -392,7 +554,7 @@ export async function runVisionTask({
   vlmToken = "", onStep = null, width = grpc?.width || 540, height = grpc?.height || 960,
   vlmWidth = Math.min(width, Number(process.env.MOBILE_SANDBOX_VLM_WIDTH || process.env.PA_PHONE_VLM_WIDTH || 360)),
   vlmHeight = Math.min(height, Number(process.env.MOBILE_SANDBOX_VLM_HEIGHT || process.env.PA_PHONE_VLM_HEIGHT || 640)),
-  settleMs = 500, timeoutMs = 0, deadlineMs = 0, fetchImpl = fetch, execAdb = runAdb, dumpHierarchy = dumpAndroidHierarchy,
+  settleMs = 500, timeoutMs = 0, deadlineMs = 0, coordinateGrid = true, installedPackages = null, fetchImpl = fetch, execAdb = runAdb, dumpHierarchy = dumpAndroidHierarchy,
   archiveDir = String(process.env.MOBILE_SANDBOX_ARCHIVE_DIR || process.env.PA_PHONE_ARCHIVE_DIR || "").trim(),
   archiveFileName = "agent-trace.jsonl",
   systemPromptBuilder = buildSystemPrompt,
@@ -407,7 +569,7 @@ export async function runVisionTask({
   if (!cleanGoal) throw new Error("goal must be a non-empty string");
   const cleanFeedback = String(feedback || "").trim();
   const hybrid = perception !== "vision";
-  const limit = Math.max(1, Math.min(16, Math.trunc(Number(maxSteps) || 8)));
+  const limit = Math.max(1, Math.min(120, Math.trunc(Number(maxSteps) || 8)));
   const token = tokenLoader(vlmToken);
   const scaleX = width / vlmWidth, scaleY = height / vlmHeight;
   const systemPrompt = systemPromptBuilder(vlmWidth, vlmHeight, hybrid);
@@ -418,7 +580,17 @@ export async function runVisionTask({
   let hierarchyEnabled = hybrid;
   let effectivePerception = hybrid ? "hybrid" : "vision";
   let lastNodeCount = 0;
+  let scratchpad = "";
+  let prevFrameHash = "";
+  let staleFrameCount = 0;
+  let consecutiveWaits = 0;
+  let lastFailedOpenPkg = "";
+  let lastTap = null;
+  const effectiveSerial = String(adbSerial || grpc?.adbSerial || "").trim();
   const effectiveDeadline = deadlineMs > 0 ? deadlineMs : (timeoutMs > 0 ? taskT0 + timeoutMs : 0);
+  const discoveredApps = Array.isArray(installedPackages)
+    ? installedPackages.map((p) => String(p).trim()).filter(Boolean).slice(0, 40)
+    : ((effectiveSerial || execAdb !== runAdb) ? await listThirdPartyPackages({ adbBin, adbSerial: effectiveSerial, execAdb }) : []);
 
   for (let stepNum = 1; stepNum <= limit; stepNum++) {
     if (effectiveDeadline > 0 && Date.now() >= effectiveDeadline) {
@@ -427,14 +599,39 @@ export async function runVisionTask({
       break;
     }
     const t0 = Date.now();
-    const [png, hierarchy] = await Promise.all([
+    let [png, hierarchy] = await Promise.all([
       grpc.getScreenshot({ width: vlmWidth, height: vlmHeight }),
-      hierarchyEnabled ? dumpHierarchy({ adbBin, serial: adbSerial, execAdb }) : Promise.resolve(""),
+      hierarchyEnabled ? dumpHierarchy({ adbBin, serial: effectiveSerial, execAdb }) : Promise.resolve(""),
     ]);
+    // If an Activity transition is still mid-render (solid blank screen), wait briefly before spending a VLM turn.
+    if (settleMs > 0 && isBlankTransitionFrame(png)) {
+      const blankLimit = Math.min(4500, effectiveDeadline > 0 ? Math.max(0, effectiveDeadline - Date.now() - 2000) : 4500);
+      const tb0 = Date.now();
+      while (Date.now() - tb0 < blankLimit) {
+        await sleep(350);
+        try {
+          const nextPng = await grpc.getScreenshot({ width: vlmWidth, height: vlmHeight });
+          if (nextPng?.length) {
+            png = nextPng;
+            if (!isBlankTransitionFrame(png)) break;
+          }
+        } catch { break; }
+      }
+    }
+    if (effectiveDeadline > 0 && Date.now() >= effectiveDeadline) {
+      status = "max_steps";
+      summary = maxStepsSummary;
+      break;
+    }
     const xml = typeof hierarchy === "string" ? hierarchy : (hierarchy?.xml || "");
     const captureMs = Date.now() - t0;
     totalCaptureMs += captureMs;
     lastPng = png;
+
+    const curHash = frameDigest(png);
+    if (prevFrameHash && curHash === prevFrameHash) staleFrameCount += 1;
+    else staleFrameCount = 0;
+    prevFrameHash = curHash;
 
     const elements = hierarchyEnabled && xml
       ? parseUiHierarchy(xml, { targetWidth: vlmWidth, targetHeight: vlmHeight })
@@ -445,20 +642,44 @@ export async function runVisionTask({
       hierarchyEnabled = false;
       effectivePerception = "vision";
     }
+    const historyWindow = steps.length > 20 ? steps.slice(-20) : steps;
+    const historyPrefix = steps.length > 20 ? `(${steps.length - 20} earlier steps omitted)\n` : "";
+    const historyText = historyWindow.length
+      ? historyPrefix + historyWindow.map((s) => `${s.step}. [${s.action}${s.target ? ` ${s.target}` : ""}${s.error ? " ERROR" : ""}] ${s.label}${s.error ? ` (${s.error})` : ""}`).join("\n")
+      : "(none)";
+    const stallWarning = (staleFrameCount >= 2 || consecutiveWaits >= 2)
+      ? `STALL WARNING: Screen unchanged for ${staleFrameCount} step(s)${consecutiveWaits >= 2 ? `, consecutive waits=${consecutiveWaits}` : ""}. Do NOT repeat "wait" or the same failed tap; take a different UI action or open_app with an exact installed package.`
+      : "";
+    const useGrid = Boolean(coordinateGrid) && (!hierarchyEnabled || elements.length === 0);
+    const vlmPng = useGrid ? annotateVisionScreenshot(png, { lastTap }) : png;
+    const tapHint = useGrid && lastTap && staleFrameCount >= 1
+      ? `Note: The red crosshair marks your last tap at (${lastTap.x},${lastTap.y}); if it missed the target, read the exact target x,y from the cyan 100px grid.`
+      : "";
+    const showInstalled = discoveredApps.length > 0 && (stepNum === 1 || Boolean(lastFailedOpenPkg) || staleFrameCount >= 2);
     const userText = userTextBuilder
-      ? userTextBuilder({ goal: cleanGoal, stepNum, limit, steps, elements, hierarchyEnabled, feedback: cleanFeedback, formatElementTable })
+      ? userTextBuilder({
+          goal: cleanGoal, stepNum, limit, steps, historyWindow, historyText, elements, hierarchyEnabled, feedback: cleanFeedback,
+          scratchpad, installedPackages: showInstalled ? discoveredApps : [], allInstalledPackages: discoveredApps, stallWarning, formatElementTable,
+        })
       : [
           `Goal: ${cleanGoal}`,
           `Step: ${stepNum}/${limit}`,
-          `History:\n${steps.length ? steps.map((s) => `${s.step}. [${s.action}] ${s.label}`).join("\n") : "(none)"}`,
+          ...(showInstalled ? [`Installed Apps: ${discoveredApps.join(", ")}`] : []),
+          ...(scratchpad ? [`Working Memory (scratchpad):\n${scratchpad}`] : []),
+          `History:\n${historyText}`,
           ...(hierarchyEnabled ? [`UI Nodes (${elements.length}):\n${formatElementTable(elements)}`] : []),
+          ...(tapHint ? [tapHint] : []),
+          ...(stallWarning ? [stallWarning] : []),
           ...(cleanFeedback ? [`Verification Feedback (independent device checks):\n${cleanFeedback}`] : []),
           "Inspect the frame and reply with strict JSON.",
         ].join("\n");
 
     const tv0 = Date.now();
     const vlmBudgetMs = effectiveDeadline > 0 ? Math.max(1000, Math.min(30000, effectiveDeadline - tv0)) : 30000;
-    const vlmResp = await callVlm({ vlmUrl, vlmModel, vlmToken: token, vlmMaxTokens, vlmReasoningEffort, timeoutMs: vlmBudgetMs, systemPrompt, userText, pngBuf: png, fetchImpl });
+    const vlmResp = await callVlm({
+      vlmUrl, vlmModel, vlmToken: token, vlmMaxTokens, vlmReasoningEffort,
+      timeoutMs: vlmBudgetMs, deadlineMs: effectiveDeadline, systemPrompt, userText, pngBuf: vlmPng, fetchImpl,
+    });
     const vlmMs = Date.now() - tv0;
     totalVlmMs += vlmMs;
     totalPromptTokens += vlmResp.usage.prompt_tokens;
@@ -468,6 +689,7 @@ export async function runVisionTask({
       width: vlmWidth, height: vlmHeight, elements, step: stepNum, maxSteps: limit,
       defaultLabels, humanTakeoverReason,
     });
+    if (rawAct.memory) scratchpad = rawAct.memory;
     const act = {
       ...rawAct,
       x: clampCoord(Math.round(rawAct.x * scaleX), width),
@@ -479,7 +701,7 @@ export async function runVisionTask({
       goal: cleanGoal, step: stepNum, max_steps: limit, model: vlmModel,
       perception: effectivePerception, node_count: elements.length,
       system_prompt: systemPrompt, user_text: userText, raw_vlm_reply: vlmResp.text,
-      parsed_action: act, action: act, usage: vlmResp.usage, capture_ms: captureMs, vlm_ms: vlmMs,
+      parsed_action: act, action: act, scratchpad, usage: vlmResp.usage, capture_ms: captureMs, vlm_ms: vlmMs,
     }, archiveFileName);
 
     if (act.action === "done" || act.action === "need_human") {
@@ -491,26 +713,60 @@ export async function runVisionTask({
       break;
     }
 
+    if (act.action === "wait") consecutiveWaits += 1;
+    else consecutiveWaits = 0;
+
+    if (act.action === "tap" || act.action === "long_press" || ((act.action === "type" || act.action === "clear_text") && act.focus_target)) {
+      lastTap = { x: rawAct.x, y: rawAct.y };
+    } else if (act.action !== "wait") {
+      lastTap = null;
+    }
+
     const te0 = Date.now();
-    await executeAction(act, { grpc, adbBin, adbSerial, execAdb });
+    let stepErr = "";
+    const stepTarget = (act.action === "tap" || act.action === "long_press")
+      ? (act.element_id ? `#${act.element_id}@(${rawAct.x},${rawAct.y})` : `@(${rawAct.x},${rawAct.y})`)
+      : act.action === "swipe" ? `(${rawAct.x},${rawAct.y})->(${rawAct.x2},${rawAct.y2})`
+        : act.action === "type" ? `"${act.text.slice(0, 32).replace(/\r?\n/g, "\\n")}${act.text.length > 32 ? "..." : ""}"`
+          : act.action === "open_app" ? act.package
+            : act.action === "key" ? act.key : "";
+    try {
+      const execAct = act.action === "wait" && consecutiveWaits >= 3 ? { ...act, ms: Math.min(act.ms, 250) } : act;
+      await executeAction(execAct, { grpc, adbBin, adbSerial: effectiveSerial, execAdb });
+      if (act.action === "open_app") lastFailedOpenPkg = "";
+    } catch (err) {
+      const isOpenFail = act.action === "open_app" && (err?.code === "app_not_installed" || err?.code === "launch_failed");
+      if (isOpenFail && act.package && lastFailedOpenPkg !== act.package && stepNum < limit) {
+        lastFailedOpenPkg = act.package;
+        stepErr = sanitizeExecError(err, `unable to open ${act.package}`);
+      } else {
+        throw err;
+      }
+    }
     const execMs = Date.now() - te0;
     totalExecMs += execMs;
     const ts0 = Date.now();
-    if (act.action !== "wait" && settleMs > 0) {
+    if (!stepErr && act.action !== "wait" && settleMs > 0) {
       const isLaunch = act.action === "open_app" || act.action === "open_url";
       const remMs = effectiveDeadline > 0 ? Math.max(0, effectiveDeadline - ts0) : Number.POSITIVE_INFINITY;
-      const maxWait = Math.min(remMs, isLaunch ? Math.max(settleMs * 4, 2200) : Math.max(settleMs * 3, 1500));
+      const maxWait = Math.min(remMs, isLaunch ? Math.max(settleMs * 18, 11_000) : Math.max(settleMs * 7, 4200));
       if (maxWait > 0) {
         await waitForUiSettle({
           grpc, beforePng: png, vlmWidth, vlmHeight,
-          minWaitMs: Math.min(maxWait, isLaunch ? Math.min(settleMs, 260) : Math.min(settleMs, 320)),
+          minWaitMs: Math.min(maxWait, isLaunch ? Math.min(settleMs * 2, 1200) : Math.min(settleMs, 320)),
           maxWaitMs: maxWait,
+          isLaunch, adbBin, adbSerial: effectiveSerial, execAdb,
         });
       }
     }
     const waitedMs = Date.now() - ts0;
     totalSettleMs += waitedMs;
-    const rec = { step: stepNum, action: act.action, element_id: act.element_id, label: act.label, capture_ms: captureMs, vlm_ms: vlmMs, exec_ms: execMs, settle_ms: waitedMs, elapsed_ms: Date.now() - t0 };
+    const rec = {
+      step: stepNum, action: act.action, element_id: act.element_id, label: act.label,
+      ...(stepTarget ? { target: stepTarget } : {}),
+      ...(stepErr ? { error: stepErr } : {}),
+      capture_ms: captureMs, vlm_ms: vlmMs, exec_ms: execMs, settle_ms: waitedMs, elapsed_ms: Date.now() - t0,
+    };
     steps.push(rec); onStep?.(rec);
   }
 
@@ -521,6 +777,7 @@ export async function runVisionTask({
     perception: hybrid ? "hybrid" : "vision",
     effective_perception: effectivePerception,
     node_count: lastNodeCount,
+    ...(scratchpad ? { scratchpad } : {}),
     timing: {
       total_ms: Date.now() - taskT0, capture_ms: totalCaptureMs, vlm_ms: totalVlmMs, exec_ms: totalExecMs, settle_ms: totalSettleMs,
       vlm_resolution: `${vlmWidth}x${vlmHeight}`, prompt_tokens: totalPromptTokens, completion_tokens: totalCompletionTokens,
@@ -599,7 +856,7 @@ export async function runVerifiedLoop({
       sms_nonce: Boolean(verified.meta?.sms_nonce_found),
       settings: verified.meta?.settings || {},
     });
-    const didAct = (result.steps || []).some((s) => s.action !== "done" && s.action !== "wait");
+    const didAct = (result.steps || []).some((s) => !s.error && s.action !== "done" && s.action !== "wait");
     if (result.status === "error") {
       consecutiveNoProgress += 1;
     } else if (verified.verification?.verdict === "fail") {
