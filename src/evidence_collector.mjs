@@ -221,10 +221,19 @@ export async function captureAndroidEvidence({
   uiNodes = [],
   dbDiff = null,
   networkEvents = [],
+  deadlineMs = 0,
 } = {}) {
+  const cleanDeadline = Number.isFinite(Number(deadlineMs)) && Number(deadlineMs) > 0 ? Number(deadlineMs) : 0;
+  const boundedTimeout = (baseMs) => {
+    if (!cleanDeadline) return baseMs;
+    const rem = cleanDeadline - Date.now();
+    return rem <= 0 ? 0 : Math.max(1000, Math.min(baseMs, rem));
+  };
   const safeAdb = async (args, timeoutMs = 8000) => {
+    const t = boundedTimeout(timeoutMs);
+    if (t <= 0) return { ok: false, stdout: "" };
     try {
-      return { ok: true, stdout: (await execAdb(args, { adbBin, serial, timeoutMs })).stdout || "" };
+      return { ok: true, stdout: (await execAdb(args, { adbBin, serial, timeoutMs: t })).stdout || "" };
     } catch {
       return { ok: false, stdout: "" };
     }
@@ -251,24 +260,35 @@ export async function captureAndroidEvidence({
 
   const settings = {};
   const settingL0 = {};
+  const validSettingEntries = [];
   for (const entry of settingsKeys || []) {
     const ns = String(entry?.namespace || "").trim();
     const key = String(entry?.key || "").trim();
     if (!SETTINGS_NS_RE.test(ns) || !SETTINGS_KEY_RE.test(key)) continue;
-    const r = await safeAdb(["shell", "settings", "get", ns, key], 10_000);
+    validSettingEntries.push({ ns, key, expected: entry.expected });
+  }
+  const settingResults = await Promise.all(
+    validSettingEntries.map((e) => safeAdb(["shell", "settings", "get", e.ns, e.key], 10_000)),
+  );
+  for (let i = 0; i < validSettingEntries.length; i += 1) {
+    const { ns, key, expected } = validSettingEntries[i];
+    const r = settingResults[i];
     const val = r.ok ? r.stdout.trim() : "";
     if (r.ok) settings[`${ns}:${key}`] = val;
-    if (entry.expected !== undefined) {
-      settingL0[`setting_${ns}_${key}`] = Boolean(r.ok && val === String(entry.expected));
+    if (expected !== undefined) {
+      settingL0[`setting_${ns}_${key}`] = Boolean(r.ok && val === String(expected));
     }
   }
 
   let smsInbox = [];
   if (checkSms) {
-    try {
-      smsInbox = await readSmsInbox({ limit: smsLimit, adbBin, serial, execAdb, timeoutMs: 15_000 });
-    } catch {
-      smsInbox = [];
+    const smsTimeout = boundedTimeout(15_000);
+    if (smsTimeout > 0) {
+      try {
+        smsInbox = await readSmsInbox({ limit: smsLimit, adbBin, serial, execAdb, timeoutMs: smsTimeout });
+      } catch {
+        smsInbox = [];
+      }
     }
   }
 

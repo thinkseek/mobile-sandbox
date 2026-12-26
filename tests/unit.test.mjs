@@ -958,3 +958,105 @@ test("captureAndroidEvidence falls back to dumpsys activity top when activities 
   assert.equal(res.meta.resumed_package, "com.thinkseek.msarm64");
   assert.equal(res.bundle.l0_ok, true);
 });
+
+test("launchAndroidPackage sanitizes missing-app errors and runVerifiedLoop enriches retry feedback, tags attempt on steps, and honors deadline", async () => {
+  // 1. Missing app throws clean app_not_installed; bare ADB timeout throws launch_failed (never false app_not_installed).
+  await assert.rejects(
+    () => launchAndroidPackage("com.missing.app.xyz", {
+      adbSerial: "emulator-5564",
+      execAdb: async (args) => {
+        if (args.includes("resolve-activity")) return { stdout: "No activity found\n", stderr: "" };
+        throw new Error("Command failed: /data01/android-dev/sdk/platform-tools/adb -s emulator-5564 shell monkey -p com.missing.app.xyz\n** No activities found to run, monkey aborted.");
+      },
+    }),
+    (err) => err.code === "app_not_installed"
+      && /com\.missing\.app\.xyz/.test(err.message)
+      && !/\/data01\/|platform-tools|emulator-5564/.test(err.message),
+  );
+  await assert.rejects(
+    () => launchAndroidPackage("com.slow.app", {
+      adbSerial: "emulator-5564",
+      execAdb: async (args) => {
+        if (args.includes("resolve-activity")) return { stdout: "", stderr: "" };
+        throw new Error("Command failed: /data01/android-dev/sdk/platform-tools/adb -s emulator-5564 shell monkey (ETIMEDOUT)");
+      },
+    }),
+    (err) => err.code === "launch_failed" && !/\/data01\/|emulator-5564/.test(err.message),
+  );
+
+  // 1b. Plain-object rejection without message uses clean fallback (never "[object Object]").
+  const plainObjErr = await runVerifiedLoop({
+    goal: "plain object rejection",
+    maxSteps: 1,
+    maxAttempts: 1,
+    perception: "vision",
+    grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; } },
+    settleMs: 0,
+    fetchImpl: async () => { throw { code: "adb_failed" }; },
+    verifyAttempt: async () => ({ verification: { verdict: "fail", score: 0 }, evidence: { failed_l0: [] }, meta: {} }),
+  });
+  assert.equal(plainObjErr.status, "error");
+  assert.equal(plainObjErr.summary, "device action failed");
+  assert.ok(!plainObjErr.summary.includes("[object Object]"));
+
+  // 2. runVerifiedLoop tags onStep with attempt number and injects observed_settings + previous_steps into retry feedback.
+  const fakeGrpc = { width: 540, height: 960, async getScreenshot() { return TINY_PNG; }, async tap() {} };
+  const seenPrompts = [];
+  const stepEvents = [];
+  let vlmTurn = 0;
+  const retryRes = await runVerifiedLoop({
+    goal: "toggle auto rotate off",
+    maxSteps: 2,
+    maxAttempts: 3,
+    perception: "vision",
+    grpc: fakeGrpc,
+    settleMs: 0,
+    onStep: (rec) => stepEvents.push(rec),
+    fetchImpl: async (_url, opts) => {
+      seenPrompts.push(JSON.parse(opts.body).messages[1].content[0].text);
+      vlmTurn += 1;
+      const content = vlmTurn === 1
+        ? '{"action":"tap","x":200,"y":300,"label":"tap row"}'
+        : '{"action":"done","label":"finished","summary":"toggled"}';
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200 });
+    },
+    verifyAttempt: async ({ attempt }) => attempt === 1
+      ? {
+          verification: { verdict: "fail", score: 0 },
+          evidence: { failed_l0: ["setting:system:accelerometer_rotation"], frame_changed: true, nonce_verified: true },
+          meta: { resumed_package: "com.android.settings", timezone: "Etc/UTC", settings: { "system:accelerometer_rotation": "1" } },
+        }
+      : {
+          verification: { verdict: "pass", score: 100 },
+          evidence: { failed_l0: [], frame_changed: true, nonce_verified: true },
+          meta: { resumed_package: "com.android.settings", timezone: "Etc/UTC", settings: { "system:accelerometer_rotation": "0" } },
+        },
+  });
+  assert.equal(retryRes.loop.decision, "complete");
+  assert.equal(retryRes.loop.attempts_used, 2);
+  assert.ok(stepEvents.some((s) => s.attempt === 1 && s.step === 1));
+  assert.ok(stepEvents.some((s) => s.attempt === 2 && s.step === 1));
+  const round2Prompt = seenPrompts[seenPrompts.length - 1];
+  assert.match(round2Prompt, /observed_settings=\{"system:accelerometer_rotation":"1"\}/);
+  assert.match(round2Prompt, /previous_steps=\[1:tap\(tap row\)/);
+
+  // 3. Tight timeoutMs stops loop gracefully with stop_budget + budget_exhausted instead of hanging.
+  const budgetRes = await runVerifiedLoop({
+    goal: "slow task",
+    maxSteps: 1,
+    maxAttempts: 3,
+    timeoutMs: 10,
+    perception: "vision",
+    grpc: fakeGrpc,
+    settleMs: 0,
+    fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"done","summary":"partial"}' } }] }), { status: 200 }),
+    verifyAttempt: async () => ({
+      verification: { verdict: "fail", score: 0 },
+      evidence: { failed_l0: ["expected_package"], frame_changed: false, nonce_verified: true },
+      meta: { resumed_package: "com.launcher", timezone: "Etc/UTC" },
+    }),
+  });
+  assert.equal(budgetRes.loop.decision, "stop_budget");
+  assert.equal(budgetRes.loop.budget_exhausted, true);
+  assert.equal(budgetRes.loop.attempts_used, 1);
+});

@@ -245,10 +245,11 @@ const buildSystemPrompt = (w, h, hybrid) => [
   '4. Safety gate: on login passwords, CAPTCHAs, anti-bot challenges, or payment confirmation, NEVER bypass or fabricate; return action="need_human".',
 ].join("\n");
 
-async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReasoningEffort = "", systemPrompt, userText, pngBuf, fetchImpl }) {
+async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReasoningEffort = "", timeoutMs = 30000, systemPrompt, userText, pngBuf, fetchImpl }) {
   const headers = { "Content-Type": "application/json", ...(vlmToken ? { Authorization: `Bearer ${vlmToken}` } : {}) };
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 30000);
+  const reqTimeout = Math.max(1000, Math.min(30000, Math.trunc(Number(timeoutMs) || 30000)));
+  const timer = setTimeout(() => ctrl.abort(), reqTimeout);
   try {
     const res = await fetchImpl(vlmUrl, {
       method: "POST", headers, signal: ctrl.signal,
@@ -275,6 +276,20 @@ async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReas
   } finally { clearTimeout(timer); }
 }
 
+function sanitizeExecError(err, fallback = "device action failed") {
+  const raw = typeof err === "string"
+    ? err
+    : (err && typeof err === "object" && typeof err.message === "string" ? err.message : (err === null || err === undefined ? "" : (typeof err === "object" ? "" : String(err))));
+  const msg = raw.trim();
+  if (!msg) return fallback;
+  const firstLine = msg.split(/\r?\n/, 1)[0].trim();
+  // Strip local host binary paths & emulator serials so raw CLI lines never leak into user-facing summaries.
+  if (/(^Command failed:|\/adb\b|platform-tools|emulator-\d+)/i.test(firstLine)) {
+    return fallback;
+  }
+  return firstLine.slice(0, 200);
+}
+
 export async function launchAndroidPackage(pkg, { adbBin = findAdbBin(), adbSerial = "", execAdb = runAdb } = {}) {
   // Prefer `cmd package resolve-activity --brief` + non-blocking `am start -n` over `monkey` / `-W`:
   // Android 14 under software TCG can stall `monkey` (>20s) or `am start -W` (>35s);
@@ -291,7 +306,21 @@ export async function launchAndroidPackage(pkg, { adbBin = findAdbBin(), adbSeri
   if (compLine) {
     return execAdb(["shell", "am", "start", "-n", compLine], { adbBin, serial: adbSerial, timeoutMs: 15_000 });
   }
-  return execAdb(["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], { adbBin, serial: adbSerial, timeoutMs: 15_000 });
+  try {
+    const res = await execAdb(["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], { adbBin, serial: adbSerial, timeoutMs: 15_000 });
+    const out = `${res?.stdout || ""}\n${res?.stderr || ""}`;
+    if (/no activities found|unknown package|monkey aborted/i.test(out)) {
+      throw Object.assign(new Error(`app_not_installed: package ${pkg} is not installed or has no launchable activity`), { code: "app_not_installed" });
+    }
+    return res;
+  } catch (err) {
+    if (err?.code === "app_not_installed") throw err;
+    const raw = `${err?.message || ""}\n${err?.stdout || ""}\n${err?.stderr || ""}`;
+    if (/no activities found|unknown package|monkey aborted/i.test(raw)) {
+      throw Object.assign(new Error(`app_not_installed: package ${pkg} is not installed or has no launchable activity`), { code: "app_not_installed" });
+    }
+    throw Object.assign(new Error(`launch_failed: unable to launch ${pkg}`), { code: "launch_failed" });
+  }
 }
 
 async function executeAction(act, { grpc, adbBin, adbSerial, execAdb }) {
@@ -363,7 +392,7 @@ export async function runVisionTask({
   vlmToken = "", onStep = null, width = grpc?.width || 540, height = grpc?.height || 960,
   vlmWidth = Math.min(width, Number(process.env.MOBILE_SANDBOX_VLM_WIDTH || process.env.PA_PHONE_VLM_WIDTH || 360)),
   vlmHeight = Math.min(height, Number(process.env.MOBILE_SANDBOX_VLM_HEIGHT || process.env.PA_PHONE_VLM_HEIGHT || 640)),
-  settleMs = 500, fetchImpl = fetch, execAdb = runAdb, dumpHierarchy = dumpAndroidHierarchy,
+  settleMs = 500, timeoutMs = 0, deadlineMs = 0, fetchImpl = fetch, execAdb = runAdb, dumpHierarchy = dumpAndroidHierarchy,
   archiveDir = String(process.env.MOBILE_SANDBOX_ARCHIVE_DIR || process.env.PA_PHONE_ARCHIVE_DIR || "").trim(),
   archiveFileName = "agent-trace.jsonl",
   systemPromptBuilder = buildSystemPrompt,
@@ -389,8 +418,14 @@ export async function runVisionTask({
   let hierarchyEnabled = hybrid;
   let effectivePerception = hybrid ? "hybrid" : "vision";
   let lastNodeCount = 0;
+  const effectiveDeadline = deadlineMs > 0 ? deadlineMs : (timeoutMs > 0 ? taskT0 + timeoutMs : 0);
 
   for (let stepNum = 1; stepNum <= limit; stepNum++) {
+    if (effectiveDeadline > 0 && Date.now() >= effectiveDeadline) {
+      status = "max_steps";
+      summary = maxStepsSummary;
+      break;
+    }
     const t0 = Date.now();
     const [png, hierarchy] = await Promise.all([
       grpc.getScreenshot({ width: vlmWidth, height: vlmHeight }),
@@ -422,7 +457,8 @@ export async function runVisionTask({
         ].join("\n");
 
     const tv0 = Date.now();
-    const vlmResp = await callVlm({ vlmUrl, vlmModel, vlmToken: token, vlmMaxTokens, vlmReasoningEffort, systemPrompt, userText, pngBuf: png, fetchImpl });
+    const vlmBudgetMs = effectiveDeadline > 0 ? Math.max(1000, Math.min(30000, effectiveDeadline - tv0)) : 30000;
+    const vlmResp = await callVlm({ vlmUrl, vlmModel, vlmToken: token, vlmMaxTokens, vlmReasoningEffort, timeoutMs: vlmBudgetMs, systemPrompt, userText, pngBuf: png, fetchImpl });
     const vlmMs = Date.now() - tv0;
     totalVlmMs += vlmMs;
     totalPromptTokens += vlmResp.usage.prompt_tokens;
@@ -462,11 +498,15 @@ export async function runVisionTask({
     const ts0 = Date.now();
     if (act.action !== "wait" && settleMs > 0) {
       const isLaunch = act.action === "open_app" || act.action === "open_url";
-      await waitForUiSettle({
-        grpc, beforePng: png, vlmWidth, vlmHeight,
-        minWaitMs: isLaunch ? Math.min(settleMs, 260) : Math.min(settleMs, 320),
-        maxWaitMs: isLaunch ? Math.max(settleMs * 4, 2200) : Math.max(settleMs * 3, 1500),
-      });
+      const remMs = effectiveDeadline > 0 ? Math.max(0, effectiveDeadline - ts0) : Number.POSITIVE_INFINITY;
+      const maxWait = Math.min(remMs, isLaunch ? Math.max(settleMs * 4, 2200) : Math.max(settleMs * 3, 1500));
+      if (maxWait > 0) {
+        await waitForUiSettle({
+          grpc, beforePng: png, vlmWidth, vlmHeight,
+          minWaitMs: Math.min(maxWait, isLaunch ? Math.min(settleMs, 260) : Math.min(settleMs, 320)),
+          maxWaitMs: maxWait,
+        });
+      }
     }
     const waitedMs = Date.now() - ts0;
     totalSettleMs += waitedMs;
@@ -499,8 +539,10 @@ export async function runVerifiedLoop({
   goal,
   maxAttempts = 3,
   maxNoProgress = 2,
+  timeoutMs = 0,
   verifyAttempt,
   onAttempt = null,
+  onStep = null,
   ...runOpts
 }) {
   const cleanGoal = String(goal || "").trim();
@@ -509,6 +551,8 @@ export async function runVerifiedLoop({
   }
   const cleanMaxAttempts = clampLoopLimit(maxAttempts, 3);
   const cleanMaxNoProgress = clampLoopLimit(maxNoProgress, 2);
+  const cleanTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Math.trunc(Number(timeoutMs)) : 0;
+  const deadlineMs = cleanTimeoutMs > 0 ? Date.now() + cleanTimeoutMs : 0;
   const attempts = [];
   let feedback = "";
   let consecutiveNoProgress = 0;
@@ -524,12 +568,13 @@ export async function runVerifiedLoop({
 
     let result;
     try {
-      result = await runVisionTask({ ...runOpts, goal: cleanGoal, feedback });
+      const attemptOnStep = onStep ? (rec) => onStep({ ...rec, attempt }) : null;
+      result = await runVisionTask({ ...runOpts, goal: cleanGoal, feedback, deadlineMs, onStep: attemptOnStep });
     } catch (err) {
       result = {
         ok: false,
         status: "error",
-        summary: String(err?.message || err),
+        summary: sanitizeExecError(err, "device action failed"),
         needs_human_reason: "",
         steps: [],
         timing: { total_ms: Date.now() - tAttempt },
@@ -544,7 +589,7 @@ export async function runVerifiedLoop({
       const afterPng = result.final_screenshot_b64
         ? Buffer.from(result.final_screenshot_b64, "base64")
         : null;
-      verified = await verifyAttempt({ attempt, result, beforePng, afterPng });
+      verified = await verifyAttempt({ attempt, result, beforePng, afterPng, deadlineMs });
     }
 
     const progressKey = JSON.stringify({
@@ -585,7 +630,10 @@ export async function runVerifiedLoop({
       consecutive_no_progress: consecutiveNoProgress,
       max_no_progress: cleanMaxNoProgress,
     });
-    const decisionName = LOOP_DECISION_NAMES_BY_KIND[next.decision] || LOOP_DECISION_NAMES.stop_budget;
+    const budgetExhausted = Boolean(next.should_continue && deadlineMs > 0 && Date.now() + 2500 >= deadlineMs);
+    const decisionName = budgetExhausted
+      ? LOOP_DECISION_NAMES.stop_budget
+      : (LOOP_DECISION_NAMES_BY_KIND[next.decision] || LOOP_DECISION_NAMES.stop_budget);
     const attemptRec = {
       attempt,
       agent_status: result.status,
@@ -594,12 +642,13 @@ export async function runVerifiedLoop({
       failed_l0: verified.evidence?.failed_l0 || [],
       frame_changed: Boolean(verified.evidence?.frame_changed),
       loop_decision: decisionName,
+      ...(budgetExhausted ? { budget_exhausted: true } : {}),
       ms: Date.now() - tAttempt,
     };
     attempts.push(attemptRec);
     await onAttempt?.(attemptRec);
 
-    if (!next.should_continue) {
+    if (!next.should_continue || budgetExhausted) {
       return {
         ...result,
         verification: verified.verification,
@@ -611,11 +660,23 @@ export async function runVerifiedLoop({
           max_attempts: cleanMaxAttempts,
           max_no_progress: cleanMaxNoProgress,
           consecutive_no_progress: consecutiveNoProgress,
+          ...(budgetExhausted ? { budget_exhausted: true } : {}),
           attempts,
         },
       };
     }
 
-    feedback = `Attempt ${attempt}/${cleanMaxAttempts} failed independent verification: failed_l0=[${(verified.evidence?.failed_l0 || []).join(", ")}], resumed_package=${verified.meta?.resumed_package || "unknown"}, timezone=${verified.meta?.timezone || "unknown"}, nonce_verified=${Boolean(verified.evidence?.nonce_verified)}. Fix the actual device state before returning done.`;
+    const prevSteps = (result.steps || [])
+      .slice(-4)
+      .map((s) => `${s.step}:${s.action}(${s.label})`)
+      .join(", ");
+    const settingsEntries = verified.meta?.settings && Object.keys(verified.meta.settings).length > 0
+      ? `, observed_settings=${JSON.stringify(verified.meta.settings)}`
+      : "";
+    const errDetail = result.status === "error"
+      ? `last_error=${result.summary}`
+      : `failed_l0=[${(verified.evidence?.failed_l0 || []).join(", ")}], resumed_package=${verified.meta?.resumed_package || "unknown"}, timezone=${verified.meta?.timezone || "unknown"}, nonce_verified=${Boolean(verified.evidence?.nonce_verified)}${settingsEntries}`;
+    const stepDetail = prevSteps ? `; previous_steps=[${prevSteps}]` : "";
+    feedback = `Attempt ${attempt}/${cleanMaxAttempts} did not pass independent verification (${errDetail}${stepDetail}). Do not repeat ineffective actions; fix the actual device state before returning done.`;
   }
 }
