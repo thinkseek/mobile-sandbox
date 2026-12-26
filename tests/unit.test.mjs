@@ -315,6 +315,117 @@ test("gateway ensureAwake wakes externally-paused emulator and scales touch coor
   }
 });
 
+test("gateway /health reports all offline slots honestly when none is running", async () => {
+  const calls = [];
+  const fleet = ["u1", "u2", "u3"].map((id) => ({
+    id,
+    width: 540,
+    height: 960,
+    grpcClient: {
+      async getVmState() {
+        calls.push(id);
+        throw new Error("connect ECONNREFUSED");
+      },
+      close() {},
+    },
+  }));
+  const gw = createSandboxGateway({ host: "127.0.0.1", port: 0, idlePauseMs: 0, fleet });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    const res = await fetch(`${base}/health`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.phone_id, "u1");
+    assert.equal(body.emulator_ready, false);
+    assert.equal(body.vm_state, "OFFLINE");
+    assert.equal(body.fleet_online, 0);
+    assert.equal(body.fleet_offline, 3);
+    assert.equal(body.fleet_size, 3);
+    assert.deepEqual(body.slots, [
+      { phone_id: "u1", ready: false, vm_state: "OFFLINE" },
+      { phone_id: "u2", ready: false, vm_state: "OFFLINE" },
+      { phone_id: "u3", ready: false, vm_state: "OFFLINE" },
+    ]);
+    assert.deepEqual(calls, ["u1", "u2", "u3"]);
+  } finally {
+    await gw.close();
+  }
+});
+
+test("gateway /health falls back from parked u1/u2 to running u3 by default", async () => {
+  const states = { u1: "OFFLINE", u2: "OFFLINE", u3: "RUNNING" };
+  const fleet = Object.entries(states).map(([id, state]) => ({
+    id,
+    width: 540,
+    height: 960,
+    grpcClient: {
+      async getVmState() {
+        if (state === "OFFLINE") throw new Error("parked");
+        return { state };
+      },
+      close() {},
+    },
+  }));
+  const gw = createSandboxGateway({ host: "127.0.0.1", port: 0, idlePauseMs: 0, fleet });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    const body = await (await fetch(`${base}/health`)).json();
+    assert.equal(body.phone_id, "u3");
+    assert.equal(body.emulator_ready, true);
+    assert.equal(body.vm_state, "RUNNING");
+    assert.equal(body.fleet_online, 1);
+    assert.equal(body.fleet_offline, 2);
+    assert.equal(body.fleet_size, 3);
+    assert.deepEqual(body.slots, [
+      { phone_id: "u1", ready: false, vm_state: "OFFLINE" },
+      { phone_id: "u2", ready: false, vm_state: "OFFLINE" },
+      { phone_id: "u3", ready: true, vm_state: "RUNNING" },
+    ]);
+  } finally {
+    await gw.close();
+  }
+});
+
+test("gateway /health?phone_id=u1 stays strict instead of falling back to u3", async () => {
+  const states = { u1: "OFFLINE", u2: "OFFLINE", u3: "RUNNING" };
+  const fleet = Object.entries(states).map(([id, state]) => ({
+    id,
+    width: 540,
+    height: 960,
+    grpcClient: {
+      async getVmState() {
+        if (state === "OFFLINE") throw new Error("parked");
+        return { state };
+      },
+      close() {},
+    },
+  }));
+  const gw = createSandboxGateway({ host: "127.0.0.1", port: 0, idlePauseMs: 0, fleet });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    const body = await (await fetch(`${base}/health?phone_id=u1`)).json();
+    assert.equal(body.phone_id, "u1");
+    assert.equal(body.emulator_ready, false);
+    assert.equal(body.vm_state, "OFFLINE");
+    assert.equal(body.fleet_online, 1);
+    assert.equal(body.fleet_offline, 2);
+    assert.deepEqual(body.slots.map((s) => s.phone_id), ["u1", "u2", "u3"]);
+
+    const explicitU3 = await (await fetch(`${base}/health?phone_id=u3`)).json();
+    assert.equal(explicitU3.phone_id, "u3");
+    assert.equal(explicitU3.emulator_ready, true);
+    assert.equal(explicitU3.vm_state, "RUNNING");
+
+    const missing = await fetch(`${base}/health?phone_id=ghost`);
+    assert.equal(missing.status, 404);
+  } finally {
+    await gw.close();
+  }
+});
+
 test("pure-JS verifier fixes important=0 pass, blocks reward hacks, short-circuits L0, and detects AB/BA flip", async () => {
   const cal = runKernelInvariantChecks();
   assert.equal(cal.ok, true, JSON.stringify(cal.results));
