@@ -699,6 +699,17 @@ test("uiautomator dump falls back from stdout to a file after timeout and strips
 
   const xml = await dumpAndroidHierarchy({ execAdb, timeoutMs: 10, fileTimeoutMs: 20 });
   assert.match(xml, /<hierarchy/);
+
+  // Per-serial stdout-unsupported cache: first call probes stdout then file (2 attempts);
+  // second call for the same serial skips dead /dev/tty and goes straight to file (1 attempt).
+  const { resetUiDumpCache } = await import("../src/hybrid_perception.mjs");
+  resetUiDumpCache("emulator-5574");
+  const d1 = await dumpAndroidHierarchyDetailed({ serial: "emulator-5574", execAdb, timeoutMs: 10, fileTimeoutMs: 20 });
+  const d2 = await dumpAndroidHierarchyDetailed({ serial: "emulator-5574", execAdb, timeoutMs: 10, fileTimeoutMs: 20 });
+  assert.equal(d1.attempts.length, 2);
+  assert.equal(d2.attempts.length, 1);
+  assert.equal(d2.method, "file");
+  resetUiDumpCache("emulator-5574");
 });
 
 test("uiautomator dump kills a wedged instrumentation and retries once before giving up", async () => {
