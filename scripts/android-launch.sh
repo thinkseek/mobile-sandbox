@@ -46,7 +46,7 @@ AVD="${MOBILE_SANDBOX_AVD:-sandbox_u1}"
 PORT="${MOBILE_SANDBOX_EMU_PORT:-5554}"
 GRPC_PORT="${MOBILE_SANDBOX_GRPC_PORT:-8554}"
 SNAPSHOT="${MOBILE_SANDBOX_SNAPSHOT:-ready}"
-DNS="${MOBILE_SANDBOX_DNS:-223.5.5.5,1.1.1.1}"
+DNS="${MOBILE_SANDBOX_DNS:-223.5.5.5,8.8.8.8,1.1.1.1}"
 
 # Detect the AVD target API so heavier Google APIs images (API 30+ with
 # ndk_translation / Google Play services) get enough RAM and vCPUs under TCG.
@@ -61,7 +61,7 @@ if [[ -n "$AVD_API" && "$AVD_API" -ge 30 ]]; then API_HEAVY=1; fi
 
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
   CORES="${MOBILE_SANDBOX_CORES:-4}"
-  MEMORY="${MOBILE_SANDBOX_MEMORY:-2048}"
+  MEMORY="${MOBILE_SANDBOX_MEMORY:-4096}"
 else
   if [[ "$API_HEAVY" -eq 1 ]]; then
     # API 30+ Google APIs images run Google apps + ndk_translation. 2 vCPUs keep
@@ -92,6 +92,12 @@ ARGS=(
   -dns-server "$DNS"
 )
 
+if [[ -n "${MOBILE_SANDBOX_EXTRA_PROPS:-}" ]]; then
+  for kv in ${MOBILE_SANDBOX_EXTRA_PROPS}; do
+    ARGS+=(-prop "$kv")
+  done
+fi
+
 # Opt-in clean userdata wipe (e.g. after a crashed system_server left a dirty
 # qcow2). Wipes userdata/cache on this one launch; subsequent boots persist.
 if [[ "${MOBILE_SANDBOX_WIPE_DATA:-0}" == "1" ]]; then
@@ -110,6 +116,14 @@ else
   export ANDROID_I_WANT_MY_TCG=yes
   ARGS+=(-accel off -no-snapshot-load -no-snapshot-save -qemu -accel tcg,thread=multi -tb-size 512)
 fi
+
+if [[ -n "${MOBILE_SANDBOX_HTTP_PROXY:-}" ]]; then
+  ARGS+=(-http-proxy "$MOBILE_SANDBOX_HTTP_PROXY")
+fi
+
+# Do not inherit host HTTP proxy vars unless explicitly requested via MOBILE_SANDBOX_HTTP_PROXY
+# (prevents emulator 502 handshake failures on hosts with direct outbound access).
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 
 "${SDK_ROOT}/platform-tools/adb" start-server || true
 exec "${SDK_ROOT}/emulator/emulator" "${ARGS[@]}"

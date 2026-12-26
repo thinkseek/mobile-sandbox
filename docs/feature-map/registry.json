@@ -231,6 +231,7 @@
         "package.json",
         "scripts/android-clone.sh",
         "scripts/android-launch.sh",
+        "scripts/android-provision.sh",
         "scripts/check-registry.mjs",
         "scripts/e2e-android.mjs",
         "scripts/ios-simslim.sh",

@@ -651,7 +651,7 @@ test("capability probe parses one bulk getprop dump and falls back to per-proper
   assert.equal(caps.arm64_capable, true);
   assert.equal(caps.native_bridge, "libndk_translation.so");
   assert.equal(caps.sdk, 34);
-  assert.equal(calls.length, 1);
+  assert.deepEqual(calls, [["shell", "getprop"], ["shell", "pm", "list", "packages"]]);
 
   // A failing bulk dump retries once, then per-property getprop fills values.
   const props = {
@@ -1453,4 +1453,70 @@ test("Kuka-T review hardening: memory/res_id sensitivity, strict bools, type/cle
     },
     fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"clear_text"}' } }] }), { status: 200 }),
   }), /clear_text_failed/);
+});
+
+test("driver_android detects Play Store/GMS packages and handles unrooted user-build applyPersona fallbacks", async () => {
+  const playStoreAdb = async (args) => {
+    const cmd = args.join(" ");
+    if (cmd === "shell getprop") {
+      return {
+        stdout: [
+          "[ro.build.version.release]: [15]",
+          "[ro.build.version.sdk]: [35]",
+          "[ro.build.type]: [user]",
+          "[ro.product.model]: [sdk_gphone64_x86_64]",
+          "[ro.product.cpu.abilist]: [x86_64,arm64-v8a]",
+          "[ro.product.cpu.abilist64]: [x86_64,arm64-v8a]",
+          "[ro.dalvik.vm.native.bridge]: [libndk_translation.so]",
+          "[ro.enable.native.bridge.exec]: [1]",
+          "[ro.ndk_translation.version]: [0.2.3]",
+        ].join("\n"),
+        stderr: "",
+      };
+    }
+    if (cmd === "shell pm list packages") {
+      return {
+        stdout: [
+          "package:com.google.android.gms",
+          "package:com.google.android.gsf",
+          "package:com.android.vending",
+          "package:com.android.chrome",
+        ].join("\n"),
+        stderr: "",
+      };
+    }
+    if (args.includes("setprop") || args.includes("su")) {
+      throw new Error("Permission denied");
+    }
+    if (cmd === "shell service call alarm 3 s16 Asia/Shanghai") {
+      return { stdout: "Result: Parcel(00000000    '....')", stderr: "" };
+    }
+    return { stdout: "OK\n", stderr: "" };
+  };
+
+  const caps = await probeDeviceCapabilities({ execAdb: playStoreAdb });
+  assert.equal(caps.sdk, 35);
+  assert.equal(caps.release, "15");
+  assert.equal(caps.build_type, "user");
+  assert.equal(caps.has_gms, true);
+  assert.equal(caps.has_gsf, true);
+  assert.equal(caps.has_play_store, true);
+  assert.equal(caps.gms_ready, true);
+  assert.equal(caps.play_store_ready, true);
+  assert.equal(caps.arm64_capable, true);
+
+  const persona = await applyPersona({ timezone: "Asia/Shanghai", locale: "zh-CN", lat: 31.23, lon: 121.47, execAdb: playStoreAdb });
+  assert.equal(persona.ok, true);
+  assert.equal(persona.applied.timezone, "Asia/Shanghai");
+  assert.equal(persona.applied.locale, undefined);
+  assert.deepEqual(persona.applied.gps, { lat: 31.23, lon: 121.47 });
+  assert.deepEqual(persona.warnings, ["locale_requires_root:zh-CN"]);
+});
+
+test("android provisioning/launch/clone shell scripts pass bash -n syntax validation", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const scriptsDir = path.resolve(import.meta.dirname, "../scripts");
+  for (const name of ["android-launch.sh", "android-provision.sh", "android-clone.sh"]) {
+    execFileSync("bash", ["-n", path.join(scriptsDir, name)]);
+  }
 });
