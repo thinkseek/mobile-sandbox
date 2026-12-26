@@ -51,8 +51,10 @@ for lockf in "${BASE_DIR}/hardware-qemu.ini.lock" "${BASE_DIR}/multiinstance.loc
     if [[ -n "$lpid" ]] && kill -0 "$lpid" 2>/dev/null; then
       BASE_LOCKED=1
     fi
-  elif [[ -e "$lockf" ]]; then
-    BASE_LOCKED=1
+  elif [[ -f "$lockf" ]] && command -v flock >/dev/null 2>&1; then
+    if ! flock -n "$lockf" true 2>/dev/null; then
+      BASE_LOCKED=1
+    fi
   fi
 done
 if [[ "$BASE_LOCKED" -eq 1 && "$ALLOW_COPY" -ne 1 ]]; then
@@ -64,7 +66,7 @@ mkdir -p "$TGT_DIR"
 cp "${BASE_DIR}/config.ini" "${TGT_DIR}/config.ini"
 
 if [[ "$COPY_MODE" -eq 1 ]]; then
-  for f in userdata.img userdata-qemu.img userdata-qemu.img.qcow2 cache.img cache.img.qcow2 encryptionkey.img encryptionkey.img.qcow2 sdcard.img; do
+  for f in userdata.img userdata-qemu.img userdata-qemu.img.qcow2 cache.img cache.img.qcow2 encryptionkey.img encryptionkey.img.qcow2 sdcard.img sdcard.img.qcow2; do
     if [[ -f "${BASE_DIR}/${f}" ]]; then
       cp --reflink=auto "${BASE_DIR}/${f}" "${TGT_DIR}/${f}"
     fi
