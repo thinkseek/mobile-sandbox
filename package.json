@@ -14,6 +14,8 @@
   "exports": {
     "./grpc": "./src/grpc_client.mjs",
     "./perception": "./src/hybrid_perception.mjs",
+    "./fast-hierarchy": "./src/fast_hierarchy.mjs",
+    "./adb-shell": "./src/adb_shell.mjs",
     "./agent": "./src/vision_agent.mjs",
     "./android": "./src/driver_android.mjs",
     "./evidence": "./src/evidence_collector.mjs",
@@ -22,6 +24,7 @@
     "./vault": "./src/vault.mjs",
     "./verifier": "./src/verifier.mjs",
     "./gateway": "./src/gateway.mjs",
+    "./rl": "./src/rl_env.mjs",
     "./mcp": "./src/mcp_server.mjs"
   },
   "scripts": {

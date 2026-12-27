@@ -41,11 +41,87 @@ export function buildSimctlArgs(action, udid, extra = []) {
     case "erase": return ["simctl", "erase", cleanUdid];
     case "screenshot": return ["simctl", "io", cleanUdid, "screenshot", String(extra[0] || "frame.png")];
     case "install": return ["simctl", "install", cleanUdid, String(extra[0] || "")];
+    case "uninstall": return ["simctl", "uninstall", cleanUdid, String(extra[0] || "")];
     case "launch": return ["simctl", "launch", cleanUdid, String(extra[0] || "")];
+    case "terminate": return ["simctl", "terminate", cleanUdid, String(extra[0] || "")];
     case "openurl": return ["simctl", "openurl", cleanUdid, String(extra[0] || "")];
+    case "get_app_container": return ["simctl", "get_app_container", cleanUdid, String(extra[0] || ""), String(extra[1] || "app")];
+    case "push": return ["simctl", "push", cleanUdid, String(extra[0] || ""), String(extra[1] || "")];
+    case "privacy": {
+      const op = String(extra[0] || "grant");
+      if (!/^(grant|revoke|reset)$/.test(op)) throw new Error(`invalid privacy op: ${op}`);
+      return ["simctl", "privacy", cleanUdid, op, String(extra[1] || ""), ...(extra[2] ? [String(extra[2])] : [])];
+    }
+    case "pbcopy": return ["simctl", "pbcopy", cleanUdid];
+    case "pbpaste": return ["simctl", "pbpaste", cleanUdid];
+    case "location": {
+      const la = Number(extra[0]), lo = Number(extra[1]);
+      if (!Number.isFinite(la) || la < -90 || la > 90 || !Number.isFinite(lo) || lo < -180 || lo > 180) {
+        throw new Error("invalid GPS coordinates");
+      }
+      return ["simctl", "location", cleanUdid, "set", `${la},${lo}`];
+    }
+    case "appearance": {
+      const mode = String(extra[0] || "light").toLowerCase();
+      if (mode !== "light" && mode !== "dark") throw new Error(`invalid appearance mode: ${mode}`);
+      return ["simctl", "ui", cleanUdid, "appearance", mode];
+    }
+    case "status_bar": {
+      const sub = String(extra[0] || "clear").toLowerCase();
+      if (sub === "clear") return ["simctl", "status_bar", cleanUdid, "clear"];
+      if (sub === "override") {
+        const opts = extra[1] && typeof extra[1] === "object" ? extra[1] : {};
+        const args = ["simctl", "status_bar", cleanUdid, "override"];
+        for (const [flag, key] of [["--time", "time"], ["--batteryLevel", "batteryLevel"], ["--wifiBars", "wifiBars"], ["--cellularBars", "cellularBars"], ["--dataNetwork", "dataNetwork"]]) {
+          if (opts[key] !== undefined && opts[key] !== null && String(opts[key]) !== "") args.push(flag, String(opts[key]));
+        }
+        return args;
+      }
+      throw new Error(`invalid status_bar op: ${sub}`);
+    }
+    case "clone": return ["simctl", "clone", cleanUdid, String(extra[0] || "cloned-sim")];
+    case "addmedia": return ["simctl", "addmedia", cleanUdid, String(extra[0] || "")];
     case "keychain_reset": return ["simctl", "keychain", cleanUdid, "reset"];
     default: throw new Error(`unsupported simctl action: ${action}`);
   }
+}
+
+export function createIosDriver({ udid = "booted", execFileImpl = execFileAsync } = {}) {
+  const ensureMac = () => {
+    if (process.platform !== "darwin") {
+      throw Object.assign(new Error("xcrun simctl requires Apple Silicon macOS host (Linux supports headless Swift 6/C-FFI only)"), { status: 501, code: "ios_host_required" });
+    }
+  };
+  const run = async (action, extra = [], { input, timeoutMs = 15_000 } = {}) => {
+    ensureMac();
+    const args = buildSimctlArgs(action, udid, extra);
+    const { stdout, stderr } = await execFileImpl("xcrun", args, { timeout: timeoutMs, ...(input !== undefined ? { input } : {}) });
+    return { ok: true, action, udid, stdout: String(stdout || ""), stderr: String(stderr || "") };
+  };
+  return {
+    list: () => listSimulators(),
+    boot: () => run("boot"),
+    shutdown: () => run("shutdown"),
+    erase: () => run("erase"),
+    screenshot: (outPath) => run("screenshot", [outPath]),
+    install: (appPath) => run("install", [appPath], { timeoutMs: 60_000 }),
+    uninstall: (bundleId) => run("uninstall", [bundleId]),
+    launch: (bundleId) => run("launch", [bundleId]),
+    terminate: (bundleId) => run("terminate", [bundleId]),
+    openUrl: (url) => run("openurl", [url]),
+    getAppContainer: (bundleId, container = "app") => run("get_app_container", [bundleId, container]),
+    pushNotification: (bundleId, payloadPath) => run("push", [bundleId, payloadPath]),
+    privacy: (op, service, bundleId = "") => run("privacy", [op, service, bundleId]),
+    setPasteboard: (text) => run("pbcopy", [], { input: String(text ?? "") }),
+    getPasteboard: () => run("pbpaste"),
+    setLocation: (lat, lon) => run("location", [lat, lon]),
+    setAppearance: (mode) => run("appearance", [mode]),
+    overrideStatusBar: (opts) => run("status_bar", ["override", opts]),
+    clearStatusBar: () => run("status_bar", ["clear"]),
+    clone: (name) => run("clone", [name]),
+    addMedia: (mediaPath) => run("addmedia", [mediaPath]),
+    resetKeychain: () => run("keychain_reset"),
+  };
 }
 
 async function which(cmd) {

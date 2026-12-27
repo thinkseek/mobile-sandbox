@@ -10,7 +10,15 @@ import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { frameDigest } from "./hybrid_perception.mjs";
 import { findAdbBin, runAdb } from "./grpc_client.mjs";
-import { readSmsInbox } from "./driver_android.mjs";
+import {
+  captureBatchedAndroidState,
+  listNotifications,
+  parseResumedActivity,
+  queryContentProvider,
+  readSmsInbox,
+  statRemoteFile,
+} from "./driver_android.mjs";
+import { dumpAndroidHierarchy, parseUiHierarchy } from "./hybrid_perception.mjs";
 import { buildEvidenceBundle, findUnresolvedWriteErrors } from "./verifier.mjs";
 
 const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -177,38 +185,77 @@ export async function captureEvidenceWithRestart({
 const SETTINGS_NS_RE = /^(system|secure|global)$/;
 const SETTINGS_KEY_RE = /^[A-Za-z0-9._-]{1,80}$/;
 
-function parseResumedActivity(dumpsysOut) {
-  const text = String(dumpsysOut || "");
-  for (const re of [
-    /topResumedActivity=ActivityRecord\{[^\s}]+\s+\S+\s+([^\s}]+)/,
-    /mResumedActivity:\s*ActivityRecord\{[^\s}]+\s+\S+\s+([^\s}]+)/,
-    /ResumedActivity:\s*ActivityRecord\{[^\s}]+\s+\S+\s+([^\s}]+)/,
-    /^\s*ACTIVITY\s+([A-Za-z0-9._]+\/[A-Za-z0-9._$]+)/m,
-  ]) {
-    const m = text.match(re);
-    if (m) return m[1];
-  }
-  return "";
-}
-
 function smsSignature(m) {
   return `${String(m?.address || "")}\0${String(m?.body || "")}\0${Number(m?.date_ms || 0)}`;
 }
 
+function evaluateSubgoals(subgoals = [], ctx = {}) {
+  const results = [];
+  for (const sg of subgoals || []) {
+    const id = String(sg?.id || "").trim();
+    if (!id) continue;
+    const weight = Number.isFinite(Number(sg.weight)) ? Number(sg.weight) : 1;
+    const kind = String(sg.kind || "").trim().toLowerCase();
+    let ok = false;
+    if (kind === "package") ok = Boolean(ctx.resumedPackage && ctx.resumedPackage === String(sg.value || "").trim());
+    else if (kind === "activity") {
+      const target = String(sg.value || "").trim();
+      ok = Boolean(target && ctx.resumedActivity && (ctx.resumedActivity === target || ctx.resumedActivity.endsWith(target)));
+    } else if (kind === "timezone") ok = Boolean(ctx.timezone && ctx.timezone === String(sg.value || "").trim());
+    else if (kind === "clipboard") {
+      const target = String(sg.contains ?? sg.value ?? "");
+      ok = Boolean(target && ctx.clipboardText.includes(target));
+    } else if (kind === "ui_text") {
+      const target = String(sg.contains ?? sg.value ?? "");
+      ok = Boolean(target && ctx.combinedUiText.includes(target));
+    } else if (kind === "notification") {
+      const target = String(sg.contains ?? sg.value ?? "");
+      const pkg = String(sg.package || "").trim();
+      ok = Boolean(target && (ctx.notifications || []).some((n) => (!pkg || n.package === pkg) && `${n.title}\n${n.text}`.includes(target)));
+    } else if (kind === "setting") {
+      const key = `${String(sg.namespace || "")}:${String(sg.key || "")}`;
+      ok = Boolean(Object.hasOwn(ctx.settings, key) && ctx.settings[key] === String(sg.expected ?? sg.value ?? ""));
+    } else if (kind === "file") {
+      const p = String(sg.path || "").trim();
+      const st = ctx.fileStats?.get(p);
+      ok = Boolean(st && st.ok !== false && (sg.exists === false ? !st.exists : st.exists)
+        && (!sg.sha256 || st.sha256 === sg.sha256)
+        && (!sg.contains || String(st.text || "").includes(String(sg.contains))));
+    } else if (kind === "sms") {
+      const target = String(sg.contains ?? sg.value ?? "");
+      ok = Boolean(target && (ctx.candidateSms || []).some((m) => String(m.body || "").includes(target)));
+    }
+    results.push({ id, kind, weight, ok });
+  }
+  return results;
+}
+
 /**
  * Captures real independent Android device side-effect evidence (gRPC screenshot frame digest,
- * dumpsys resumed activity, timezone/locale props, Android settings keys, and SMS inbox OTPs)
- * and packages it into a fail-closed EvidenceBundle for the Cairn-verified decision kernel.
+ * batched dumpsys/props/settings/logcat, clipboard, UI hierarchy, notifications, files,
+ * ContentProvider queries, and SMS inbox OTPs) and packages it into a fail-closed EvidenceBundle.
  */
 export async function captureAndroidEvidence({
   grpc = null,
   adbBin = findAdbBin(),
   serial = "",
   execAdb = runAdb,
+  adbShell = null,
+  dumpHierarchy = dumpAndroidHierarchy,
   nonce = "",
   expectedPackage = "",
+  expectedActivity = "",
   expectedTimezone = "",
   expectedSender = "",
+  expectedClipboard = "",
+  expectedUiText = [],
+  forbiddenUiText = [],
+  expectedNotifications = [],
+  fileChecks = [],
+  contentQueries = [],
+  requireNoCrash = false,
+  requireNoAnr = false,
+  subgoals = [],
   checkSms = false,
   smsLimit = 5,
   minSmsDateMs = 0,
@@ -244,22 +291,6 @@ export async function captureAndroidEvidence({
     try { finalPng = await grpc.getScreenshot({ width: grpc.width || 540, height: grpc.height || 960, format: 0 }); } catch {}
   }
 
-  const [activityRes, tzRes, localeRes] = await Promise.all([
-    safeAdb(["shell", "dumpsys", "activity", "activities"], 15_000),
-    safeAdb(["shell", "getprop", "persist.sys.timezone"], 8_000),
-    safeAdb(["shell", "getprop", "persist.sys.locale"], 8_000),
-  ]);
-  let resumedActivity = parseResumedActivity(activityRes.stdout);
-  if (!resumedActivity && expectedPackage) {
-    const topRes = await safeAdb(["shell", "dumpsys", "activity", "top"], 10_000);
-    resumedActivity = parseResumedActivity(topRes.stdout);
-  }
-  const resumedPackage = resumedActivity ? resumedActivity.split("/")[0] : "";
-  const timezone = tzRes.ok ? tzRes.stdout.trim() : "";
-  const locale = localeRes.ok ? localeRes.stdout.trim() : "";
-
-  const settings = {};
-  const settingL0 = {};
   const validSettingEntries = [];
   for (const entry of settingsKeys || []) {
     const ns = String(entry?.namespace || "").trim();
@@ -267,21 +298,91 @@ export async function captureAndroidEvidence({
     if (!SETTINGS_NS_RE.test(ns) || !SETTINGS_KEY_RE.test(key)) continue;
     validSettingEntries.push({ ns, key, expected: entry.expected });
   }
-  const settingResults = await Promise.all(
-    validSettingEntries.map((e) => safeAdb(["shell", "settings", "get", e.ns, e.key], 10_000)),
-  );
-  for (let i = 0; i < validSettingEntries.length; i += 1) {
-    const { ns, key, expected } = validSettingEntries[i];
-    const r = settingResults[i];
-    const val = r.ok ? r.stdout.trim() : "";
-    if (r.ok) settings[`${ns}:${key}`] = val;
-    if (expected !== undefined) {
-      settingL0[`setting_${ns}_${key}`] = Boolean(r.ok && val === String(expected));
+  const needCrashScan = Boolean(requireNoCrash || requireNoAnr);
+
+  let resumedActivity = "";
+  let resumedPackage = "";
+  let timezone = "";
+  let locale = "";
+  let tzOk = false;
+  let crashScan = null;
+  const settings = {};
+  const settingL0 = {};
+
+  // Fast path: 1 round-trip batched shell call when running on real ADB / persistent shell.
+  let batchedUsed = false;
+  if (adbShell || execAdb === runAdb) {
+    try {
+      const b = await captureBatchedAndroidState({
+        adbBin, serial, execAdb, adbShell,
+        settingsKeys: validSettingEntries.map(({ ns, key, expected }) => ({ namespace: ns, key, expected })),
+        checkCrash: needCrashScan,
+        timeoutMs: boundedTimeout(12_000) || 8_000,
+      });
+      if (b.batched) {
+        batchedUsed = true;
+        resumedActivity = b.resumed_activity;
+        resumedPackage = b.resumed_package;
+        timezone = b.timezone;
+        tzOk = Boolean(b.timezone);
+        locale = b.locale;
+        crashScan = b.crash_scan;
+        Object.assign(settings, b.settings);
+        for (const e of validSettingEntries) {
+          const sk = `${e.ns}:${e.key}`;
+          if (e.expected !== undefined) {
+            settingL0[`setting_${e.ns}_${e.key}`] = Boolean(Object.hasOwn(settings, sk) && settings[sk] === String(e.expected));
+          }
+        }
+      }
+    } catch { /* fall through to parallel individual calls */ }
+  }
+
+  if (!batchedUsed) {
+    const [activityRes, tzRes, localeRes] = await Promise.all([
+      safeAdb(["shell", "dumpsys", "activity", "activities"], 15_000),
+      safeAdb(["shell", "getprop", "persist.sys.timezone"], 8_000),
+      safeAdb(["shell", "getprop", "persist.sys.locale"], 8_000),
+    ]);
+    resumedActivity = parseResumedActivity(activityRes.stdout);
+    if (!resumedActivity && (expectedPackage || expectedActivity)) {
+      const topRes = await safeAdb(["shell", "dumpsys", "activity", "top"], 10_000);
+      resumedActivity = parseResumedActivity(topRes.stdout);
     }
+    resumedPackage = resumedActivity ? resumedActivity.split("/")[0] : "";
+    tzOk = tzRes.ok;
+    timezone = tzRes.ok ? tzRes.stdout.trim() : "";
+    locale = localeRes.ok ? localeRes.stdout.trim() : "";
+
+    const settingResults = await Promise.all(
+      validSettingEntries.map((e) => safeAdb(["shell", "settings", "get", e.ns, e.key], 10_000)),
+    );
+    for (let i = 0; i < validSettingEntries.length; i += 1) {
+      const { ns, key, expected } = validSettingEntries[i];
+      const r = settingResults[i];
+      const val = r.ok ? r.stdout.trim() : "";
+      if (r.ok) settings[`${ns}:${key}`] = val;
+      if (expected !== undefined) {
+        settingL0[`setting_${ns}_${key}`] = Boolean(r.ok && val === String(expected));
+      }
+    }
+    if (needCrashScan) {
+      const logRes = await safeAdb(["shell", "logcat", "-d", "-b", "main,system,crash,events", "-v", "time", "-t", "200"], 8_000);
+      if (logRes.ok) {
+        const text = logRes.stdout;
+        const crashHit = /FATAL EXCEPTION|Fatal signal \d+|Build fingerprint:|\bam_crash\b/i.test(text);
+        const anrHit = /\bANR in\b|\bam_anr\b/i.test(text);
+        crashScan = { crash_detected: crashHit, anr_detected: anrHit, fatal_count: crashHit ? 1 : 0, anr_count: anrHit ? 1 : 0, events: [] };
+      }
+    }
+  } else if (!resumedActivity && (expectedPackage || expectedActivity)) {
+    const topRes = await safeAdb(["shell", "dumpsys", "activity", "top"], 10_000);
+    resumedActivity = parseResumedActivity(topRes.stdout);
+    resumedPackage = resumedActivity ? resumedActivity.split("/")[0] : "";
   }
 
   let smsInbox = [];
-  if (checkSms) {
+  if (checkSms || subgoals.some((s) => s?.kind === "sms")) {
     const smsTimeout = boundedTimeout(15_000);
     if (smsTimeout > 0) {
       try {
@@ -308,28 +409,120 @@ export async function captureAndroidEvidence({
     }
   }
   const cleanMinDate = Number(minSmsDateMs) || 0;
-  if (cleanMinDate > 0) {
-    candidateSms = candidateSms.filter((m) => Number(m.date_ms || 0) >= cleanMinDate);
-  }
+  if (cleanMinDate > 0) candidateSms = candidateSms.filter((m) => Number(m.date_ms || 0) >= cleanMinDate);
   const cleanSender = String(expectedSender || "").trim();
-  if (cleanSender) {
-    candidateSms = candidateSms.filter((m) => String(m.address || "").trim() === cleanSender);
+  if (cleanSender) candidateSms = candidateSms.filter((m) => String(m.address || "").trim() === cleanSender);
+
+  const expUiList = Array.isArray(expectedUiText) ? expectedUiText.map(String).filter(Boolean) : (expectedUiText ? [String(expectedUiText)] : []);
+  const forbUiList = Array.isArray(forbiddenUiText) ? forbiddenUiText.map(String).filter(Boolean) : (forbiddenUiText ? [String(forbiddenUiText)] : []);
+  const needUiTree = expUiList.length > 0 || forbUiList.length > 0 || subgoals.some((s) => s?.kind === "ui_text");
+  let resolvedUiNodes = Array.isArray(uiNodes) ? uiNodes : [];
+  let combinedUiText = `${uiText || ""}\n${resolvedUiNodes.map((n) => `${n.text || ""} ${n.desc || ""}`).join("\n")}`.trim();
+  let uiCaptured = Boolean(resolvedUiNodes.length > 0 || String(uiText || "").trim().length > 0);
+  if (needUiTree && !uiCaptured) {
+    try {
+      const dump = await dumpHierarchy({ adbBin, serial, execAdb });
+      const xml = typeof dump === "string" ? dump : (dump?.xml || "");
+      if (xml) {
+        uiCaptured = true;
+        resolvedUiNodes = parseUiHierarchy(xml, { maxElements: 120 });
+        combinedUiText = resolvedUiNodes.map((n) => `${n.text || ""} ${n.desc || ""}`).join("\n");
+      }
+    } catch {}
+  }
+
+  let clipboardText = "";
+  const needClipboard = Boolean(expectedClipboard) || subgoals.some((s) => s?.kind === "clipboard");
+  if (needClipboard && grpc?.getClipboard) {
+    try { clipboardText = String(await grpc.getClipboard() || ""); } catch {}
+  }
+
+  const expNotifs = Array.isArray(expectedNotifications) ? expectedNotifications : [];
+  let notifications = [];
+  if (expNotifs.length > 0 || subgoals.some((s) => s?.kind === "notification")) {
+    try { notifications = (await listNotifications({ limit: 30, adbBin, serial, execAdb })).notifications; } catch {}
+  }
+
+  const fChecks = Array.isArray(fileChecks) ? fileChecks : [];
+  const fileStats = new Map();
+  const subgoalFiles = subgoals.filter((s) => s?.kind === "file" && s.path).map((s) => ({ path: s.path, sha256: s.sha256, contains: s.contains }));
+  const mergedFileSpecs = new Map();
+  for (const fc of [...fChecks, ...subgoalFiles]) {
+    const p = String(fc?.path || "").trim();
+    if (!p) continue;
+    const prev = mergedFileSpecs.get(p) || { path: p, needSha: false, needText: false };
+    prev.needSha = prev.needSha || Boolean(fc.sha256);
+    prev.needText = prev.needText || Boolean(fc.contains);
+    mergedFileSpecs.set(p, prev);
+  }
+  for (const spec of mergedFileSpecs.values()) {
+    try {
+      fileStats.set(spec.path, await statRemoteFile({
+        remotePath: spec.path,
+        sha256: spec.needSha,
+        readTextMaxBytes: spec.needText ? 8192 : 0,
+        adbBin, serial, execAdb,
+      }));
+    } catch {
+      fileStats.set(spec.path, { ok: false, exists: false, size_bytes: 0, sha256: "", text: "" });
+    }
+  }
+
+  const cQueries = Array.isArray(contentQueries) ? contentQueries : [];
+  const queryResults = [];
+  for (const cq of cQueries) {
+    try {
+      const r = await queryContentProvider({
+        uri: cq.uri, projection: cq.projection || [], where: cq.where || "", limit: cq.limit || 50,
+        adbBin, serial, execAdb,
+      });
+      const minRows = Number.isInteger(Number(cq.min_rows)) ? Number(cq.min_rows) : 1;
+      const containsOk = !cq.contains || r.raw.includes(String(cq.contains));
+      queryResults.push({ uri: cq.uri, ok: r.count >= minRows && containsOk, count: r.count });
+    } catch {
+      queryResults.push({ uri: cq.uri, ok: false, count: 0 });
+    }
   }
 
   const cleanNonce = String(nonce || "").trim();
   const cleanExpectedPkg = String(expectedPackage || "").trim();
+  const cleanExpectedAct = String(expectedActivity || "").trim();
   const cleanExpectedTz = String(expectedTimezone || "").trim();
   const smsNonceFound = Boolean(cleanNonce && candidateSms.some((m) => String(m.body || "").includes(cleanNonce)));
   const dbNonceFound = Boolean(cleanNonce && dbDiff?.nonce_in_added_rows);
   const nonceVerified = !cleanNonce || smsNonceFound || dbNonceFound;
 
   const computedL0 = { ...l0Checks, ...settingL0 };
-  if (expectedPackage !== undefined && expectedPackage !== null && expectedPackage !== "") {
-    computedL0.expected_package_foreground = Boolean(cleanExpectedPkg && resumedPackage === cleanExpectedPkg);
+  if (cleanExpectedPkg) computedL0.expected_package_foreground = Boolean(resumedPackage === cleanExpectedPkg);
+  if (cleanExpectedAct) computedL0.expected_activity_foreground = Boolean(resumedActivity && (resumedActivity === cleanExpectedAct || resumedActivity.endsWith(cleanExpectedAct)));
+  if (cleanExpectedTz) computedL0.expected_timezone_applied = Boolean(tzOk && timezone === cleanExpectedTz);
+  if (expectedClipboard) computedL0.expected_clipboard_match = clipboardText.includes(String(expectedClipboard));
+  if (expUiList.length > 0) computedL0.expected_ui_text_present = Boolean(uiCaptured && expUiList.every((t) => combinedUiText.includes(t)));
+  if (forbUiList.length > 0) computedL0.forbidden_ui_text_absent = Boolean(uiCaptured && forbUiList.every((t) => !combinedUiText.includes(t)));
+  if (expNotifs.length > 0) {
+    computedL0.expected_notifications_present = expNotifs.every((spec) => {
+      const target = String(spec?.contains || "");
+      const pkg = String(spec?.package || "").trim();
+      return Boolean(target && notifications.some((n) => (!pkg || n.package === pkg) && `${n.title}\n${n.text}`.includes(target)));
+    });
   }
-  if (expectedTimezone !== undefined && expectedTimezone !== null && expectedTimezone !== "") {
-    computedL0.expected_timezone_applied = Boolean(cleanExpectedTz && tzRes.ok && timezone === cleanExpectedTz);
+  if (fChecks.length > 0) {
+    computedL0.file_checks_passed = fChecks.every((fc) => {
+      const st = fileStats.get(String(fc?.path || "").trim());
+      if (!st || st.ok === false) return false;
+      const wantExists = fc.exists !== false;
+      return (st.exists === wantExists)
+        && (!fc.sha256 || st.sha256 === String(fc.sha256))
+        && (!fc.contains || String(st.text || "").includes(String(fc.contains)));
+    });
   }
+  if (cQueries.length > 0) computedL0.content_queries_passed = queryResults.every((q) => q.ok);
+  if (requireNoCrash) computedL0.no_crash_detected = Boolean(crashScan && !crashScan.crash_detected);
+  if (requireNoAnr) computedL0.no_anr_detected = Boolean(crashScan && !crashScan.anr_detected);
+
+  const subgoalResults = subgoals.length
+    ? evaluateSubgoals(subgoals, { resumedPackage, resumedActivity, timezone, clipboardText, combinedUiText, notifications, settings, fileStats, candidateSms })
+    : [];
 
   const beforeHash = beforePng?.length ? frameDigest(beforePng) : "";
   const afterHash = finalPng?.length ? frameDigest(finalPng) : "";
@@ -349,7 +542,7 @@ export async function captureAndroidEvidence({
     afterHash,
     dbDiff,
     networkEvents,
-    uiNodes,
+    uiNodes: resolvedUiNodes,
     uiText: uiText || androidSummary,
     preRestartUiText: uiText || androidSummary,
     smsInbox: candidateSms,
@@ -365,6 +558,12 @@ export async function captureAndroidEvidence({
       settings,
       sms_count: candidateSms.length,
       sms_nonce_found: smsNonceFound,
+      clipboard_len: clipboardText.length,
+      notifications_count: notifications.length,
+      crash_scan: crashScan,
+      content_queries: queryResults,
+      subgoal_results: subgoalResults,
+      batched_state: batchedUsed,
       frame_changed: bundle.frame_changed,
     },
   };

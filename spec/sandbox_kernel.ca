@@ -264,3 +264,65 @@ op loop_next(req: LoopNextReq) -> LoopNextOut
   }
   return LoopNextOut { decision: LoopDecision.Retry, should_continue: true };
 }
+
+type RlStepOutcome = Continue | TerminatedSuccess | TerminatedCrash | TerminatedNeedHuman | TruncatedBudget | TruncatedStale | TerminatedFail
+
+type RlStepReq = {
+  step: i32,
+  max_steps: i32,
+  crash_detected: bool,
+  anr_detected: bool,
+  stale_steps: i32,
+  max_stale_steps: i32,
+  agent_done: bool,
+  need_human: bool,
+  l0_terminal_ok: bool
+}
+
+type RlStepOut = {
+  outcome: RlStepOutcome,
+  done: bool,
+  truncated: bool,
+  allow_terminal_reward: bool
+}
+
+// 5. Formal RL Episode Termination & Anti-Reward-Hacking Kernel
+// Guarantees:
+// - NeedHuman ALWAYS terminates immediately without terminal reward.
+// - Crash or ANR ALWAYS terminates immediately without terminal reward.
+// - Out-of-budget (step <= 0, max_steps <= 0, step > max_steps) ALWAYS truncates without terminal reward (even on agent_done).
+// - allow_terminal_reward == true ONLY on verified TerminatedSuccess within budget and zero crash/ANR/need_human.
+// - Exhausted step budget or stale loop ALWAYS truncates without terminal reward.
+op rl_episode_step(req: RlStepReq) -> RlStepOut
+  budget mem <= 48B, steps <= 32
+  trace  forbid io
+  rule   when req.need_human == true => out.outcome == RlStepOutcome.TerminatedNeedHuman && out.done == true && out.truncated == false && out.allow_terminal_reward == false
+  rule   when req.need_human == false && (req.crash_detected == true || req.anr_detected == true) => out.outcome == RlStepOutcome.TerminatedCrash && out.done == true && out.truncated == false && out.allow_terminal_reward == false
+  rule   when req.need_human == false && req.crash_detected == false && req.anr_detected == false && (req.step <= 0 || req.max_steps <= 0 || req.step > req.max_steps) => out.outcome == RlStepOutcome.TruncatedBudget && out.done == true && out.truncated == true && out.allow_terminal_reward == false
+  rule   when out.allow_terminal_reward == true => out.outcome == RlStepOutcome.TerminatedSuccess && req.agent_done == true && req.l0_terminal_ok == true && req.step >= 1 && req.max_steps >= 1 && req.step <= req.max_steps && req.crash_detected == false && req.anr_detected == false && req.need_human == false
+  rule   when req.need_human == false && req.crash_detected == false && req.anr_detected == false && req.step >= 1 && req.max_steps >= 1 && req.step == req.max_steps && req.agent_done == false => out.outcome == RlStepOutcome.TruncatedBudget && out.done == true && out.truncated == true && out.allow_terminal_reward == false
+  rule   when req.need_human == false && req.crash_detected == false && req.anr_detected == false && req.step >= 1 && req.step < req.max_steps && req.agent_done == false && req.max_stale_steps > 0 && req.stale_steps >= req.max_stale_steps => out.outcome == RlStepOutcome.TruncatedStale && out.done == true && out.truncated == true && out.allow_terminal_reward == false
+{
+  if req.need_human {
+    return RlStepOut { outcome: RlStepOutcome.TerminatedNeedHuman, done: true, truncated: false, allow_terminal_reward: false };
+  }
+  if req.crash_detected || req.anr_detected {
+    return RlStepOut { outcome: RlStepOutcome.TerminatedCrash, done: true, truncated: false, allow_terminal_reward: false };
+  }
+  if req.step <= 0 || req.max_steps <= 0 || req.step > req.max_steps {
+    return RlStepOut { outcome: RlStepOutcome.TruncatedBudget, done: true, truncated: true, allow_terminal_reward: false };
+  }
+  if req.agent_done {
+    if req.l0_terminal_ok {
+      return RlStepOut { outcome: RlStepOutcome.TerminatedSuccess, done: true, truncated: false, allow_terminal_reward: true };
+    }
+    return RlStepOut { outcome: RlStepOutcome.TerminatedFail, done: true, truncated: false, allow_terminal_reward: false };
+  }
+  if req.step >= req.max_steps {
+    return RlStepOut { outcome: RlStepOutcome.TruncatedBudget, done: true, truncated: true, allow_terminal_reward: false };
+  }
+  if req.max_stale_steps > 0 && req.stale_steps >= req.max_stale_steps {
+    return RlStepOut { outcome: RlStepOutcome.TruncatedStale, done: true, truncated: true, allow_terminal_reward: false };
+  }
+  return RlStepOut { outcome: RlStepOutcome.Continue, done: false, truncated: false, allow_terminal_reward: false };
+}

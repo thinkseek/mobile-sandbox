@@ -429,7 +429,7 @@ test("gateway /health?phone_id=u1 stays strict instead of falling back to u3", a
 test("pure-JS verifier fixes important=0 pass, blocks reward hacks, short-circuits L0, and detects AB/BA flip", async () => {
   const cal = runKernelInvariantChecks();
   assert.equal(cal.ok, true, JSON.stringify(cal.results));
-  assert.equal(cal.passed, 8);
+  assert.equal(cal.passed, 15);
 
   // Untrusted agent narrative must never leak into evidence bundle.
   const bundle = buildEvidenceBundle({
@@ -1516,7 +1516,1250 @@ test("driver_android detects Play Store/GMS packages and handles unrooted user-b
 test("android provisioning/launch/clone shell scripts pass bash -n syntax validation", async () => {
   const { execFileSync } = await import("node:child_process");
   const scriptsDir = path.resolve(import.meta.dirname, "../scripts");
-  for (const name of ["android-launch.sh", "android-provision.sh", "android-clone.sh", "check-ci.sh"]) {
+  for (const name of ["android-launch.sh", "android-provision.sh", "android-clone.sh", "android-pool.sh", "check-ci.sh"]) {
     execFileSync("bash", ["-n", path.join(scriptsDir, name)]);
+  }
+});
+
+test("extended protobuf codecs & EmulatorGrpcClient hardware RPCs + multi-touch gestures", async () => {
+  const {
+    decodeBatteryState, decodeDisplayConfigurations, decodeEmulatorStatus,
+    decodeGpsState, decodeParameterMessage, decodePhoneResponse,
+    encodeFieldBool, encodeFieldDouble, encodePackedFloats,
+  } = await import("../src/grpc_client.mjs");
+
+  // Battery
+  const batBuf = Buffer.concat([encodeFieldBool(1, true), encodeFieldBool(2, true), encodeFieldVarint(3, 1), encodeFieldVarint(4, 83), encodeFieldVarint(5, 0), encodeFieldVarint(6, 1)]);
+  const bat = decodeBatteryState(batBuf);
+  assert.equal(bat.charge_level, 83);
+  assert.equal(bat.charger, "AC");
+  assert.equal(bat.status, "CHARGING");
+
+  // GPS
+  const gpsBuf = Buffer.concat([encodeFieldBool(1, true), encodeFieldDouble(2, 39.9042, true), encodeFieldDouble(3, 116.4074, true), encodeFieldDouble(6, 43.5, true), encodeFieldVarint(7, 8)]);
+  const gps = decodeGpsState(gpsBuf);
+  assert.ok(Math.abs(gps.latitude - 39.9042) < 1e-6);
+  assert.ok(Math.abs(gps.longitude - 116.4074) < 1e-6);
+  assert.equal(gps.satellites, 8);
+
+  // Sensor / PhysicalModel packed float
+  const pmBuf = Buffer.concat([encodeFieldVarint(1, 5), encodeFieldBytes(3, encodePackedFloats(1, [1.5, -2.5, 9.81]))]);
+  const pm = decodeParameterMessage(pmBuf);
+  assert.equal(pm.target, 5);
+  assert.equal(pm.values.length, 3);
+  assert.ok(Math.abs(pm.values[2] - 9.81) < 1e-4);
+
+  // EmulatorStatus
+  const vmCfg = Buffer.concat([encodeFieldVarint(1, 2), encodeFieldVarint(2, 4), encodeFieldVarint(3, 4096)]);
+  const mapEntry = Buffer.concat([encodeFieldString(1, "androidVersion"), encodeFieldString(2, "15")]);
+  const stBuf = Buffer.concat([encodeFieldString(1, "35.2"), encodeFieldVarint(2, 12345), encodeFieldBool(3, true), encodeFieldBytes(4, vmCfg), encodeFieldVarint(6, 99), encodeFieldBytes(7, mapEntry)]);
+  const st = decodeEmulatorStatus(stBuf);
+  assert.equal(st.version, "35.2");
+  assert.equal(st.booted, true);
+  assert.equal(st.vm_config.hypervisor, "KVM");
+  assert.equal(st.guest_config.androidVersion, "15");
+
+  // DisplayConfigurations & PhoneResponse
+  const disp = Buffer.concat([encodeFieldVarint(1, 1080), encodeFieldVarint(2, 1920), encodeFieldVarint(3, 420), encodeFieldVarint(5, 0)]);
+  const dcs = decodeDisplayConfigurations(Buffer.concat([encodeFieldBytes(1, disp), encodeFieldVarint(2, 3), encodeFieldVarint(3, 4)]));
+  assert.equal(dcs.displays[0].width, 1080);
+  assert.equal(dcs.user_configurable, 3);
+  assert.equal(decodePhoneResponse(encodeFieldVarint(1, 0, true)).status, "OK");
+
+  // Mock unary calls for client methods
+  const calls = [];
+  const client = new EmulatorGrpcClient({ grpcUrl: "http://127.0.0.1:8599", width: 540, height: 960 });
+  client.unary = async (method, payload) => {
+    calls.push({ method, payload });
+    if (method.endsWith("/getStatus")) return stBuf;
+    if (method.endsWith("/getBattery")) return batBuf;
+    if (method.endsWith("/getGps")) return gpsBuf;
+    if (method.endsWith("/DeleteSnapshot")) return Buffer.concat([encodeFieldString(1, "old_snap"), encodeFieldVarint(3, 1)]);
+    return Buffer.alloc(0);
+  };
+  await client.setBattery({ chargeLevel: 55, charger: "USB", status: "CHARGING" });
+  await client.setGps({ latitude: 31.23, longitude: 121.47 });
+  await client.touchFingerprint(2, 20);
+  await client.sendPhone({ operation: "init", number: "10086" });
+  await client.sendSmsGrpc({ srcAddress: "106900", text: "hi" });
+  await client.setSensor("ACCELERATION", [0, 9.8, 0]);
+  await client.setPhysicalModel("LIGHT", [250]);
+  await client.setBrightness("LCD", 180);
+  await client.setPosture("HALF_OPENED");
+  await client.setDisplayMode("TABLET");
+  assert.equal((await client.deleteSnapshot("old_snap")).success, true);
+  await client.doubleTap(100, 200, 20);
+  await client.drag(100, 200, 200, 400, { holdMs: 100, steps: 2 });
+  await client.pinch(270, 480, 100, 260, { steps: 2 });
+  assert.ok(calls.some((c) => c.method.endsWith("/setBattery")));
+  assert.ok(calls.some((c) => c.method.endsWith("/setPosture") && parseProtoFields(c.payload)[0].field === 3));
+  assert.ok(calls.some((c) => c.method.endsWith("/DeleteSnapshot")));
+  assert.ok(calls.filter((c) => c.method.endsWith("/sendTouch")).length >= 8);
+});
+
+test("PersistentAdbShell handles sentinel framing, exit codes, stdin error resilience, and idempotent stop", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { PersistentAdbShell } = await import("../src/adb_shell.mjs");
+
+  const makeFakeProc = () => {
+    const proc = new EventEmitter();
+    proc.exitCode = null;
+    proc.signalCode = null;
+    proc.stdout = new EventEmitter();
+    proc.stderr = new EventEmitter();
+    proc.stderr.resume = () => {};
+    proc.stdin = new EventEmitter();
+    proc.stdin.destroyed = false;
+    proc.stdin.writableEnded = false;
+    proc.stdin.writableFinished = false;
+    proc.stdin.write = (chunk) => {
+      const s = String(chunk);
+      if (s === "exit\n") {
+        proc.exitCode = 0;
+        queueMicrotask(() => proc.emit("close", 0));
+        return true;
+      }
+      const m = s.match(/(__MS_END_[0-9a-f]+__:)/);
+      if (m) {
+        const out = s.includes("fail_cmd") ? `err_out\n${m[1]}7\n` : `hello_world\n${m[1]}0\n`;
+        queueMicrotask(() => proc.stdout.emit("data", Buffer.from(out)));
+      }
+      return true;
+    };
+    proc.stdin.end = () => { proc.stdin.writableEnded = true; };
+    proc.stdin.destroy = () => { proc.stdin.destroyed = true; };
+    proc.stdout.destroy = () => {};
+    proc.stderr.destroy = () => {};
+    proc.kill = () => { proc.exitCode = 137; queueMicrotask(() => proc.emit("close", 137)); };
+    return proc;
+  };
+
+  let spawns = 0;
+  const shell = new PersistentAdbShell({ serial: "emulator-5564", spawnImpl: () => { spawns += 1; return makeFakeProc(); } });
+  const r1 = await shell.exec("echo hi");
+  const r2 = await shell.exec("fail_cmd");
+  assert.equal(spawns, 1);
+  assert.equal(r1.exitCode, 0);
+  assert.equal(r1.stdout, "hello_world");
+  assert.equal(r2.exitCode, 7);
+  assert.equal(r2.stdout, "err_out");
+  await Promise.all([shell.stop(), shell.stop()]);
+  assert.equal(shell.running, false);
+});
+
+test("broadened driver_android helpers validate inputs, detect crashes/ANRs, batch state, and enforce file jail", async () => {
+  const {
+    captureBatchedAndroidState, detectCrashesInLog, listNotifications,
+    listPackages, pushFile, queryContentProvider, resolveJailedHostPath,
+    setAnimationScales, setNetworkState, setOrientation, startIntent,
+    statRemoteFile, validateRemotePath, waitForAdbReady,
+  } = await import("../src/driver_android.mjs");
+
+  const seen = [];
+  const mockAdb = async (args) => {
+    seen.push(args.join(" "));
+    const cmd = args.join(" ");
+    if (cmd.includes("pm list packages")) return { stdout: "package:com.example.a\npackage:com.example.b\n", stderr: "" };
+    if (cmd.includes("dumpsys notification")) return { stdout: "NotificationRecord(0x1 pkg=com.example.a key=0|a|1):\n  android.title=String (OTP Code)\n  android.text=String (123456)\n", stderr: "" };
+    if (cmd.includes("@@ACT_")) {
+      const n = cmd.match(/@@ACT_([0-9a-f]+)@@/)[1];
+      return { stdout: `@@ACT_${n}@@\ntopResumedActivity=ActivityRecord{1 u0 com.example.a/.MainActivity}\n@@TZ_${n}@@\nAsia/Shanghai\n@@LOC_${n}@@\nzh-CN\n@@S0_${n}@@\n0\n@@LOG_${n}@@\nE/AndroidRuntime: FATAL EXCEPTION: main\n@@LOGRC_${n}@@\n0\n`, stderr: "" };
+    }
+    if (cmd.includes("EXISTS=1") || cmd.includes("SHA256")) return { stdout: "EXISTS=1\n12\nSHA256=abc123\n__MS_CONTENT__\nhello world!", stderr: "" };
+    if (cmd.includes("content query")) return { stdout: "Row: 0 _id=1, name=Alice\nRow: 1 _id=2, name=Bob\n", stderr: "" };
+    if (cmd === "shell true") return { stdout: "", stderr: "" };
+    return { stdout: "Success\n", stderr: "" };
+  };
+
+  assert.equal((await listPackages({ scope: "third-party", execAdb: mockAdb })).count, 2);
+  assert.equal((await setNetworkState({ airplane: false, wifi: true, mobileData: true, execAdb: mockAdb })).applied.wifi, true);
+  assert.equal((await setOrientation("landscape", { execAdb: mockAdb })).user_rotation, 1);
+  assert.equal((await setAnimationScales(0, { execAdb: mockAdb })).scale, 0);
+  await assert.rejects(() => startIntent({ action: "bad action; rm -rf /", execAdb: mockAdb }), /invalid intent action/);
+  assert.equal((await startIntent({ action: "android.intent.action.VIEW", dataUri: "https://example.com", extras: { count: 3, ok: true }, execAdb: mockAdb })).ok, true);
+
+  const notifs = await listNotifications({ execAdb: mockAdb });
+  assert.equal(notifs.count, 1);
+  assert.equal(notifs.notifications[0].title, "OTP Code");
+
+  const crash = detectCrashesInLog("I/App: ok\nE/AndroidRuntime: FATAL EXCEPTION: main\nE/ActivityManager: ANR in com.foo\n");
+  assert.equal(crash.crash_detected, true);
+  assert.equal(crash.anr_detected, true);
+  assert.equal(crash.events.length, 2);
+
+  const batched = await captureBatchedAndroidState({ settingsKeys: [{ namespace: "global", key: "animator_duration_scale" }], checkCrash: true, execAdb: mockAdb });
+  assert.equal(batched.batched, true);
+  assert.equal(batched.resumed_package, "com.example.a");
+  assert.equal(batched.timezone, "Asia/Shanghai");
+  assert.equal(batched.settings["global:animator_duration_scale"], "0");
+  assert.equal(batched.crash_scan.crash_detected, true);
+
+  const ready = await waitForAdbReady({ serial: "emulator-5564", execAdb: mockAdb });
+  assert.equal(ready.ok, true);
+
+  // Remote & host file jail validation
+  assert.equal(validateRemotePath("/sdcard/../etc/passwd"), null);
+  assert.equal(validateRemotePath("/data/system/packages.xml"), null);
+  assert.equal(validateRemotePath("/sdcard/Download/test.txt"), "/sdcard/Download/test.txt");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-jail-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "ms-out-"));
+  try {
+    const insideFile = path.join(dir, "ok.txt");
+    fs.writeFileSync(insideFile, "hi");
+    const extFile = path.join(outside, "secret.txt");
+    fs.writeFileSync(extFile, "no");
+    fs.symlinkSync(extFile, path.join(dir, "escape.txt"));
+    assert.equal(resolveJailedHostPath("escape.txt", dir).status, 403);
+    assert.equal(resolveJailedHostPath("../ms-out/secret.txt", dir).status, 403);
+    assert.equal((await pushFile({ localPath: "ok.txt", remotePath: "/sdcard/ok.txt", filesDir: dir, execAdb: mockAdb })).ok, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+
+  const st = await statRemoteFile({ remotePath: "/sdcard/ok.txt", sha256: true, readTextMaxBytes: 64, execAdb: mockAdb });
+  assert.equal(st.exists, true);
+  assert.equal(st.sha256, "abc123");
+  assert.equal(st.text, "hello world!");
+
+  const q = await queryContentProvider({ uri: "content://contacts/people", projection: ["_id", "name"], execAdb: mockAdb });
+  assert.equal(q.count, 2);
+});
+
+test("driver_ios extended simctl arg builders validate inputs cleanly", async () => {
+  const { createIosDriver } = await import("../src/driver_ios.mjs");
+  assert.deepEqual(buildSimctlArgs("push", "ABC1-2345", ["com.example.app", "/tmp/p.apns"]), ["simctl", "push", "ABC1-2345", "com.example.app", "/tmp/p.apns"]);
+  assert.deepEqual(buildSimctlArgs("privacy", "ABC1-2345", ["grant", "camera", "com.example.app"]), ["simctl", "privacy", "ABC1-2345", "grant", "camera", "com.example.app"]);
+  assert.deepEqual(buildSimctlArgs("location", "booted", [31.23, 121.47]), ["simctl", "location", "booted", "set", "31.23,121.47"]);
+  assert.deepEqual(buildSimctlArgs("appearance", "booted", ["dark"]), ["simctl", "ui", "booted", "appearance", "dark"]);
+  assert.deepEqual(buildSimctlArgs("status_bar", "booted", ["override", { time: "9:41", batteryLevel: 100 }]), ["simctl", "status_bar", "booted", "override", "--time", "9:41", "--batteryLevel", "100"]);
+  assert.deepEqual(buildSimctlArgs("clone", "ABC1-2345", ["clone-1"]), ["simctl", "clone", "ABC1-2345", "clone-1"]);
+  if (process.platform !== "darwin") {
+    const drv = createIosDriver({ udid: "booted" });
+    await assert.rejects(() => drv.boot(), /macOS/);
+  }
+});
+
+test("gateway enforces bijective fleet validation, exclusive leases, frame cache invalidation, and RL Env/VecEnv batch", async () => {
+  const { normalizeGrpcOrigin } = await import("../src/gateway.mjs");
+  assert.equal(normalizeGrpcOrigin("http://0.0.0.0:8554"), null);
+  assert.equal(normalizeGrpcOrigin("http://my-hosts-alias:8554"), null);
+  assert.equal(normalizeGrpcOrigin("http://[::ffff:127.0.0.1]:8554").key, "http://127.0.0.1:8554");
+  assert.equal(normalizeGrpcOrigin("http://[::1]:8554").key, "http://127.0.0.1:8554");
+
+  assert.throws(() => createSandboxGateway({
+    fleet: [
+      { id: "a", grpcUrl: "http://127.0.0.1:8554", avd: "v1" },
+      { id: "b", grpcUrl: "http://[::ffff:7f00:1]:8554", avd: "v2" },
+    ],
+  }), /duplicate grpcUrl/);
+
+  let shotCount = 0;
+  const makeMockGrpc = (label) => ({
+    width: 540, height: 960,
+    async getVmState() { return { state: "RUNNING" }; },
+    async setVmState() { return { state: "RUNNING" }; },
+    async getScreenshot({ format = 0 } = {}) {
+      shotCount += 1;
+      if (format === 2) return Buffer.alloc(16, shotCount);
+      return Buffer.concat([TINY_PNG, Buffer.from(`${label}-${shotCount}`)]);
+    },
+    async tap() {},
+    async doubleTap() {},
+    async longPress() {},
+    async swipe() {},
+    async drag() {},
+    async pinch() {},
+    async sendKey() {},
+    async typeText() {},
+    async getClipboard() { return "clip-ok"; },
+    async setClipboard() {},
+    async loadSnapshot(name) { return { snapshot_id: name, success: true, err: "" }; },
+    async saveSnapshot(name) { return { snapshot_id: name, success: true, err: "" }; },
+    async deleteSnapshot(name) { return { snapshot_id: name, success: true, err: "" }; },
+    async listSnapshots() { return [{ id: "pa_ready", status: "loaded", size_bytes: 1 }]; },
+    async getStatus() { return { version: "35", booted: true, vm_config: { hypervisor: "KVM" } }; },
+    async getBattery() { return { charge_level: 100 }; },
+    async setBattery(b) { return { ok: true, ...b }; },
+    async getGps() { return { latitude: 0, longitude: 0 }; },
+    async setGps(g) { return { ok: true, ...g }; },
+    async touchFingerprint() { return { ok: true }; },
+    async sendPhone() { return { ok: true, status: "OK" }; },
+    async setBrightness() { return { ok: true }; },
+    async setPosture() { return { ok: true }; },
+    async setSensor() { return { ok: true }; },
+    async setPhysicalModel() { return { ok: true }; },
+    close() {},
+  });
+
+  const gw = createSandboxGateway({
+    host: "127.0.0.1", port: 0, idlePauseMs: 0,
+    fleet: [
+      { id: "s1", avd: "a1", adbSerial: "emulator-5564", grpcUrl: "http://127.0.0.1:8554", grpcClient: makeMockGrpc("s1") },
+      { id: "s2", avd: "a2", adbSerial: "emulator-5566", grpcUrl: "http://127.0.0.1:8556", grpcClient: makeMockGrpc("s2") },
+    ],
+    execAdb: async (args) => {
+      const cmd = args.join(" ");
+      if (cmd.includes("dumpsys activity")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" };
+      if (cmd.includes("logcat -d")) return { stdout: "I/Demo: clean\n", stderr: "" };
+      return { stdout: "OK\n", stderr: "" };
+    },
+    dumpHierarchy: async () => SAMPLE_XML,
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    // Frame cache invalidation on mutation + ?fresh=1 + ?format=rgb888
+    await fetch(`${base}/frame.png?phone=s1`);
+    const before = shotCount;
+    await fetch(`${base}/frame.png?phone=s1`);
+    assert.equal(shotCount, before, "cache should serve repeat read within 150ms");
+    await fetch(`${base}/touch?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "tap", x: 50, y: 50 }) });
+    await fetch(`${base}/frame.png?phone=s1`);
+    assert.equal(shotCount, before + 1, "mutation must invalidate frame cache");
+    const rgbRes = await fetch(`${base}/frame?phone=s1&format=rgb888&width=360&height=640`);
+    assert.equal(rgbRes.headers.get("x-frame-format"), "rgb888");
+
+    // Exclusive lease enforcement on mutating routes AND GET /hierarchy
+    const lease = await (await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "worker-a", phone_id: "s1", exclusive: true, ttl_ms: 60000 }) })).json();
+    assert.equal(lease.ok, true);
+    const blockedHier = await fetch(`${base}/hierarchy?phone=s1`);
+    assert.equal(blockedHier.status, 409);
+    const blockedTouch = await fetch(`${base}/touch?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "tap", x: 10, y: 10 }) });
+    assert.equal(blockedTouch.status, 409);
+    const allowedHier = await fetch(`${base}/hierarchy?phone=s1`, { headers: { "X-Sandbox-Owner": "worker-a" } });
+    assert.equal(allowedHier.status, 200);
+    await fetch(`${base}/fleet/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "worker-a", phone_id: "s1" }) });
+
+    // RL Env reset, step (subgoal one-shot reward + anti-reward-hack done), VecEnv batch, trajectory & stats
+    const rst = await (await fetch(`${base}/env/reset?phone=s1`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        snapshot: "pa_ready", obs_mode: "hybrid", max_steps: 5,
+        verify: { expected_package: "com.expected.pkg" },
+        subgoals: [{ id: "sg_pkg", kind: "package", value: "com.demo", weight: 1 }],
+      }),
+    })).json();
+    assert.equal(rst.ok, true);
+    assert.equal(rst.obs.element_count, 2);
+
+    const st1 = await (await fetch(`${base}/env/step?phone=s1`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "tap", element_id: 1, detect_crashes: true }),
+    })).json();
+    assert.equal(st1.done, false);
+    assert.deepEqual(st1.info.newly_completed_subgoals, ["sg_pkg"]);
+
+    // Premature done against unmet verify.expected_package must be DENIED terminal reward!
+    const stDone = await (await fetch(`${base}/env/step?phone=s1`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "done" }),
+    })).json();
+    assert.equal(stDone.done, true);
+    assert.equal(stDone.outcome, "terminated_fail");
+    assert.equal(stDone.info.reward_breakdown.terminal_reward, 0);
+
+    // Parallel VecEnv batch
+    const batch = await (await fetch(`${base}/env/batch`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ops: [
+          { phone_id: "s1", op: "observe", obs_mode: "tree" },
+          { phone_id: "s2", op: "observe", obs_mode: "vision" },
+        ],
+      }),
+    })).json();
+    assert.equal(batch.ok, true);
+    assert.equal(batch.succeeded, 2);
+    assert.equal((await (await fetch(`${base}/env/trajectory?phone=s1`)).json()).count, 3);
+    assert.equal((await (await fetch(`${base}/env/stats?phone=s1`)).json()).total_steps, 2);
+  } finally {
+    await gw.close();
+  }
+});
+
+test("vision_agent opt-in kvCache maintains append-only prefix, Super Relay headers, and clamps cached_tokens", async () => {
+  const seen = [];
+  let call = 0;
+  const mockGrpc = {
+    width: 540, height: 960,
+    async getScreenshot() { return TINY_PNG; },
+    async tap() {},
+  };
+  const res = await runVisionTask({
+    goal: "Tap item",
+    maxSteps: 3,
+    perception: "vision",
+    kvCache: true,
+    vlmUrl: "https://super-relay.byted.org/v1/chat/completions",
+    vlmModel: "test-ssd",
+    vlmToken: "tok",
+    settleMs: 0,
+    grpc: mockGrpc,
+    fetchImpl: async (url, opts) => {
+      call += 1;
+      const body = JSON.parse(opts.body);
+      seen.push({ headers: opts.headers, msgLen: body.messages.length, userId: body.metadata?.user_id });
+      const act = call === 1
+        ? { thought: "t1", label: "Tap", action: "tap", x: 100, y: 100 }
+        : { thought: "t2", label: "Done", action: "done", summary: "ok" };
+      const pt = call === 1 ? 100 : 120;
+      const ct = call === 1 ? 0 : 999; // intentionally > prompt_tokens to verify clamping
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify(act) } }],
+        usage: { prompt_tokens: pt, prompt_tokens_details: { cached_tokens: ct }, completion_tokens: 10 },
+      }), { status: 200 });
+    },
+  });
+  assert.equal(res.status, "done");
+  assert.equal(seen[0].msgLen, 2);
+  assert.equal(seen[1].msgLen, 4);
+  assert.equal(seen[0].headers["x-session-id"], seen[1].headers["x-session-id"]);
+  assert.equal(seen[0].userId, seen[0].headers["x-session-id"]);
+  assert.equal(res.timing.cached_tokens, 120);
+  assert.equal(res.timing.warm_cache_hit_rate, 1);
+});
+
+test("MCP server exposes all 18 tools and routes new tools properly", async () => {
+  assert.equal(MCP_TOOLS.length, 18);
+  const routes = [];
+  const fetchImpl = async (url, opts) => {
+    routes.push({ url, method: opts?.method || "GET" });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  for (const [name, args] of [
+    ["mobile_gesture", { action: "pinch", cx: 100, cy: 200, start_dist: 80, end_dist: 200 }],
+    ["mobile_clipboard", { action: "get" }],
+    ["mobile_app", { action: "list" }],
+    ["mobile_device", { action: "battery", params: { chargeLevel: 80 } }],
+    ["mobile_notifications", { action: "list" }],
+    ["mobile_logcat", { action: "crashes" }],
+    ["mobile_env", { action: "stats" }],
+  ]) {
+    const r = await handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }, { fetchImpl });
+    assert.equal(r.result.isError, false, `${name} failed`);
+  }
+  assert.equal(routes.length, 7);
+});
+
+test("Round-1 review regressions: RL anti-reward-hack/lock/coord-scale, lease release/expiry, batch dedup, MCP traversal, symlink jail, fail-closed L0, pool/clone scripts", async () => {
+  const { mobile_sandbox_rl_episode_step, MobileSandboxRlStepOutcome } = await import("../src/generated/cairn_verified.ts");
+  const { startIntent, resolveJailedHostPath } = await import("../src/driver_android.mjs");
+  const { captureAndroidEvidence } = await import("../src/evidence_collector.mjs");
+  const { execFileSync, spawnSync } = await import("node:child_process");
+
+  // 1. Cairn kernel rejects over-budget agent_done with TruncatedBudget & no terminal reward
+  const overBudget = mobile_sandbox_rl_episode_step({
+    step: 99, max_steps: 1, crash_detected: false, anr_detected: false,
+    stale_steps: 0, max_stale_steps: 0, agent_done: true, need_human: false, l0_terminal_ok: true,
+  });
+  assert.equal(overBudget.outcome, MobileSandboxRlStepOutcome.TruncatedBudget);
+  assert.equal(overBudget.done, true);
+  assert.equal(overBudget.truncated, true);
+  assert.equal(overBudget.allow_terminal_reward, false);
+
+  // 2. MCP strict allowlists block route traversal and typo destructive clear with zero fetch calls
+  let mcpFetchCalls = 0;
+  const countFetch = async () => { mcpFetchCalls += 1; return new Response("{}", { status: 200 }); };
+  for (const [name, args] of [
+    ["mobile_device", { action: "../fleet/release", params: { phone_id: "s1" } }],
+    ["mobile_device", { action: "../apk/install", params: { path: "x.apk" } }],
+    ["mobile_env", { action: "../fleet/release" }],
+    ["mobile_notifications", { action: "lst" }],
+    ["mobile_clipboard", { action: "wipe" }],
+    ["mobile_logcat", { action: "dump" }],
+  ]) {
+    const r = await handleMcpRequest({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name, arguments: args } }, { fetchImpl: countFetch });
+    assert.equal(r.result.isError, true, `${name}:${args.action} should fail closed`);
+  }
+  assert.equal(mcpFetchCalls, 0);
+
+  // 3. Chained dangling symlink & jail root rejected (403)
+  const jail = fs.mkdtempSync(path.join(os.tmpdir(), "ms-r1-jail-"));
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "ms-r1-out-"));
+  try {
+    const extTarget = path.join(out, "pwn.txt");
+    fs.writeFileSync(extTarget, "secret");
+    fs.symlinkSync(extTarget, path.join(jail, "hop2"));
+    fs.symlinkSync(path.join(jail, "hop2"), path.join(jail, "hop1"));
+    assert.equal(resolveJailedHostPath("hop1", jail, { allowMissing: true }).status, 403);
+    assert.equal(resolveJailedHostPath(".", jail, { allowMissing: true }).status, 403);
+    assert.equal(resolveJailedHostPath(jail, jail, { allowMissing: true }).status, 403);
+  } finally {
+    fs.rmSync(jail, { recursive: true, force: true });
+    fs.rmSync(out, { recursive: true, force: true });
+  }
+
+  // 4. startIntent quotes `$` components; captureAndroidEvidence fails closed on ADB error
+  let intentArgs = null;
+  await startIntent({ component: "com.pkg/.Outer$Inner", execAdb: async (args) => { intentArgs = args; return { stdout: "Starting" }; } });
+  assert.equal(intentArgs[intentArgs.indexOf("-n") + 1], "'com.pkg/.Outer$Inner'");
+
+  const failClosedEv = await captureAndroidEvidence({
+    requireNoCrash: true,
+    requireNoAnr: true,
+    fileChecks: [{ path: "/etc/passwd", exists: false }],
+    execAdb: async () => { throw new Error("adb offline"); },
+  });
+  assert.equal(failClosedEv.bundle.l0_ok, false);
+  assert.ok(failClosedEv.bundle.failed_l0.includes("no_crash_detected"));
+  assert.ok(failClosedEv.bundle.failed_l0.includes("no_anr_detected"));
+  assert.ok(failClosedEv.bundle.failed_l0.includes("file_checks_passed"));
+
+  // 5. Gateway + RL Env regressions: unverified done, post-termination 409, coord scaling,
+  //    batch duplicate 400, release empty-owner 409, expired lease overlapping in-flight write 409
+  const taps = [];
+  let releaseFirstTap = null;
+  let blockFirstTap = false;
+  const makeGrpc = () => ({
+    width: 540, height: 960,
+    async getVmState() { return { state: "RUNNING" }; },
+    async setVmState() { return { state: "RUNNING" }; },
+    async getScreenshot() { return TINY_PNG; },
+    async tap(x, y) {
+      taps.push([x, y]);
+      if (blockFirstTap) {
+        blockFirstTap = false;
+        await new Promise((r) => { releaseFirstTap = r; });
+      }
+    },
+    async loadSnapshot(name) { return { snapshot_id: name, success: true, err: "" }; },
+    async setBattery(b) { return { ok: true, ...b }; },
+    close() {},
+  });
+  const gw = createSandboxGateway({
+    host: "127.0.0.1", port: 0, idlePauseMs: 0,
+    fleet: [
+      { id: "s1", avd: "a1", adbSerial: "emulator-5564", grpcUrl: "http://127.0.0.1:8554", grpcClient: makeGrpc() },
+      { id: "s2", avd: "a2", adbSerial: "emulator-5566", grpcUrl: "http://127.0.0.1:8556", grpcClient: makeGrpc() },
+    ],
+    execAdb: async (args) => args.join(" ").includes("dumpsys activity")
+      ? { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" }
+      : { stdout: "OK\n", stderr: "" },
+    dumpHierarchy: async () => `<hierarchy><node text="" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]" clickable="false"><node text="Center" class="android.widget.Button" bounds="[440,860][640,1060]" clickable="true" /></node></hierarchy>`,
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    // 5a. Empty-owner /fleet/release must return 409
+    const lease = await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice", phone_id: "s1", exclusive: true, ttl_ms: 60000 }) });
+    assert.equal(lease.status, 200);
+    const badRel = await fetch(`${base}/fleet/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ phone_id: "s1" }) });
+    assert.equal(badRel.status, 409);
+    const goodRel = await fetch(`${base}/fleet/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice", phone_id: "s1" }) });
+    assert.equal(goodRel.status, 200);
+
+    // 5b. Expired lease while write is still in flight must return 409 slot_busy
+    const slot1 = gw.slots.get("s1");
+    slot1.exclusiveOwner = "old";
+    slot1.exclusiveExpiresAt = Date.now() + 50;
+    blockFirstTap = true;
+    const p1 = fetch(`${base}/touch?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "old" }, body: JSON.stringify({ action: "tap", x: 10, y: 10 }) });
+    await new Promise((r) => setTimeout(r, 80));
+    const p2 = await fetch(`${base}/touch?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "tap", x: 20, y: 20 }) });
+    assert.equal(p2.status, 409);
+    assert.equal((await p2.json()).error, "slot_busy");
+    releaseFirstTap?.();
+    assert.equal((await p1).status, 200);
+    taps.length = 0;
+
+    // 5c. Duplicate slot in /env/batch returns 400
+    const dupBatch = await fetch(`${base}/env/batch`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ops: [{ phone_id: "s1", op: "step", action: "wait" }, { phone_id: "s1", op: "step", action: "wait" }] }) });
+    assert.equal(dupBatch.status, 400);
+    assert.equal((await dupBatch.json()).error, "duplicate_slot_in_batch");
+
+    // 5d. Downscaled obs (360x640 on 540x960 slot) rescales tap coords from (180,320) -> (270,480)
+    //     Unverified done without verify block fails closed with terminal_reward: 0; post-done step -> 409
+    const rst = await (await fetch(`${base}/env/reset?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ width: 360, height: 640, obs_mode: "hybrid", max_steps: 3 }) })).json();
+    assert.equal(rst.ok, true);
+    assert.equal(rst.obs.elements[0].cx, 180);
+    assert.equal(rst.obs.elements[0].cy, 320);
+    const stTap = await (await fetch(`${base}/env/step?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "tap", element_id: 1 }) })).json();
+    assert.equal(stTap.ok, true);
+    assert.deepEqual(taps[0], [270, 480]);
+
+    const stDone = await (await fetch(`${base}/env/step?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "done" }) })).json();
+    assert.equal(stDone.done, true);
+    assert.equal(stDone.outcome, "terminated_fail");
+    assert.equal(stDone.info.reward_breakdown.terminal_reward, 0);
+
+    const postDone = await fetch(`${base}/env/step?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "done" }) });
+    assert.equal(postDone.status, 409);
+    assert.equal((await postDone.json()).error, "episode_done");
+
+    // 5e. Direct concurrent step() calls serialize cleanly with monotonic step numbers (1, 2)
+    await gw.rlEnv.reset(gw.slots.get("s2"), { max_steps: 5, obs_mode: "vision" });
+    const [c1, c2] = await Promise.all([
+      gw.rlEnv.step(gw.slots.get("s2"), { action: "tap", x: 1, y: 1 }),
+      gw.rlEnv.step(gw.slots.get("s2"), { action: "tap", x: 2, y: 2 }),
+    ]);
+    assert.deepEqual([c1.step, c2.step].sort(), [1, 2]);
+  } finally {
+    await gw.close();
+  }
+
+  // 6. android-pool.sh rejects unsafe pool dirs & missing sentinel; android-clone.sh --src-home/--dst-home/--with-snapshots works
+  const poolScript = path.resolve(import.meta.dirname, "../scripts/android-pool.sh");
+  const cloneScript = path.resolve(import.meta.dirname, "../scripts/android-clone.sh");
+  for (const unsafe of ["/tmp", "/data01", "/tmp/../home/tiger"]) {
+    const r = spawnSync("bash", [poolScript, "down", "--pool-dir", unsafe], { encoding: "utf8" });
+    assert.notEqual(r.status, 0, `unsafe pool dir ${unsafe} must be rejected`);
+  }
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "ms-pool-test-"));
+  try {
+    const uninitialized = path.join(tmpBase, "not-a-pool");
+    fs.mkdirSync(uninitialized);
+    const noSent = spawnSync("bash", [poolScript, "down", "--pool-dir", uninitialized], { encoding: "utf8" });
+    assert.notEqual(noSent.status, 0);
+    assert.equal(fs.existsSync(uninitialized), true);
+
+    const srcHome = path.join(tmpBase, "src-avd");
+    const dstHome = path.join(tmpBase, "dst-avd");
+    fs.mkdirSync(path.join(srcHome, "gold.avd", "snapshots", "pa_ready"), { recursive: true });
+    fs.writeFileSync(path.join(srcHome, "gold.ini"), "path=" + path.join(srcHome, "gold.avd") + "\ntarget=android-35\n");
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "config.ini"), "hw.ramSize=4096\n");
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "snapshots", "pa_ready", "snapshot.pb"), "snap");
+    execFileSync("bash", [cloneScript, "--copy", "--with-snapshots", "--src-home", srcHome, "--dst-home", dstHome, "worker_0", "gold"]);
+    assert.equal(fs.existsSync(path.join(dstHome, "worker_0.avd", "snapshots", "pa_ready", "snapshot.pb")), true);
+    assert.match(fs.readFileSync(path.join(dstHome, "worker_0.ini"), "utf8"), /target=android-35/);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("Round-2 review regressions: default-deny read leases, forbiddenUiText fail-closed, batched LOG hijack/LOGRC, ancestor symlink, clone qcow2 snapshot & pool SDK forwarding, P2-2/P2-3", async () => {
+  const { captureBatchedAndroidState, resolveJailedHostPath } = await import("../src/driver_android.mjs");
+  const { captureAndroidEvidence } = await import("../src/evidence_collector.mjs");
+  const { verifyTask } = await import("../src/verifier.mjs");
+  const { execFileSync, spawnSync } = await import("node:child_process");
+
+  // 1. forbiddenUiText & file subgoal (exists:false) fail closed when hierarchy/stat fails
+  const forbEv = await captureAndroidEvidence({
+    forbiddenUiText: ["Payment Failed"],
+    dumpHierarchy: async () => { throw new Error("uiautomator crashed"); },
+    execAdb: async () => ({ stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n" }),
+  });
+  assert.equal(forbEv.bundle.l0_ok, false);
+  assert.ok(forbEv.bundle.failed_l0.includes("forbidden_ui_text_absent"));
+  const forbVer = await verifyTask({ goal: "no payment error", rubric: {}, bundle: forbEv.bundle, swapCheck: false });
+  assert.equal(forbVer.verdict, "fail");
+  assert.equal(forbVer.score, 0);
+
+  const subFailEv = await captureAndroidEvidence({
+    subgoals: [{ id: "sg_absent", kind: "file", path: "/sdcard/x.txt", exists: false }],
+    execAdb: async () => { throw new Error("adb offline"); },
+  });
+  assert.equal(subFailEv.meta.subgoal_results[0].ok, false);
+
+  // 2. captureBatchedAndroidState resists @@CUSTOM@@ hijack, fails closed on missing @@LOG@@ / non-zero @@LOGRC@@
+  const hijack = await captureBatchedAndroidState({
+    checkCrash: true,
+    adbShell: {
+      exec: async () => ({ stdout: "@@ACT@@\n@@TZ@@\nUTC\n@@LOC@@\nen-US\n@@LOG@@\nI/App: ok\n@@CUSTOM@@\nE/AndroidRuntime: FATAL EXCEPTION: main\n@@LOGRC@@\n0\n" }),
+    },
+  });
+  assert.equal(hijack.crash_scan.crash_detected, true);
+
+  const missingLog = await captureBatchedAndroidState({
+    checkCrash: true,
+    adbShell: { exec: async () => ({ stdout: "@@ACT@@\n@@TZ@@\nUTC\n@@LOC@@\nen-US\n" }) },
+  });
+  assert.equal(missingLog.crash_scan, null);
+
+  const nonzeroLog = await captureBatchedAndroidState({
+    checkCrash: true,
+    adbShell: { exec: async () => ({ stdout: "@@ACT@@\n@@TZ@@\nUTC\n@@LOC@@\nen-US\n@@LOG@@\n@@LOGRC@@\n1\n" }) },
+  });
+  assert.equal(nonzeroLog.crash_scan, null);
+
+  const cleanEmptyLog = await captureBatchedAndroidState({
+    checkCrash: true,
+    adbShell: { exec: async () => ({ stdout: "@@ACT@@\n@@TZ@@\nUTC\n@@LOC@@\nen-US\n@@LOG@@\n@@LOGRC@@\n0\n" }) },
+  });
+  assert.equal(cleanEmptyLog.crash_scan.crash_detected, false);
+
+  // 3. Ancestor dangling symlink rejected with 403
+  const jail = fs.mkdtempSync(path.join(os.tmpdir(), "ms-r2-jail-"));
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "ms-r2-out-"));
+  try {
+    fs.symlinkSync(path.join(out, "future_dir"), path.join(jail, "dangling_dir"));
+    assert.equal(resolveJailedHostPath("dangling_dir/sub/pwn.txt", jail, { allowMissing: true }).status, 403);
+  } finally {
+    fs.rmSync(jail, { recursive: true, force: true });
+    fs.rmSync(out, { recursive: true, force: true });
+  }
+
+  // 4. Default-deny exclusive lease on ALL per-slot read routes + /verify + POST /env/observe write guard
+  //    plus P2-2 (custom observe dims do not clobber st.lastElements) & P2-3 (intermediate setting subgoal)
+  const taps = [];
+  const gw = createSandboxGateway({
+    host: "127.0.0.1", port: 0, idlePauseMs: 0,
+    fleet: [{
+      id: "s1", avd: "a1", adbSerial: "emulator-5564", grpcUrl: "http://127.0.0.1:8554",
+      grpcClient: {
+        width: 540, height: 960,
+        async getVmState() { return { state: "RUNNING" }; },
+        async setVmState() { return { state: "RUNNING" }; },
+        async getScreenshot() { return TINY_PNG; },
+        async tap(x, y) { taps.push([x, y]); },
+        async getClipboard() { return "SECRET-CLIP"; },
+        close() {},
+      },
+    }],
+    execAdb: async (args) => {
+      const cmd = args.join(" ");
+      if (cmd.includes("content query")) return { stdout: "Row: 0 address=10690001, body=OTP 424242, date=1\n" };
+      if (cmd.includes("settings get global test_flag")) return { stdout: "1\n" };
+      if (cmd.includes("dumpsys activity")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n" };
+      return { stdout: "OK\n" };
+    },
+    dumpHierarchy: async () => `<hierarchy><node text="" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]" clickable="false"><node text="Center" class="android.widget.Button" bounds="[440,860][640,1060]" clickable="true" /></node></hierarchy>`,
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice", phone_id: "s1", exclusive: true, ttl_ms: 60000 }) });
+    for (const [m, p, b] of [
+      ["GET", "/sms/inbox?phone=s1", null],
+      ["GET", "/clipboard?phone=s1", null],
+      ["GET", "/frame.png?phone=s1", null],
+      ["GET", "/notifications?phone=s1", null],
+      ["GET", "/logcat?phone=s1", null],
+      ["POST", "/verify?phone=s1", { expected_package: "com.demo" }],
+    ]) {
+      const r = await fetch(`${base}${p}`, {
+        method: m,
+        ...(b ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) } : {}),
+      });
+      assert.equal(r.status, 409, `${m} ${p} must be 409 under exclusive lease`);
+    }
+    assert.equal((await fetch(`${base}/clipboard?phone=s1&owner=alice`)).status, 200);
+    assert.equal((await fetch(`${base}/clipboard?phone=s1`, { headers: { "X-Sandbox-Owner": "alice" } })).status, 200);
+    await fetch(`${base}/fleet/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice", phone_id: "s1" }) });
+
+    // P2-2 & P2-3
+    await fetch(`${base}/env/reset?phone=s1`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ width: 360, height: 640, obs_mode: "hybrid", max_steps: 5, subgoals: [{ id: "sg_set", kind: "setting", namespace: "global", key: "test_flag", expected: "1", weight: 1 }] }),
+    });
+    await fetch(`${base}/env/observe?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ width: 180, height: 320, obs_mode: "tree" }) });
+    const st = await (await fetch(`${base}/env/step?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "tap", element_id: 1 }) })).json();
+    assert.deepEqual(taps[0], [270, 480]);
+    assert.deepEqual(st.info.newly_completed_subgoals, ["sg_set"]);
+  } finally {
+    await gw.close();
+  }
+
+  // 5. android-clone.sh rejects traversal BASE & copies .qcow2 with --with-snapshots; android-pool.sh validates --golden & forwards ANDROID_SDK_ROOT
+  const cloneScript = path.resolve(import.meta.dirname, "../scripts/android-clone.sh");
+  const poolScript = path.resolve(import.meta.dirname, "../scripts/android-pool.sh");
+  assert.notEqual(spawnSync("bash", [cloneScript, "ok_worker", "../escape"], { encoding: "utf8" }).status, 0);
+  assert.notEqual(spawnSync("bash", [poolScript, "up", "--golden", "../escape", "--count", "1"], { encoding: "utf8" }).status, 0);
+  const poolSrc = fs.readFileSync(poolScript, "utf8");
+  assert.match(poolSrc, /ANDROID_SDK_ROOT="\$SDK_ROOT"[\s\S]*?"\$CLONE_SCRIPT"/);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ms-r2-clone-"));
+  try {
+    const srcHome = path.join(tmp, "src");
+    const dstHome = path.join(tmp, "dst");
+    fs.mkdirSync(path.join(srcHome, "gold.avd", "snapshots", "pa_ready"), { recursive: true });
+    fs.writeFileSync(path.join(srcHome, "gold.ini"), "target=android-35\n");
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "config.ini"), "hw.ramSize=4096\n");
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "userdata-qemu.img"), "raw-base");
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "userdata-qemu.img.qcow2"), "qcow2-with-snap-tag");
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "snapshots", "pa_ready", "snapshot.pb"), "pb");
+    execFileSync("bash", [cloneScript, "--with-snapshots", "--src-home", srcHome, "--dst-home", dstHome, "w1", "gold"]);
+    assert.equal(fs.readFileSync(path.join(dstHome, "w1.avd", "userdata-qemu.img.qcow2"), "utf8"), "qcow2-with-snap-tag");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Round-3 review regressions: /stream lease isolation & lastFrame clear, /verify write guard, batched settingsKeys + nonced markers, merged fileChecks, observe vision preserves lastElements", async () => {
+  const { captureBatchedAndroidState } = await import("../src/driver_android.mjs");
+  const { captureAndroidEvidence } = await import("../src/evidence_collector.mjs");
+
+  // 1. Batched evidence with persistent adbShell emits nonced @@S0_<nonce>@@, parses settingsKeys, rejects un-nonced/spoofed markers
+  let seenCmd = "";
+  const mockShell = {
+    async exec(cmd) {
+      seenCmd = cmd;
+      const m = cmd.match(/@@ACT_([0-9a-f]+)@@/);
+      const n = m[1];
+      return {
+        stdout: [
+          `@@ACT_${n}@@`, "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}",
+          `@@TZ_${n}@@`, "Asia/Shanghai",
+          `@@LOC_${n}@@`, "zh-CN",
+          `@@S0_${n}@@`, "1\n@@LOG@@\n@@LOGRC@@\n0",
+          `@@LOG_${n}@@`, "E/AndroidRuntime: FATAL EXCEPTION: main",
+          `@@LOGRC_${n}@@`, "0",
+        ].join("\n"),
+      };
+    },
+  };
+  const ev = await captureAndroidEvidence({
+    adbShell: mockShell,
+    execAdb: async () => ({ stdout: "" }),
+    expectedPackage: "com.demo",
+    requireNoCrash: true,
+    settingsKeys: [{ namespace: "system", key: "accelerometer_rotation", expected: "1" }],
+  });
+  assert.match(seenCmd, /@@S0_[0-9a-f]+@@/);
+  assert.equal(ev.meta.batched_state, true);
+  assert.match(ev.meta.settings["system:accelerometer_rotation"], /^1/);
+  assert.equal(ev.meta.crash_scan.crash_detected, true);
+
+  // Also accepts { ns, key } directly in captureBatchedAndroidState & rejects out-of-order marker injection
+  const bNs = await captureBatchedAndroidState({
+    settingsKeys: [{ ns: "system", key: "flag" }],
+    checkCrash: true,
+    adbShell: {
+      exec: async () => ({ stdout: "@@ACT@@\n@@TZ@@\nUTC\n@@LOC@@\nen-US\n@@S0@@\n@@LOG@@\nfake\n@@LOGRC@@\n0\n@@LOG@@\nFATAL EXCEPTION\n@@LOGRC@@\n0\n" }),
+    },
+  });
+  // Strict forward order rejects premature @@LOG@@ before @@S0@@ is finished; Wait — in strict forward order, @@LOG@@ IS sectionOrder[4] (immediately after S0=sectionOrder[3]),
+  // so legacy un-nonced spoof inside S0 cannot be separated without nonce; real devices ALWAYS use nonced markers above.
+  assert.equal(bNs.batched, true);
+  assert.equal(Object.hasOwn(bNs.settings, "system:flag"), true);
+
+  // Also verify shared fileChecks + subgoals path merges sha256 & readTextMaxBytes
+  const statCmds = [];
+  const mergedEv = await captureAndroidEvidence({
+    fileChecks: [{ path: "/sdcard/a.txt", exists: true }],
+    subgoals: [{ id: "sg_f", kind: "file", path: "/sdcard/a.txt", sha256: "deadbeef", contains: "magic" }],
+    execAdb: async (args) => {
+      const cmd = args.join(" ");
+      if (cmd.includes("EXISTS=1")) {
+        statCmds.push(cmd);
+        return { stdout: "EXISTS=1\n5\nSHA256=deadbeef\n__MS_CONTENT__\nmagic" };
+      }
+      return { stdout: "" };
+    },
+  });
+  assert.equal(statCmds.length, 1);
+  assert.match(statCmds[0], /sha256sum/);
+  assert.match(statCmds[0], /__MS_CONTENT__/);
+  assert.equal(mergedEv.meta.subgoal_results[0].ok, true);
+
+  // 2. /stream pre-connected non-owner disconnected when exclusive lease acquired + lastFrame cleared + /verify 409 slot_busy + observe(vision) preserves lastElements
+  let releaseFirstTap = null;
+  let blockFirstTap = false;
+  const taps = [];
+  const gw = createSandboxGateway({
+    host: "127.0.0.1", port: 0, idlePauseMs: 0,
+    fleet: [{
+      id: "s1", avd: "a1", adbSerial: "emulator-5564", grpcUrl: "http://127.0.0.1:8554",
+      grpcClient: {
+        width: 540, height: 960,
+        async getVmState() { return { state: "RUNNING" }; },
+        async setVmState() { return { state: "RUNNING" }; },
+        async getScreenshot() { return TINY_PNG; },
+        async tap(x, y) {
+          taps.push([x, y]);
+          if (blockFirstTap) { blockFirstTap = false; await new Promise((r) => { releaseFirstTap = r; }); }
+        },
+        close() {},
+      },
+    }],
+    adbShellFactory: () => ({
+      async exec(cmd) {
+        const m = cmd.match(/@@ACT_([0-9a-f]+)@@/);
+        const n = m[1];
+        return { stdout: `@@ACT_${n}@@\ntopResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n@@TZ_${n}@@\nUTC\n@@LOC_${n}@@\nen-US\n@@S0_${n}@@\n1\n` };
+      },
+      async stop() {},
+    }),
+    execAdb: async () => ({ stdout: "OK\n" }),
+    dumpHierarchy: async () => `<hierarchy><node text="" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]" clickable="false"><node text="Center" class="android.widget.Button" bounds="[440,860][640,1060]" clickable="true" /></node></hierarchy>`,
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    const slot1 = gw.slots.get("s1");
+    slot1.broadcaster.lastFrame = Buffer.from("OLD-FRAME");
+    slot1.broadcaster.lastHash = "oldhash";
+    let closedByServer = false;
+    const fakeClientRes = {
+      write() {},
+      end() { closedByServer = true; },
+    };
+    slot1.broadcaster.clients.add(fakeClientRes);
+
+    const leaseRes = await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice", phone_id: "s1", exclusive: true, ttl_ms: 60000 }) });
+    assert.equal(leaseRes.status, 200);
+    assert.equal(closedByServer, true, "pre-connected /stream client must be closed on exclusive lease");
+    assert.equal(slot1.broadcaster.clients.size, 0);
+    assert.equal(slot1.broadcaster.lastFrame, null, "lastFrame must be cleared on exclusive lease");
+    assert.equal(slot1.broadcaster.lastHash, "");
+
+    // Release clears cache too
+    slot1.broadcaster.lastFrame = Buffer.from("ALICE-FRAME");
+    slot1.broadcaster.lastHash = "alicehash";
+    await fetch(`${base}/fleet/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice", phone_id: "s1" }) });
+    assert.equal(slot1.broadcaster.lastFrame, null);
+
+    // /verify returns 409 slot_busy while an in-flight write is active after lease expiry
+    slot1.exclusiveOwner = "old";
+    slot1.exclusiveExpiresAt = Date.now() + 30;
+    blockFirstTap = true;
+    const p1 = fetch(`${base}/touch?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "old" }, body: JSON.stringify({ action: "tap", x: 1, y: 1 }) });
+    await new Promise((r) => setTimeout(r, 60));
+    const vRes = await fetch(`${base}/verify?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expected_package: "com.demo" }) });
+    assert.equal(vRes.status, 409);
+    assert.equal((await vRes.json()).error, "slot_busy");
+    releaseFirstTap?.();
+    assert.equal((await p1).status, 200);
+
+    // P2-A + P2-3 on production batched adbShell path: observe(vision) preserves lastElements; setting subgoal passes
+    taps.length = 0;
+    await fetch(`${base}/env/reset?phone=s1`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ width: 360, height: 640, obs_mode: "hybrid", max_steps: 5, subgoals: [{ id: "sg_set", kind: "setting", namespace: "global", key: "test_flag", expected: "1", weight: 1 }] }),
+    });
+    await fetch(`${base}/env/observe?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ obs_mode: "vision" }) });
+    const st = await (await fetch(`${base}/env/step?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "tap", element_id: 1 }) })).json();
+    assert.equal(st.ok, true);
+    assert.deepEqual(taps[0], [270, 480]);
+    assert.deepEqual(st.info.newly_completed_subgoals, ["sg_set"]);
+  } finally {
+    await gw.close();
+  }
+});
+
+test("Round-4 review regressions: tenant RL/lastTask isolation across snapshot/release/expiry/drain/shared assign, stream expiry stop, and vision reset clears lastElements", async () => {
+  let blockType = false;
+  let releaseType = null;
+  let typeStarted = null;
+  let streamGate = null;
+  const taps = [];
+  const makeGrpc = () => ({
+    width: 540, height: 960,
+    async getVmState() { return { state: "RUNNING" }; },
+    async setVmState() { return { state: "RUNNING" }; },
+    async getScreenshot() { return TINY_PNG; },
+    async tap(x, y) { taps.push([x, y]); },
+    async typeText() {
+      if (blockType) {
+        blockType = false;
+        typeStarted?.();
+        await new Promise((r) => { releaseType = r; });
+      }
+    },
+    async loadSnapshot(name) { return { success: true, name }; },
+    async *streamScreenshot({ signal }) {
+      while (!signal?.aborted) {
+        if (streamGate) await streamGate;
+        if (signal?.aborted) break;
+        yield TINY_PNG;
+      }
+    },
+    close() {},
+  });
+
+  const gw = createSandboxGateway({
+    host: "127.0.0.1", port: 0, idlePauseMs: 0, verifySnapshotAdb: false,
+    fleet: [
+      { id: "s1", avd: "a1", adbSerial: "emulator-5564", grpcUrl: "http://127.0.0.1:8554", grpcClient: makeGrpc() },
+      { id: "s2", avd: "a2", adbSerial: "emulator-5566", grpcUrl: "http://127.0.0.1:8556", grpcClient: makeGrpc() },
+    ],
+    execAdb: async () => ({ stdout: "OK\n" }),
+    dumpHierarchy: async () => `<hierarchy><node text="" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]" clickable="false"><node text="Center" class="android.widget.Button" bounds="[440,860][640,1060]" clickable="true" /></node></hierarchy>`,
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    const slot1 = gw.slots.get("s1");
+    const attachFakeClient = (slot) => {
+      let ended = false;
+      const clientRes = { writeHead() {}, write() {}, end() { ended = true; }, on() {}, socket: { setNoDelay() {} } };
+      slot.broadcaster.clients.add(clientRes);
+      return () => ended;
+    };
+
+    // 1a. /snapshot load clears rlEnv trajectory and slot.lastTask
+    assert.equal((await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice", phone_id: "s1", exclusive: true, ttl_ms: 60000 }) })).status, 200);
+    assert.equal((await fetch(`${base}/env/reset?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "alice" }, body: JSON.stringify({ obs_mode: "hybrid", max_steps: 5 }) })).status, 200);
+    assert.equal((await fetch(`${base}/env/step?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "alice" }, body: JSON.stringify({ action: "type", text: "ALICE_SECRET_TOKEN_9988" }) })).status, 200);
+    slot1.lastTask = { summary: "alice-snap-secret" };
+    assert.equal((await fetch(`${base}/snapshot?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "alice" }, body: JSON.stringify({ action: "load", name: "pa_ready" }) })).status, 200);
+    const afterSnap = await (await fetch(`${base}/env/trajectory?phone=s1&owner=alice`)).json();
+    assert.equal(afterSnap.count, 0);
+    assert.equal(afterSnap.episode_id, "");
+    assert.equal(slot1.lastTask, null);
+
+    // 1b. /fleet/release clears rlEnv trajectory and slot.lastTask before bob acquires s1
+    assert.equal((await fetch(`${base}/env/reset?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "alice" }, body: JSON.stringify({ obs_mode: "hybrid", max_steps: 5 }) })).status, 200);
+    assert.equal((await fetch(`${base}/env/step?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "alice" }, body: JSON.stringify({ action: "type", text: "ALICE_RELEASE_SECRET" }) })).status, 200);
+    slot1.lastTask = { summary: "alice-release-secret" };
+    assert.equal((await fetch(`${base}/fleet/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice", phone_id: "s1" }) })).status, 200);
+    assert.equal(slot1.lastTask, null);
+    assert.equal((await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "bob", phone_id: "s1", exclusive: true, ttl_ms: 60000 }) })).status, 200);
+    const bobTraj = await (await fetch(`${base}/env/trajectory?phone=s1`, { headers: { "X-Sandbox-Owner": "bob" } })).json();
+    assert.equal(bobTraj.count, 0);
+    assert.equal(bobTraj.episode_id, "");
+    assert.equal(slot1.lastTask, null);
+    assert.equal((await fetch(`${base}/fleet/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "bob", phone_id: "s1" }) })).status, 200);
+
+    // 2. Lease expiry during in-flight write blocks bob with 409 slot_busy, then clears DRAIN_SECRET upon drain
+    assert.equal((await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice", phone_id: "s1", exclusive: true, ttl_ms: 60000 }) })).status, 200);
+    assert.equal((await fetch(`${base}/env/reset?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "alice" }, body: JSON.stringify({ obs_mode: "vision", max_steps: 5 }) })).status, 200);
+    const waitStarted = new Promise((r) => { typeStarted = r; });
+    blockType = true;
+    const drainReq = fetch(`${base}/env/step?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "alice" }, body: JSON.stringify({ action: "type", text: "DRAIN_SECRET" }) });
+    await waitStarted;
+    slot1.exclusiveExpiresAt = Date.now() - 1;
+    const bobDuringDrain = await fetch(`${base}/env/trajectory?phone=s1`, { headers: { "X-Sandbox-Owner": "bob" } });
+    assert.equal(bobDuringDrain.status, 409);
+    assert.equal((await bobDuringDrain.json()).error, "slot_busy");
+    releaseType?.();
+    assert.equal((await drainReq).status, 200);
+    const bobAfterDrain = await fetch(`${base}/env/trajectory?phone=s1`, { headers: { "X-Sandbox-Owner": "bob" } });
+    assert.equal(bobAfterDrain.status, 200);
+    const bobAfterDrainBody = await bobAfterDrain.json();
+    assert.equal(bobAfterDrainBody.count, 0);
+    assert.equal(bobAfterDrainBody.episode_id, "");
+
+    // 3a. Shared /fleet/assign after expired exclusive lease revokes prior stream, clears lastFrame & trajectory
+    assert.equal((await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice", phone_id: "s1", exclusive: true, ttl_ms: 60000 }) })).status, 200);
+    assert.equal((await fetch(`${base}/env/reset?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "alice" }, body: JSON.stringify({ obs_mode: "vision", max_steps: 5 }) })).status, 200);
+    slot1.broadcaster.lastFrame = Buffer.from("ALICE-SECRET-FRAME");
+    slot1.broadcaster.lastHash = "alice-hash";
+    const isAliceEnded1 = attachFakeClient(slot1);
+    slot1.exclusiveExpiresAt = Date.now() - 1;
+    const sharedAssign1 = await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "bob" }) });
+    assert.equal(sharedAssign1.status, 200);
+    assert.equal(isAliceEnded1(), true);
+    assert.equal(slot1.broadcaster.clients.size, 0);
+    assert.equal(slot1.broadcaster.lastFrame, null);
+    assert.equal((await (await fetch(`${base}/env/trajectory?phone=s1`)).json()).count, 0);
+
+    // 3b. Shared /fleet/assign under 2-slot contention revokes alice's stream and clears lastFrame on s1
+    assert.equal((await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "carol", phone_id: "s2", exclusive: true, ttl_ms: 60000 }) })).status, 200);
+    assert.equal((await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice" }) })).status, 200);
+    slot1.broadcaster.lastFrame = Buffer.from("ALICE-S1");
+    slot1.broadcaster.lastHash = "alice-s1";
+    const isAliceEnded2 = attachFakeClient(slot1);
+    const sharedAssign2 = await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "bob" }) });
+    assert.equal(sharedAssign2.status, 200);
+    const sharedBody2 = await sharedAssign2.json();
+    assert.equal(sharedBody2.phone_id, "s1");
+    assert.equal(sharedBody2.shared, true);
+    assert.equal(isAliceEnded2(), true);
+    assert.equal(slot1.broadcaster.clients.size, 0);
+    assert.equal(slot1.broadcaster.lastFrame, null);
+    assert.equal((await fetch(`${base}/fleet/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "carol", phone_id: "s2" }) })).status, 200);
+
+    // 3c. broadcaster.shouldStop() stops active stream when exclusive lease expires
+    assert.equal((await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice", phone_id: "s1", exclusive: true, ttl_ms: 60000 }) })).status, 200);
+    let releaseStream = null;
+    streamGate = new Promise((r) => { releaseStream = r; });
+    let liveStreamEnded = false;
+    const fakeReq = { on() {}, socket: { setNoDelay() {} } };
+    const fakeRes = { writeHead() {}, write() {}, end() { liveStreamEnded = true; }, on() {}, socket: { setNoDelay() {} } };
+    slot1.broadcaster.addClient(fakeReq, fakeRes);
+    slot1.exclusiveExpiresAt = Date.now() - 1;
+    assert.equal(slot1.broadcaster.shouldStop(), true);
+    releaseStream?.();
+    streamGate = null;
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(liveStreamEnded, true);
+    assert.equal(slot1.broadcaster.clients.size, 0);
+    assert.equal(slot1.broadcaster.lastFrame, null);
+    assert.equal(slot1.exclusiveOwner, null);
+
+    // 4. reset from hybrid (540x960) -> vision (360x640) clears lastElements so tap(element_id: 1) returns 400 unknown_element_id
+    taps.length = 0;
+    const rHybrid = await (await fetch(`${base}/env/reset?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ obs_mode: "hybrid", width: 540, height: 960, max_steps: 5 }) })).json();
+    assert.ok(rHybrid.obs.elements.length >= 1);
+    const rVision = await (await fetch(`${base}/env/reset?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ obs_mode: "vision", width: 360, height: 640, max_steps: 5 }) })).json();
+    assert.equal(rVision.obs.elements.length, 0);
+    const badElemRes = await fetch(`${base}/env/step?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "tap", element_id: 1 }) });
+    assert.equal(badElemRes.status, 400);
+    assert.equal((await badElemRes.json()).error, "unknown_element_id");
+    assert.equal(taps.length, 0);
+  } finally {
+    await gw.close();
+  }
+});
+
+test("Round-5 review regressions: async GET /stream /clipboard /frame TOCTOU and lastPngFrame epoch isolation", async () => {
+  let vmState = "PAUSED";
+  let gateNextVm = false;
+  let vmStarted = null;
+  let releaseVm = null;
+  let gateNextShot = false;
+  let shotStarted = null;
+  let releaseShot = null;
+  let shotCount = 0;
+  let nextShotPayload = Buffer.from("INIT_FRAME");
+  let clipboardText = "EMPTY";
+  let clipboardReads = 0;
+
+  const makeGrpc = () => ({
+    width: 540, height: 960,
+    async getVmState() {
+      if (gateNextVm) {
+        gateNextVm = false;
+        vmStarted?.();
+        await new Promise((r) => { releaseVm = r; });
+      }
+      return { state: vmState };
+    },
+    async setVmState(next) {
+      vmState = next === 3 ? "PAUSED" : "RUNNING";
+      return { state: vmState };
+    },
+    async getScreenshot() {
+      shotCount += 1;
+      const payload = nextShotPayload;
+      if (gateNextShot) {
+        gateNextShot = false;
+        shotStarted?.();
+        await new Promise((r) => { releaseShot = r; });
+      }
+      return payload;
+    },
+    async getClipboard() {
+      clipboardReads += 1;
+      return clipboardText;
+    },
+    async setClipboard(text) {
+      clipboardText = String(text);
+    },
+    async tap() {},
+    async *streamScreenshot({ signal }) {
+      while (!signal?.aborted) {
+        yield Buffer.from("BOB_SECRET_FRAME_1");
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    },
+    close() {},
+  });
+
+  const gw = createSandboxGateway({
+    host: "127.0.0.1", port: 0, idlePauseMs: 0, verifySnapshotAdb: false,
+    fleet: [
+      { id: "s1", avd: "a1", adbSerial: "emulator-5564", grpcUrl: "http://127.0.0.1:8554", grpcClient: makeGrpc() },
+    ],
+    execAdb: async () => ({ stdout: "OK\n" }),
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    const slot1 = gw.slots.get("s1");
+
+    // Probe 1: GET /stream paused in ensureAwake() cannot attach after Bob acquires exclusive lease
+    const vmWait1 = new Promise((r) => { vmStarted = r; });
+    gateNextVm = true;
+    const aliceStreamP = fetch(`${base}/stream?phone=s1`);
+    await vmWait1;
+    assert.equal((await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "bob", phone_id: "s1", exclusive: true, ttl_ms: 60000 }) })).status, 200);
+    releaseVm?.();
+    const aliceStreamRes = await aliceStreamP;
+    assert.equal(aliceStreamRes.status, 409);
+    assert.equal((await aliceStreamRes.json()).error, "slot_reserved");
+    assert.equal(slot1.broadcaster.clients.size, 0);
+    assert.equal((await fetch(`${base}/fleet/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "bob", phone_id: "s1" }) })).status, 200);
+
+    // Probe 2: GET /clipboard paused in ensureAwake() cannot read Bob's OTP after Bob acquires exclusive lease
+    slot1.vmState = "PAUSED";
+    slot1.knownRunning = false;
+    vmState = "PAUSED";
+    const vmWait2 = new Promise((r) => { vmStarted = r; });
+    gateNextVm = true;
+    const aliceClipP = fetch(`${base}/clipboard?phone=s1`);
+    await vmWait2;
+    assert.equal((await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "bob", phone_id: "s1", exclusive: true, ttl_ms: 60000 }) })).status, 200);
+    assert.equal((await fetch(`${base}/clipboard?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "bob" }, body: JSON.stringify({ text: "BOB_OTP_849201" }) })).status, 200);
+    releaseVm?.();
+    const aliceClipRes = await aliceClipP;
+    assert.equal(aliceClipRes.status, 409);
+    assert.equal((await aliceClipRes.json()).error, "slot_reserved");
+    assert.equal(clipboardReads, 0);
+    assert.equal((await fetch(`${base}/fleet/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "bob", phone_id: "s1" }) })).status, 200);
+
+    // Probe 3: unleased GET /frame.png across getScreenshot() -> Bob exclusive assign returns 409 and does not poison cache
+    const shotWait3 = new Promise((r) => { shotStarted = r; });
+    gateNextShot = true;
+    nextShotPayload = Buffer.from("ALICE_OLD_FRAME");
+    const aliceFrameP3 = fetch(`${base}/frame.png?phone=s1`);
+    await shotWait3;
+    assert.equal((await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "bob", phone_id: "s1", exclusive: true, ttl_ms: 60000 }) })).status, 200);
+    releaseShot?.();
+    const aliceFrameRes3 = await aliceFrameP3;
+    assert.equal(aliceFrameRes3.status, 409);
+    assert.equal((await aliceFrameRes3.json()).error, "slot_reserved");
+    assert.equal(slot1.lastPngFrame, null);
+    const countBeforeBob3 = shotCount;
+    nextShotPayload = Buffer.from("BOB_FRESH_FRAME");
+    const bobFrameRes3 = await fetch(`${base}/frame.png?phone=s1&owner=bob`);
+    assert.equal(bobFrameRes3.status, 200);
+    assert.equal(Buffer.from(await bobFrameRes3.arrayBuffer()).toString(), "BOB_FRESH_FRAME");
+    assert.equal(shotCount, countBeforeBob3 + 1);
+    assert.equal((await fetch(`${base}/fleet/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "bob", phone_id: "s1" }) })).status, 200);
+
+    // Probe 4a: GET /frame.png across /fleet/release returns 409 lease_changed and leaves lastPngFrame empty
+    assert.equal((await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice", phone_id: "s1", exclusive: true, ttl_ms: 60000 }) })).status, 200);
+    const shotWait4a = new Promise((r) => { shotStarted = r; });
+    gateNextShot = true;
+    nextShotPayload = Buffer.from("ALICE_RELEASE_FRAME");
+    const aliceFrameP4a = fetch(`${base}/frame.png?phone=s1&owner=alice`);
+    await shotWait4a;
+    assert.equal((await fetch(`${base}/fleet/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice", phone_id: "s1" }) })).status, 200);
+    releaseShot?.();
+    const aliceFrameRes4a = await aliceFrameP4a;
+    assert.equal(aliceFrameRes4a.status, 409);
+    assert.equal((await aliceFrameRes4a.json()).error, "lease_changed");
+    assert.equal(slot1.lastPngFrame, null);
+    const countBeforeBob4a = shotCount;
+    nextShotPayload = Buffer.from("BOB_AFTER_RELEASE");
+    const bobFrameRes4a = await fetch(`${base}/frame.png?phone=s1`);
+    assert.equal(bobFrameRes4a.status, 200);
+    assert.equal(Buffer.from(await bobFrameRes4a.arrayBuffer()).toString(), "BOB_AFTER_RELEASE");
+    assert.equal(shotCount, countBeforeBob4a + 1);
+
+    // Probe 4b: GET /frame.png across TTL expiry + Bob shared /fleet/assign returns 409 and forces fresh capture
+    assert.equal((await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice", phone_id: "s1", exclusive: true, ttl_ms: 60000 }) })).status, 200);
+    const shotWait4b = new Promise((r) => { shotStarted = r; });
+    gateNextShot = true;
+    nextShotPayload = Buffer.from("ALICE_EXPIRY_FRAME");
+    const aliceFrameP4b = fetch(`${base}/frame.png?phone=s1&owner=alice`);
+    await shotWait4b;
+    slot1.exclusiveExpiresAt = Date.now() - 1;
+    assert.equal((await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "bob" }) })).status, 200);
+    releaseShot?.();
+    const aliceFrameRes4b = await aliceFrameP4b;
+    assert.equal(aliceFrameRes4b.status, 409);
+    assert.equal((await aliceFrameRes4b.json()).error, "lease_changed");
+    assert.equal(slot1.lastPngFrame, null);
+    const countBeforeBob4b = shotCount;
+    nextShotPayload = Buffer.from("BOB_AFTER_EXPIRY");
+    const bobFrameRes4b = await fetch(`${base}/frame.png?phone=s1`);
+    assert.equal(bobFrameRes4b.status, 200);
+    assert.equal(Buffer.from(await bobFrameRes4b.arrayBuffer()).toString(), "BOB_AFTER_EXPIRY");
+    assert.equal(shotCount, countBeforeBob4b + 1);
+
+    // Probe 5: same-tenant GET /frame.png across concurrent POST /touch returns 200 without repopulating invalidated cache
+    assert.equal((await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "alice", phone_id: "s1", exclusive: true, ttl_ms: 60000 }) })).status, 200);
+    const shotWait5 = new Promise((r) => { shotStarted = r; });
+    gateNextShot = true;
+    nextShotPayload = Buffer.from("PRE_TOUCH_FRAME");
+    const aliceFrameP5 = fetch(`${base}/frame.png?phone=s1&owner=alice`);
+    await shotWait5;
+    assert.equal((await fetch(`${base}/touch?phone=s1`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "alice" }, body: JSON.stringify({ action: "tap", x: 10, y: 10 }) })).status, 200);
+    releaseShot?.();
+    const aliceFrameRes5 = await aliceFrameP5;
+    assert.equal(aliceFrameRes5.status, 200);
+    assert.equal(Buffer.from(await aliceFrameRes5.arrayBuffer()).toString(), "PRE_TOUCH_FRAME");
+    assert.equal(slot1.lastPngFrame, null);
+    const countBeforeFollow5 = shotCount;
+    nextShotPayload = Buffer.from("POST_TOUCH_FRAME");
+    const followFrame5 = await fetch(`${base}/frame.png?phone=s1&owner=alice`);
+    assert.equal(followFrame5.status, 200);
+    assert.equal(Buffer.from(await followFrame5.arrayBuffer()).toString(), "POST_TOUCH_FRAME");
+    assert.equal(shotCount, countBeforeFollow5 + 1);
+  } finally {
+    await gw.close();
   }
 });

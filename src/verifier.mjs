@@ -7,7 +7,12 @@
 // 3. Mandatory `escalate_l2` when AB/BA order-swap disagrees or rollouts conflict.
 // 4. Mandatory `calibration_locked` when a honeypot calibration failure trips.
 
-import { MobileSandboxVerifyVerdict, mobile_sandbox_decide_verification } from "./generated/cairn_verified.ts";
+import {
+  MobileSandboxRlStepOutcome,
+  MobileSandboxVerifyVerdict,
+  mobile_sandbox_decide_verification,
+  mobile_sandbox_rl_episode_step,
+} from "./generated/cairn_verified.ts";
 
 export const VERDICT_NAMES = Object.freeze({
   pass: "pass",
@@ -390,5 +395,19 @@ export function runKernelInvariantChecks() {
     const ok = out.verdict === c.expectVerdict && out.score === c.expectScore;
     return { name: c.name, ok, expected: `${c.expectVerdict}:${c.expectScore}`, actual: `${out.verdict}:${out.score}` };
   });
+  const rlCases = [
+    { name: "rl_success_grants_reward", req: { step: 3, max_steps: 10, crash_detected: false, anr_detected: false, stale_steps: 0, max_stale_steps: 4, agent_done: true, need_human: false, l0_terminal_ok: true }, outcome: MobileSandboxRlStepOutcome.TerminatedSuccess, done: true, truncated: false, reward: true },
+    { name: "rl_spoofed_done_denied_reward", req: { step: 3, max_steps: 10, crash_detected: false, anr_detected: false, stale_steps: 0, max_stale_steps: 4, agent_done: true, need_human: false, l0_terminal_ok: false }, outcome: MobileSandboxRlStepOutcome.TerminatedFail, done: true, truncated: false, reward: false },
+    { name: "rl_crash_terminates_no_reward", req: { step: 2, max_steps: 10, crash_detected: true, anr_detected: false, stale_steps: 0, max_stale_steps: 4, agent_done: true, need_human: false, l0_terminal_ok: true }, outcome: MobileSandboxRlStepOutcome.TerminatedCrash, done: true, truncated: false, reward: false },
+    { name: "rl_need_human_halts_first", req: { step: 1, max_steps: 10, crash_detected: true, anr_detected: true, stale_steps: 9, max_stale_steps: 2, agent_done: true, need_human: true, l0_terminal_ok: true }, outcome: MobileSandboxRlStepOutcome.TerminatedNeedHuman, done: true, truncated: false, reward: false },
+    { name: "rl_budget_truncates", req: { step: 10, max_steps: 10, crash_detected: false, anr_detected: false, stale_steps: 0, max_stale_steps: 4, agent_done: false, need_human: false, l0_terminal_ok: false }, outcome: MobileSandboxRlStepOutcome.TruncatedBudget, done: true, truncated: true, reward: false },
+    { name: "rl_over_budget_done_denied_reward", req: { step: 11, max_steps: 10, crash_detected: false, anr_detected: false, stale_steps: 0, max_stale_steps: 4, agent_done: true, need_human: false, l0_terminal_ok: true }, outcome: MobileSandboxRlStepOutcome.TruncatedBudget, done: true, truncated: true, reward: false },
+    { name: "rl_stale_truncates", req: { step: 4, max_steps: 10, crash_detected: false, anr_detected: false, stale_steps: 4, max_stale_steps: 4, agent_done: false, need_human: false, l0_terminal_ok: false }, outcome: MobileSandboxRlStepOutcome.TruncatedStale, done: true, truncated: true, reward: false },
+  ];
+  for (const rc of rlCases) {
+    const out = mobile_sandbox_rl_episode_step(rc.req);
+    const ok = out.outcome === rc.outcome && out.done === rc.done && out.truncated === rc.truncated && out.allow_terminal_reward === rc.reward;
+    results.push({ name: rc.name, ok, expected: `${rc.outcome}:${rc.done}:${rc.truncated}:${rc.reward}`, actual: `${out.outcome}:${out.done}:${out.truncated}:${out.allow_terminal_reward}` });
+  }
   return { ok: results.every((r) => r.ok), passed: results.filter((r) => r.ok).length, total: results.length, results };
 }

@@ -112,6 +112,9 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
   else
     ARGS+=(-no-snapshot-load)
   fi
+  if [[ "${MOBILE_SANDBOX_NO_SNAPSHOT_SAVE:-0}" == "1" ]]; then
+    ARGS+=(-no-snapshot-save)
+  fi
 else
   export ANDROID_I_WANT_MY_TCG=yes
   ARGS+=(-accel off -no-snapshot-load -no-snapshot-save -qemu -accel tcg,thread=multi -tb-size 512)

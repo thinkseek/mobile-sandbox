@@ -20,6 +20,112 @@ import {
 
 export const DEFAULT_VLM_URL = "http://127.0.0.1:18080/v1/chat/completions";
 export const DEFAULT_VLM_MODEL = "gpt-6-sol";
+export const DEFAULT_KV_CACHE_MAX_TURNS = 24;
+const SUPER_RELAY_HOST = "super-relay.byted.org";
+const TRUTHY_RE = /^(1|true|on|yes)$/i;
+
+function isSuperRelayUrl(url) {
+  try {
+    return new URL(String(url)).hostname.toLowerCase() === SUPER_RELAY_HOST;
+  } catch {
+    return false;
+  }
+}
+
+export function kvCacheEnabled(explicit) {
+  if (typeof explicit === "boolean") return explicit;
+  if (explicit !== undefined && explicit !== null && String(explicit).trim() !== "") {
+    return TRUTHY_RE.test(String(explicit).trim());
+  }
+  return TRUTHY_RE.test(String(process.env.MOBILE_SANDBOX_KV_CACHE || "").trim());
+}
+
+function createKvCacheFetch(baseFetch, { cacheState, maxTurns = DEFAULT_KV_CACHE_MAX_TURNS }) {
+  return async (url, opts) => {
+    const isJsonPost = opts?.method === "POST" && typeof opts?.body === "string";
+    if (!isJsonPost) return baseFetch(url, opts);
+    let parsed;
+    try { parsed = JSON.parse(opts.body); } catch { return baseFetch(url, opts); }
+    if (
+      !parsed || typeof parsed !== "object" || Array.isArray(parsed)
+      || !Array.isArray(parsed.messages) || parsed.messages.length !== 2
+      || parsed.messages[0]?.role !== "system"
+      || parsed.messages[1]?.role !== "user"
+    ) {
+      return baseFetch(url, opts);
+    }
+    const sysContent = parsed.messages[0].content;
+    if (cacheState.systemContent === null) {
+      cacheState.systemContent = sysContent;
+    } else if (sysContent !== cacheState.systemContent || cacheState.history.length >= maxTurns * 2) {
+      cacheState.history = [];
+      cacheState.systemContent = sysContent;
+      cacheState.windowStep = 0;
+      cacheState.sessionId = crypto.randomUUID();
+    }
+    const nextUserMsg = parsed.messages[1];
+    parsed.messages = [
+      { role: "system", content: cacheState.systemContent },
+      ...cacheState.history,
+      nextUserMsg,
+    ];
+    let nextHeaders = opts.headers;
+    if (isSuperRelayUrl(url)) {
+      const hdrs = new Headers(opts?.headers || {});
+      hdrs.set("x-session-id", cacheState.sessionId);
+      nextHeaders = Object.fromEntries(hdrs.entries());
+      const curMeta = parsed.metadata && typeof parsed.metadata === "object" && !Array.isArray(parsed.metadata)
+        ? parsed.metadata
+        : {};
+      parsed.metadata = { ...curMeta, user_id: cacheState.sessionId };
+    }
+    const res = await baseFetch(url, { ...opts, headers: nextHeaders, body: JSON.stringify(parsed) });
+    if (!res?.ok) return res;
+    const raw = await res.text();
+    let respJson = null;
+    try { respJson = JSON.parse(raw); } catch {}
+    const content = respJson?.choices?.[0]?.message?.content;
+    const assistantText = typeof content === "string"
+      ? content
+      : Array.isArray(content) ? content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("\n") : "";
+    if (assistantText) {
+      const pt = Number(respJson?.usage?.prompt_tokens || 0);
+      const rawCt = Number(respJson?.usage?.prompt_tokens_details?.cached_tokens ?? respJson?.usage?.cached_tokens ?? 0);
+      const ct = Number.isFinite(pt) && pt > 0 && Number.isFinite(rawCt) && rawCt > 0 ? Math.min(pt, rawCt) : 0;
+      cacheState.lastTurn = { userMsg: nextUserMsg, assistantText, pt: Number.isFinite(pt) && pt > 0 ? pt : 0, ct, windowStep: cacheState.windowStep + 1 };
+      cacheState.pendingCommit = true;
+    }
+    return {
+      ok: res.ok,
+      status: res.status,
+      headers: res.headers,
+      body: null,
+      async text() { return raw; },
+      async json() { return JSON.parse(raw); },
+    };
+  };
+}
+
+function commitKvTurn(cacheState) {
+  if (!cacheState?.pendingCommit || !cacheState.lastTurn) return;
+  const { userMsg, assistantText, pt, ct, windowStep } = cacheState.lastTurn;
+  cacheState.history.push(userMsg, { role: "assistant", content: assistantText });
+  cacheState.windowStep = windowStep;
+  cacheState.promptTokens += pt;
+  cacheState.cachedTokens += ct;
+  if (windowStep >= 2) {
+    cacheState.warmPromptTokens += pt;
+    cacheState.warmCachedTokens += ct;
+  }
+  cacheState.lastTurn = null;
+  cacheState.pendingCommit = false;
+}
+
+function discardKvTurn(cacheState) {
+  if (!cacheState) return;
+  cacheState.lastTurn = null;
+  cacheState.pendingCommit = false;
+}
 export const ALLOWED_ACTIONS = new Set([
   "tap", "long_press", "swipe", "type", "clear_text", "key", "open_app", "open_url", "wait", "done", "need_human",
 ]);
@@ -333,8 +439,12 @@ async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReas
     }
     const parsed = JSON.parse(raw);
     const content = parsed?.choices?.[0]?.message?.content;
+    const pt = Number(parsed?.usage?.prompt_tokens || 0);
+    const rawCt = Number(parsed?.usage?.prompt_tokens_details?.cached_tokens ?? parsed?.usage?.cached_tokens ?? 0);
+    const ct = Number.isFinite(pt) && pt > 0 && Number.isFinite(rawCt) && rawCt > 0 ? Math.min(pt, rawCt) : 0;
     const usage = {
-      prompt_tokens: Number(parsed?.usage?.prompt_tokens || 0),
+      prompt_tokens: Number.isFinite(pt) && pt > 0 ? pt : 0,
+      cached_tokens: ct,
       completion_tokens: Number(parsed?.usage?.completion_tokens || 0),
     };
     if (typeof content === "string") return { text: content, usage };
@@ -554,6 +664,7 @@ export async function runVisionTask({
   vlmToken = "", onStep = null, width = grpc?.width || 540, height = grpc?.height || 960,
   vlmWidth = Math.min(width, Number(process.env.MOBILE_SANDBOX_VLM_WIDTH || process.env.PA_PHONE_VLM_WIDTH || 360)),
   vlmHeight = Math.min(height, Number(process.env.MOBILE_SANDBOX_VLM_HEIGHT || process.env.PA_PHONE_VLM_HEIGHT || 640)),
+  kvCache = kvCacheEnabled(), kvCacheMaxTurns = DEFAULT_KV_CACHE_MAX_TURNS, kvCacheState = null,
   settleMs = 500, timeoutMs = 0, deadlineMs = 0, coordinateGrid = true, installedPackages = null, fetchImpl = fetch, execAdb = runAdb, dumpHierarchy = dumpAndroidHierarchy,
   archiveDir = String(process.env.MOBILE_SANDBOX_ARCHIVE_DIR || process.env.PA_PHONE_ARCHIVE_DIR || "").trim(),
   archiveFileName = "agent-trace.jsonl",
@@ -573,9 +684,18 @@ export async function runVisionTask({
   const token = tokenLoader(vlmToken);
   const scaleX = width / vlmWidth, scaleY = height / vlmHeight;
   const systemPrompt = systemPromptBuilder(vlmWidth, vlmHeight, hybrid);
+  const useKvCache = kvCacheEnabled(kvCache);
+  const activeCache = useKvCache
+    ? (kvCacheState || {
+        sessionId: crypto.randomUUID(), systemContent: null, history: [],
+        windowStep: 0, promptTokens: 0, cachedTokens: 0, warmPromptTokens: 0, warmCachedTokens: 0,
+        lastTurn: null, pendingCommit: false,
+      })
+    : null;
+  const activeFetch = useKvCache ? createKvCacheFetch(fetchImpl, { cacheState: activeCache, maxTurns: kvCacheMaxTurns }) : fetchImpl;
   const steps = [];
   const taskT0 = Date.now();
-  let totalCaptureMs = 0, totalVlmMs = 0, totalExecMs = 0, totalSettleMs = 0, totalPromptTokens = 0, totalCompletionTokens = 0;
+  let totalCaptureMs = 0, totalVlmMs = 0, totalExecMs = 0, totalSettleMs = 0, totalPromptTokens = 0, totalCachedTokens = 0, totalCompletionTokens = 0;
   let status = "max_steps", summary = maxStepsSummary, needsHumanReason = "", lastPng = Buffer.alloc(0);
   let hierarchyEnabled = hybrid;
   let effectivePerception = hybrid ? "hybrid" : "vision";
@@ -599,10 +719,24 @@ export async function runVisionTask({
       break;
     }
     const t0 = Date.now();
-    let [png, hierarchy] = await Promise.all([
-      grpc.getScreenshot({ width: vlmWidth, height: vlmHeight }),
-      hierarchyEnabled ? dumpHierarchy({ adbBin, serial: effectiveSerial, execAdb }) : Promise.resolve(""),
-    ]);
+    const pendingDumps = new Set();
+    const dumpTask = hierarchyEnabled
+      ? Promise.resolve().then(() => dumpHierarchy({ adbBin, serial: effectiveSerial, execAdb }))
+      : Promise.resolve("");
+    if (hierarchyEnabled) {
+      pendingDumps.add(dumpTask);
+      dumpTask.finally(() => pendingDumps.delete(dumpTask));
+    }
+    let png, hierarchy;
+    try {
+      [png, hierarchy] = await Promise.all([
+        grpc.getScreenshot({ width: vlmWidth, height: vlmHeight }),
+        dumpTask,
+      ]);
+    } catch (err) {
+      while (pendingDumps.size > 0) await Promise.allSettled([...pendingDumps]);
+      throw err;
+    }
     // If an Activity transition is still mid-render (solid blank screen), wait briefly before spending a VLM turn.
     if (settleMs > 0 && isBlankTransitionFrame(png)) {
       const blankLimit = Math.min(4500, effectiveDeadline > 0 ? Math.max(0, effectiveDeadline - Date.now() - 2000) : 4500);
@@ -678,17 +812,25 @@ export async function runVisionTask({
     const vlmBudgetMs = effectiveDeadline > 0 ? Math.max(1000, Math.min(30000, effectiveDeadline - tv0)) : 30000;
     const vlmResp = await callVlm({
       vlmUrl, vlmModel, vlmToken: token, vlmMaxTokens, vlmReasoningEffort,
-      timeoutMs: vlmBudgetMs, deadlineMs: effectiveDeadline, systemPrompt, userText, pngBuf: vlmPng, fetchImpl,
+      timeoutMs: vlmBudgetMs, deadlineMs: effectiveDeadline, systemPrompt, userText, pngBuf: vlmPng, fetchImpl: activeFetch,
     });
     const vlmMs = Date.now() - tv0;
     totalVlmMs += vlmMs;
-    totalPromptTokens += vlmResp.usage.prompt_tokens;
-    totalCompletionTokens += vlmResp.usage.completion_tokens;
 
-    const rawAct = parseAgentAction(vlmResp.text, {
-      width: vlmWidth, height: vlmHeight, elements, step: stepNum, maxSteps: limit,
-      defaultLabels, humanTakeoverReason,
-    });
+    let rawAct;
+    try {
+      rawAct = parseAgentAction(vlmResp.text, {
+        width: vlmWidth, height: vlmHeight, elements, step: stepNum, maxSteps: limit,
+        defaultLabels, humanTakeoverReason,
+      });
+    } catch (parseErr) {
+      discardKvTurn(activeCache);
+      throw parseErr;
+    }
+    commitKvTurn(activeCache);
+    totalPromptTokens += vlmResp.usage.prompt_tokens;
+    totalCachedTokens += vlmResp.usage.cached_tokens || 0;
+    totalCompletionTokens += vlmResp.usage.completion_tokens;
     if (rawAct.memory) scratchpad = rawAct.memory;
     const act = {
       ...rawAct,
@@ -780,7 +922,16 @@ export async function runVisionTask({
     ...(scratchpad ? { scratchpad } : {}),
     timing: {
       total_ms: Date.now() - taskT0, capture_ms: totalCaptureMs, vlm_ms: totalVlmMs, exec_ms: totalExecMs, settle_ms: totalSettleMs,
-      vlm_resolution: `${vlmWidth}x${vlmHeight}`, prompt_tokens: totalPromptTokens, completion_tokens: totalCompletionTokens,
+      vlm_resolution: `${vlmWidth}x${vlmHeight}`,
+      prompt_tokens: totalPromptTokens,
+      cached_tokens: activeCache ? activeCache.cachedTokens : totalCachedTokens,
+      cache_hit_rate: activeCache
+        ? (activeCache.promptTokens > 0 ? Number((activeCache.cachedTokens / activeCache.promptTokens).toFixed(4)) : 0)
+        : (totalPromptTokens > 0 ? Number((totalCachedTokens / totalPromptTokens).toFixed(4)) : 0),
+      warm_cache_hit_rate: activeCache && activeCache.warmPromptTokens > 0
+        ? Number((activeCache.warmCachedTokens / activeCache.warmPromptTokens).toFixed(4))
+        : 0,
+      completion_tokens: totalCompletionTokens,
     },
     final_screenshot_b64: finalPng.length ? finalPng.toString("base64") : "",
   };
@@ -810,6 +961,14 @@ export async function runVerifiedLoop({
   const cleanMaxNoProgress = clampLoopLimit(maxNoProgress, 2);
   const cleanTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Math.trunc(Number(timeoutMs)) : 0;
   const deadlineMs = cleanTimeoutMs > 0 ? Date.now() + cleanTimeoutMs : 0;
+  const useKvCache = kvCacheEnabled(runOpts.kvCache);
+  const sharedKvState = useKvCache
+    ? (runOpts.kvCacheState || {
+        sessionId: crypto.randomUUID(), systemContent: null, history: [],
+        windowStep: 0, promptTokens: 0, cachedTokens: 0, warmPromptTokens: 0, warmCachedTokens: 0,
+        lastTurn: null, pendingCommit: false,
+      })
+    : null;
   const attempts = [];
   let feedback = "";
   let consecutiveNoProgress = 0;
@@ -826,15 +985,29 @@ export async function runVerifiedLoop({
     let result;
     try {
       const attemptOnStep = onStep ? (rec) => onStep({ ...rec, attempt }) : null;
-      result = await runVisionTask({ ...runOpts, goal: cleanGoal, feedback, deadlineMs, onStep: attemptOnStep });
+      result = await runVisionTask({
+        ...runOpts,
+        goal: cleanGoal,
+        feedback,
+        deadlineMs,
+        onStep: attemptOnStep,
+        kvCache: useKvCache,
+        ...(sharedKvState ? { kvCacheState: sharedKvState } : {}),
+      });
     } catch (err) {
+      discardKvTurn(sharedKvState);
       result = {
         ok: false,
         status: "error",
         summary: sanitizeExecError(err, "device action failed"),
         needs_human_reason: "",
         steps: [],
-        timing: { total_ms: Date.now() - tAttempt },
+        timing: {
+          total_ms: Date.now() - tAttempt,
+          cached_tokens: sharedKvState ? sharedKvState.cachedTokens : 0,
+          cache_hit_rate: sharedKvState && sharedKvState.promptTokens > 0 ? Number((sharedKvState.cachedTokens / sharedKvState.promptTokens).toFixed(4)) : 0,
+          warm_cache_hit_rate: sharedKvState && sharedKvState.warmPromptTokens > 0 ? Number((sharedKvState.warmCachedTokens / sharedKvState.warmPromptTokens).toFixed(4)) : 0,
+        },
         final_screenshot_b64: "",
       };
     }

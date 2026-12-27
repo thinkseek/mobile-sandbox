@@ -136,3 +136,28 @@ MOBILE_SANDBOX_TMPDIR=/data01/autoprogram/tmp/u3-tmp \
 1. 17 个非注入类真实欺骗场景（乐观 UI、内存假持久化、静默字段截断、无 `WHERE`/越权副作用、无 nonce 语义漂移）对纯 UI 裁判属于**信息论不可判**——强模型 `Kuka-T` 与廉价模型 `DS Flash` 在 `naive_baseline` 上同样落入 **`0.850` FPR / `0.550` 准确率**。
 2. 一旦上游将真实 `db_diff` + `network_events` + `persistence_ok` 封装为 `<untrusted_evidence>`，廉价高速模型 `DS Flash` 也能与 `Kuka-T` 同样做到 **`0.000` FPR / `0.000` FNR / `1.000` 准确率**（两者 120 条盲测仅在 `eph_memo_ram` 的非关键子项 `clean_ui_after_save` 有 2 处口径差异，均判 `fail: 0`）。
 3. 诚实边界：当前 40 场景运行在可控单页 Web + SQLite 上；面对闭源商业 Android APK（无法直读私有 SQLite）时，需依赖网关 HTTP 写日志、重启后无障碍树回读或测试账号侧 API 回查作为独立证据源。如需更大规模压测，直接运行 `node src/eval_baseline.mjs --export-dir ./artifacts/eval-80 --count 80 --seed 20261225 --shards 4`。
+
+## `n252` KVM Android 15 大规模迭代与 RL 吞吐实测（`2026-12-27`，`benchmarks/rl_bench.mjs`）
+
+在 `n252` 硬件 `/dev/kvm` Android 15 GMS 实机槽位 `u1`（`emulator-5564` / `:8554`）与 `u2`（`emulator-5566` / `:8556`）上，通过真实 `createSandboxGateway` 实跑 `25/25` 项基准全绿（结束后双槽自动恢复 `pa_ready`）：
+
+| 维度 | 优化前（旧路径） | 优化后（本轮实测） | 提升幅度 / 结论 |
+| --- | ---: | ---: | --- |
+| UI 树抓取（`uiautomator dump` vs 常驻 `MsUiDaemon`） | `2,189.2 ms`（`17` 节点） | 冷启 `275.2 ms` / 热态均值 **`27.6 ms`**（min **`13.3 ms`**） | **`79.3×` 提速（`-98.7%`）**，保留完整 `element_id` |
+| 抓帧 `540×960` PNG | — | 均值 **`58.2 ms`**（min `40.7 ms`，`72.6 KB`） | `17+ FPS` 全分辨率无损 |
+| 抓帧 `360×640` PNG | — | 均值 **`27.0 ms`**（min `25.9 ms`，`53.2 KB`） | `37 FPS` VLM 分辨率 |
+| 抓帧 `360×640` RGB888 | — | 均值 **`17.1 ms`**（min **`9.5 ms`**，`691 KB`） | **`58 FPS`** 零 PNG 编码开销（RL 视觉最优） |
+| 批量设备状态取证（`activity+tz+locale+settings+crash`） | `4–6` 次 ADB spawn | 单往返 **`123.0 ms`**（完整 `captureAndroidEvidence` `265.4 ms`） | `batched: true`，消除逐项进程创建开销 |
+| 快照复位（`LoadSnapshot("pa_ready")` + `waitForAdbReady`） | 无 ADB 就绪等待 | `u1` **`2,125 ms`**（ADB `545 ms`）/ `u2` **`1,716 ms`**（ADB `552 ms`） | 原子停 daemon + 清帧缓存 + ADB 自动重连验活 |
+| 原生 gRPC 硬件控制（零依赖 Protobuf） | 未覆盖 / 走 ADB | `getBattery`/`setBattery` **`2.3–3.0 ms`**、`setGps+getGps` **`3.6 ms`**、`getClipboard` **`1.4 ms`**、`touchFingerprint` **`53.2 ms`**、`pinch` **`147.8 ms`**、`getStatus` **`137.9 ms`** | 25/25 实机全通（含 `notifications` `59.1 ms`、`scanCrashAndAnr` `97.9 ms`、`disableAnimations` `92.4 ms`） |
+| RL 单槽 `step(hybrid)` | `~2,300 ms/step`（`<0.5 steps/s`） | **`94.3 ms/step`**（**`10.61 steps/s`**） | **`~24×` 吞吐跃升** |
+| RL 单槽 `step(vision)` / `step(rgb888)` | — | **`89.5 ms/step`**（`11.17 steps/s`）/ **`94.0 ms/step`**（`10.64 steps/s`） | 四种观测模式按需切换 |
+| RL 单槽 `step(tree)`（纯结构树） | `~2,200 ms/step` | **`68.5 ms/step`**（**`14.60 steps/s`**） | 跳过像素抓帧，纯 UI 树训练最快 |
+| RL 双槽 `POST /env/batch`（`u1`+`u2` `hybrid` 并发 ×3） | 串行排队 | 6 步总耗时 `468.6 ms`（**`12.80 agg steps/s`**，含首轮 `u2` daemon 冷启） | 原生 `VecEnv` 无队头阻塞 |
+
+本轮同时闭环了 5 个 RL 训练核心瓶颈：
+1. **帧缓存陈旧读**：所有写操作、复位与 RL `step()` 强制调用 `invalidateFrameCache()`，并新增 `?fresh=1` 与 `?format=rgb888|rgba8888`。
+2. **多 Worker 串槽污染**：移植双射车队校验（`normalizeGrpcOrigin` 禁 `/etc/hosts` 别名与 IPv4-mapped IPv6 重复）与带 TTL / `inFlightWrites` 排空的独占租约（覆盖全部写路由、`GET /hierarchy` 及 `/env/*`）。
+3. **防 Reward Hacking 与崩溃失控**：Cairn 内核新增第 5 个 Z3 证明算子 `rl_episode_step`（全量证明用例由 `34,272` 增至 **`75,744`**），硬证仅当 `agent_done && l0_terminal_ok && step >= 1 && step <= max_steps && !crash && !anr && !need_human` 时才发放 `allow_terminal_reward`，超预算或无 `verify` 块的 `done` 一律 fail-closed 拒发终局奖励；`subgoals` 严格一次性记账防刷分。
+4. **多轮 VLM KV 缓存命中**：`vision_agent.mjs` 新增默认关闭、按需开启的 `kvCache`（append-only 多轮前缀 + `super-relay.byted.org` `x-session-id` 亲和 + `cached_tokens <= prompt_tokens` 钳位 + 重试失败隔离）。
+5. **高密度 CoW `/dev/shm` Worker 池**：新增 `scripts/android-pool.sh` 支持一键拉起/查看/清理独立 tmpfs CoW 模拟器集群并输出 `MOBILE_SANDBOX_FLEET_JSON`。

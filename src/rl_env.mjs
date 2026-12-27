@@ -1,0 +1,717 @@
+// First-class Gymnasium-style RL Environment & Vectorized VecEnv Manager (Zero-Dep Node 22 ESM).
+// Provides deterministic reset/step/observe/batch APIs, fast obs modes (hybrid | vision | rgb888 | tree),
+// Cairn Z3-verified action safety & termination, one-shot subgoal shaping, crash/ANR scanning,
+// lossless JSONL trajectory export, and rolling throughput stats.
+
+import crypto from "node:crypto";
+import { clampCoord, mapKeyName, sleep } from "./grpc_client.mjs";
+import {
+  applyPersona,
+  clearLogcat,
+  getForegroundActivity,
+  scanCrashAndAnr,
+  setAnimationScales,
+  waitForAdbReady,
+} from "./driver_android.mjs";
+import { frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
+import { launchAndroidPackage, posixSingleQuote, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
+import { captureAndroidEvidence } from "./evidence_collector.mjs";
+import { verifyTask } from "./verifier.mjs";
+import {
+  MobileSandboxActionGuardVerdict,
+  MobileSandboxAgentActionKind,
+  MobileSandboxRlStepOutcome,
+  MobileSandboxVmEvent,
+  MobileSandboxVmState,
+  mobile_sandbox_guard_action,
+  mobile_sandbox_rl_episode_step,
+} from "./generated/cairn_verified.ts";
+
+export const RL_OUTCOME_NAMES = Object.freeze({
+  [MobileSandboxRlStepOutcome.Continue]: "continue",
+  [MobileSandboxRlStepOutcome.TerminatedSuccess]: "terminated_success",
+  [MobileSandboxRlStepOutcome.TerminatedCrash]: "terminated_crash",
+  [MobileSandboxRlStepOutcome.TerminatedNeedHuman]: "terminated_need_human",
+  [MobileSandboxRlStepOutcome.TruncatedBudget]: "truncated_budget",
+  [MobileSandboxRlStepOutcome.TruncatedStale]: "truncated_stale",
+  [MobileSandboxRlStepOutcome.TerminatedFail]: "terminated_fail",
+});
+
+const ACTION_KIND_MAP = Object.freeze({
+  tap: MobileSandboxAgentActionKind.Tap,
+  double_tap: MobileSandboxAgentActionKind.Tap,
+  long_press: MobileSandboxAgentActionKind.Tap,
+  swipe: MobileSandboxAgentActionKind.Swipe,
+  drag: MobileSandboxAgentActionKind.Swipe,
+  pinch: MobileSandboxAgentActionKind.Swipe,
+  type: MobileSandboxAgentActionKind.TypeText,
+  clear_text: MobileSandboxAgentActionKind.TypeText,
+  clipboard_set: MobileSandboxAgentActionKind.TypeText,
+  key: MobileSandboxAgentActionKind.Key,
+  back: MobileSandboxAgentActionKind.Key,
+  home: MobileSandboxAgentActionKind.Key,
+  recents: MobileSandboxAgentActionKind.Key,
+  open_app: MobileSandboxAgentActionKind.OpenApp,
+  open_url: MobileSandboxAgentActionKind.OpenUrl,
+  wait: MobileSandboxAgentActionKind.Wait,
+  done: MobileSandboxAgentActionKind.Done,
+  need_human: MobileSandboxAgentActionKind.NeedHuman,
+});
+
+const SNAPSHOT_NAME_RE = /^[a-zA-Z0-9_-]{1,40}$/;
+const OBS_MODES = new Set(["hybrid", "vision", "rgb888", "tree"]);
+const MAX_TRAJECTORY_STEPS = 500;
+
+export function normalizeRlAction(raw = {}, { width = 540, height = 960, elements = [] } = {}) {
+  const act = raw && typeof raw === "object" ? raw : {};
+  const action = String(act.action || act.type || "").trim().toLowerCase();
+  if (!Object.hasOwn(ACTION_KIND_MAP, action)) {
+    throw Object.assign(new Error(`unsupported RL action: ${action || "(empty)"}`), { status: 400, code: "invalid_action" });
+  }
+  const elemId = Number.isInteger(Number(act.element_id)) && Number(act.element_id) > 0 ? Number(act.element_id) : 0;
+  const matched = elemId ? elements.find((e) => e.id === elemId) : null;
+  if (elemId && !matched) {
+    throw Object.assign(new Error(`unknown element_id: ${elemId}`), { status: 400, code: "unknown_element_id" });
+  }
+  const hasCoords = act.x !== undefined && act.y !== undefined && Number.isFinite(Number(act.x)) && Number.isFinite(Number(act.y));
+  const x = clampCoord(matched ? matched.cx : (act.x ?? 0), width);
+  const y = clampCoord(matched ? matched.cy : (act.y ?? 0), height);
+  const x2 = clampCoord(act.x2 ?? x, width);
+  const y2 = clampCoord(act.y2 ?? y, height);
+  let key = mapKeyName(act.key);
+  if (action === "back") key = "GoBack";
+  else if (action === "home") key = "GoHome";
+  else if (action === "recents") key = "AppSwitch";
+  const pkg = act.package !== undefined ? validatePackageName(act.package) || "" : "";
+  const url = act.url !== undefined ? validateHttpUrl(act.url) || "" : "";
+  return {
+    action,
+    element_id: matched ? matched.id : 0,
+    x, y, x2, y2,
+    cx: clampCoord(act.cx ?? x, width),
+    cy: clampCoord(act.cy ?? y, height),
+    start_dist: Math.max(10, Number(act.start_dist) || 120),
+    end_dist: Math.max(10, Number(act.end_dist) || 260),
+    steps: Math.max(2, Math.min(24, Math.trunc(Number(act.steps) || 8))),
+    ms: Math.max(20, Math.min(5000, Math.trunc(Number(act.ms) || (action === "long_press" ? 750 : 250)))),
+    text: String(act.text ?? ""),
+    replace: Boolean(act.replace),
+    submit: Boolean(act.submit),
+    key,
+    package: pkg,
+    url,
+    focus_target: Boolean(matched) || (hasCoords && (Number(act.x) > 0 || Number(act.y) > 0)),
+    has_coords: hasCoords,
+    has_element_id: Boolean(matched),
+  };
+}
+
+function summarizeLatencies(samples = []) {
+  if (!samples.length) return { count: 0, mean_ms: 0, p50_ms: 0, p95_ms: 0 };
+  const sorted = [...samples].sort((a, b) => a - b);
+  const sum = sorted.reduce((acc, v) => acc + v, 0);
+  const p50 = sorted[Math.floor(sorted.length * 0.5)];
+  const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
+  return {
+    count: sorted.length,
+    mean_ms: Number((sum / sorted.length).toFixed(1)),
+    p50_ms: Number(p50.toFixed(1)),
+    p95_ms: Number(p95.toFixed(1)),
+  };
+}
+
+export class RlEnvironmentManager {
+  constructor({ adbBin, execAdb, dumpHierarchyForSlot, verifyConfigValidator = null } = {}) {
+    this.adbBin = adbBin;
+    this.execAdb = execAdb;
+    this.dumpHierarchyForSlot = dumpHierarchyForSlot;
+    this.verifyConfigValidator = verifyConfigValidator;
+    this.states = new Map();
+  }
+
+  _getState(slot) {
+    let st = this.states.get(slot.id);
+    if (!st) {
+      st = {
+        episodeId: "",
+        step: 0,
+        done: false,
+        opChain: Promise.resolve(),
+        maxSteps: 50,
+        maxStaleSteps: 0,
+        staleSteps: 0,
+        obsMode: "hybrid",
+        width: slot.width,
+        height: slot.height,
+        task: "",
+        verifyCfg: null,
+        subgoals: [],
+        completedSubgoals: new Set(),
+        detectCrashes: false,
+        lastFrameHash: "",
+        lastElements: [],
+        trajectory: [],
+        rewardConfig: { stepPenalty: -0.01, stalePenalty: -0.05, crashPenalty: -1.0, terminalReward: 1.0, subgoalScale: 0.25 },
+        totalResets: 0,
+        totalSteps: 0,
+        totalCrashes: 0,
+        resetMsSamples: [],
+        stepMsSamples: [],
+        obsMsSamples: [],
+      };
+      this.states.set(slot.id, st);
+    }
+    return st;
+  }
+
+  clearSlotState(slot) {
+    const st = this.states.get(slot?.id);
+    if (!st) return;
+    Object.assign(st, {
+      episodeId: "",
+      step: 0,
+      done: false,
+      maxSteps: 50,
+      maxStaleSteps: 0,
+      staleSteps: 0,
+      obsMode: "hybrid",
+      width: slot.width,
+      height: slot.height,
+      task: "",
+      verifyCfg: null,
+      subgoals: [],
+      completedSubgoals: new Set(),
+      detectCrashes: false,
+      lastFrameHash: "",
+      lastElements: [],
+      trajectory: [],
+      rewardConfig: { stepPenalty: -0.01, stalePenalty: -0.05, crashPenalty: -1.0, terminalReward: 1.0, subgoalScale: 0.25 },
+    });
+  }
+
+  _withSlotLock(slot, fn) {
+    const st = this._getState(slot);
+    const next = st.opChain.then(fn, fn);
+    st.opChain = next.catch(() => {});
+    return next;
+  }
+
+  async _captureObs(slot, st, { obsMode = st.obsMode, width = st.width, height = st.height, includeActivity = true, includeFrame = true } = {}) {
+    const mode = OBS_MODES.has(obsMode) ? obsMode : "hybrid";
+    const t0 = Date.now();
+    const wantFrame = includeFrame && mode !== "tree";
+    const wantTree = mode === "hybrid" || mode === "tree";
+    const wantRgb = mode === "rgb888";
+    let frameBuf = Buffer.alloc(0);
+    let actualFormat = wantRgb ? "rgb888" : "png";
+    let elements = [];
+    let xmlBytes = 0;
+    let activityInfo = { package: "", activity: "" };
+
+    const captureFrame = async () => {
+      if (!wantFrame) return Buffer.alloc(0);
+      if (wantRgb) {
+        try {
+          return await slot.grpcClient.getScreenshot({ width, height, format: 2 });
+        } catch (err) {
+          if (/status 9|not posted/i.test(String(err?.message || ""))) {
+            actualFormat = "png";
+            return await slot.grpcClient.getScreenshot({ width, height, format: 0 });
+          }
+          throw err;
+        }
+      }
+      return await slot.grpcClient.getScreenshot({ width, height, format: 0 });
+    };
+
+    const captureTree = async () => {
+      if (!wantTree) return "";
+      const res = await this.dumpHierarchyForSlot(slot, { maxElements: 120 });
+      return typeof res === "string" ? res : (res?.xml || "");
+    };
+
+    const captureAct = async () => {
+      if (!includeActivity) return { package: "", activity: "" };
+      return getForegroundActivity({
+        adbBin: this.adbBin,
+        serial: slot.adbSerial,
+        execAdb: slot.execAdb || this.execAdb,
+        adbShell: slot.adbShell || null,
+      }).catch(() => ({ package: "", activity: "" }));
+    };
+
+    const [fRes, xml, actRes] = await Promise.all([captureFrame(), captureTree(), captureAct()]);
+    frameBuf = fRes || Buffer.alloc(0);
+    if (xml) {
+      xmlBytes = Buffer.byteLength(xml, "utf8");
+      elements = parseUiHierarchy(xml, { targetWidth: width, targetHeight: height, maxElements: 120 });
+    }
+    activityInfo = actRes;
+    const obsMs = Date.now() - t0;
+    const frameHash = frameBuf.length ? frameDigest(frameBuf) : (xml ? frameDigest(Buffer.from(xml)) : "");
+    st.obsMsSamples.push(obsMs);
+    if (st.obsMsSamples.length > 200) st.obsMsSamples.shift();
+    if (wantTree && width === st.width && height === st.height) {
+      st.lastElements = elements;
+    }
+
+    return {
+      obs: {
+        mode,
+        width,
+        height,
+        format: wantFrame ? actualFormat : "none",
+        frame_b64: frameBuf.length ? frameBuf.toString("base64") : "",
+        frame_bytes: frameBuf.length,
+        frame_hash: frameHash,
+        elements,
+        element_count: elements.length,
+        xml_bytes: xmlBytes,
+        foreground_package: activityInfo.package || "",
+        resumed_activity: activityInfo.activity || "",
+        obs_ms: obsMs,
+      },
+      frameHash,
+    };
+  }
+
+  async _executeRlAction(slot, norm, st) {
+    const g = slot.grpcClient;
+    const exec = slot.execAdb || this.execAdb;
+    const scaleX = st?.width > 0 ? slot.width / st.width : 1;
+    const scaleY = st?.height > 0 ? slot.height / st.height : 1;
+    const scaleDist = (scaleX + scaleY) / 2;
+    const sx = (v) => clampCoord(Math.round(v * scaleX), slot.width);
+    const sy = (v) => clampCoord(Math.round(v * scaleY), slot.height);
+    const x = sx(norm.x), y = sy(norm.y), x2 = sx(norm.x2), y2 = sy(norm.y2), cx = sx(norm.cx), cy = sy(norm.cy);
+    switch (norm.action) {
+      case "tap": return g.tap(x, y);
+      case "double_tap": return typeof g.doubleTap === "function" ? g.doubleTap(x, y) : g.tap(x, y);
+      case "long_press": return typeof g.longPress === "function" ? g.longPress(x, y, norm.ms) : g.tap(x, y);
+      case "swipe": return g.swipe(x, y, x2, y2, norm.steps);
+      case "drag": return typeof g.drag === "function" ? g.drag(x, y, x2, y2, { holdMs: norm.ms, steps: norm.steps }) : g.swipe(x, y, x2, y2, norm.steps);
+      case "pinch": return g.pinch(cx, cy, Math.max(10, Math.round(norm.start_dist * scaleDist)), Math.max(10, Math.round(norm.end_dist * scaleDist)), { steps: norm.steps });
+      case "type":
+        if (norm.focus_target) { await g.tap(x, y); await sleep(80); }
+        if (norm.replace) await exec(["shell", "input keycombination 113 29 && input keyevent 67"], { adbBin: this.adbBin, serial: slot.adbSerial, timeoutMs: 8000 });
+        await g.typeText(norm.text, { adbSerial: slot.adbSerial });
+        if (norm.submit) await g.sendKey({ key: "Enter" });
+        return;
+      case "clear_text":
+        if (norm.focus_target) { await g.tap(x, y); await sleep(80); }
+        return exec(["shell", "input keycombination 113 29 && input keyevent 67"], { adbBin: this.adbBin, serial: slot.adbSerial, timeoutMs: 8000 });
+      case "clipboard_set": return g.setClipboard(norm.text);
+      case "key":
+      case "back":
+      case "home":
+      case "recents": return g.sendKey({ key: norm.key });
+      case "open_app": return launchAndroidPackage(norm.package, { adbBin: this.adbBin, adbSerial: slot.adbSerial, execAdb: exec });
+      case "open_url": return exec(["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", posixSingleQuote(norm.url)], { adbBin: this.adbBin, serial: slot.adbSerial, timeoutMs: 12_000 });
+      case "wait": return sleep(norm.ms);
+      case "done":
+      case "need_human": return;
+      default: throw Object.assign(new Error(`unsupported action: ${norm.action}`), { status: 400, code: "invalid_action" });
+    }
+  }
+
+  _appendTrajectory(st, entry) {
+    st.trajectory.push(entry);
+    if (st.trajectory.length > MAX_TRAJECTORY_STEPS) st.trajectory.shift();
+  }
+
+  reset(slot, opts = {}) {
+    return this._withSlotLock(slot, () => this._resetLocked(slot, opts));
+  }
+
+  async _resetLocked(slot, opts = {}) {
+    const t0 = Date.now();
+    const st = this._getState(slot);
+    if (opts.auto_recover !== false && slot.vmState === MobileSandboxVmState.Faulted) {
+      slot.transitionVm(MobileSandboxVmEvent.Recover);
+      slot.autoPaused = true;
+      slot.knownRunning = false;
+    }
+    const snapshot = String(opts.snapshot || "").trim();
+    let adbReady = null;
+    let snapshotMs = 0;
+    if (snapshot) {
+      if (!SNAPSHOT_NAME_RE.test(snapshot)) {
+        throw Object.assign(new Error("invalid snapshot name"), { status: 400, code: "invalid_snapshot_name" });
+      }
+      await slot.uiDaemon?.stop?.();
+      await slot.adbShell?.stop?.();
+      slot.invalidateFrameCache?.();
+      const ts = Date.now();
+      const loadRes = await slot.grpcClient.loadSnapshot(snapshot);
+      snapshotMs = Date.now() - ts;
+      if (!loadRes?.success) {
+        throw Object.assign(new Error(`snapshot load failed: ${loadRes?.err || snapshot}`), { status: 500, code: "snapshot_load_failed" });
+      }
+      await slot.ensureAwake();
+      if (opts.wait_adb !== false) {
+        adbReady = await waitForAdbReady({ adbBin: this.adbBin, serial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb, timeoutMs: 15_000 });
+      }
+    } else {
+      await slot.ensureAwake();
+    }
+
+    if (opts.disable_animations) {
+      await setAnimationScales(0, { adbBin: this.adbBin, serial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb }).catch(() => {});
+    }
+    if (opts.persona && typeof opts.persona === "object") {
+      await applyPersona({ ...opts.persona, grpc: slot.grpcClient, adbBin: this.adbBin, serial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb });
+    }
+    if (opts.launch_package) {
+      const pkg = validatePackageName(opts.launch_package);
+      if (!pkg) throw Object.assign(new Error("invalid launch_package"), { status: 400, code: "invalid_package" });
+      await launchAndroidPackage(pkg, { adbBin: this.adbBin, adbSerial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb });
+    } else if (opts.launch_url) {
+      const url = validateHttpUrl(opts.launch_url);
+      if (!url) throw Object.assign(new Error("invalid launch_url"), { status: 400, code: "invalid_url" });
+      await (slot.execAdb || this.execAdb)(["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", posixSingleQuote(url)], { adbBin: this.adbBin, serial: slot.adbSerial, timeoutMs: 12_000 });
+    }
+
+    const detectCrashes = opts.detect_crashes !== undefined ? Boolean(opts.detect_crashes) : false;
+    if (opts.clear_logcat || detectCrashes) {
+      await clearLogcat({ adbBin: this.adbBin, serial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb, adbShell: slot.adbShell || null }).catch(() => {});
+    }
+
+    const obsMode = OBS_MODES.has(opts.obs_mode) ? opts.obs_mode : "hybrid";
+    const width = Math.max(64, Math.min(2160, Math.trunc(Number(opts.width) || slot.width)));
+    const height = Math.max(64, Math.min(2160, Math.trunc(Number(opts.height) || slot.height)));
+    const verifyCfg = opts.verify ? (this.verifyConfigValidator ? this.verifyConfigValidator(opts.verify) : opts.verify) : null;
+    const rc = opts.reward_config && typeof opts.reward_config === "object" ? opts.reward_config : {};
+
+    Object.assign(st, {
+      episodeId: `ep_${crypto.randomBytes(6).toString("hex")}`,
+      step: 0,
+      done: false,
+      maxSteps: Math.max(1, Math.min(500, Math.trunc(Number(opts.max_steps) || 50))),
+      maxStaleSteps: Math.max(0, Math.min(100, Math.trunc(Number(opts.max_stale_steps) || 0))),
+      staleSteps: 0,
+      obsMode,
+      width,
+      height,
+      task: String(opts.task || opts.goal || ""),
+      verifyCfg,
+      subgoals: Array.isArray(opts.subgoals) ? opts.subgoals : [],
+      completedSubgoals: new Set(),
+      detectCrashes,
+      lastFrameHash: "",
+      lastElements: [],
+      trajectory: [],
+      rewardConfig: {
+        stepPenalty: Number.isFinite(Number(rc.step_penalty)) ? Number(rc.step_penalty) : -0.01,
+        stalePenalty: Number.isFinite(Number(rc.stale_penalty)) ? Number(rc.stale_penalty) : -0.05,
+        crashPenalty: Number.isFinite(Number(rc.crash_penalty)) ? Number(rc.crash_penalty) : -1.0,
+        terminalReward: Number.isFinite(Number(rc.terminal_reward)) ? Number(rc.terminal_reward) : 1.0,
+        subgoalScale: Number.isFinite(Number(rc.subgoal_scale)) ? Number(rc.subgoal_scale) : 0.25,
+      },
+    });
+    slot.invalidateFrameCache?.();
+
+    const { obs, frameHash } = await this._captureObs(slot, st, { obsMode, width, height, includeActivity: opts.include_activity !== false });
+    st.lastFrameHash = frameHash;
+    st.totalResets += 1;
+    const resetMs = Date.now() - t0;
+    st.resetMsSamples.push(resetMs);
+    if (st.resetMsSamples.length > 100) st.resetMsSamples.shift();
+
+    this._appendTrajectory(st, {
+      episode_id: st.episodeId, step: 0, action: "reset", reward: 0, done: false, truncated: false,
+      frame_hash: frameHash, foreground_package: obs.foreground_package, reset_ms: resetMs, ts_ms: Date.now(),
+    });
+    return {
+      ok: true,
+      phone_id: slot.id,
+      episode_id: st.episodeId,
+      step: 0,
+      obs,
+      info: {
+        snapshot: snapshot || null,
+        snapshot_ms: snapshotMs,
+        adb_ready: adbReady,
+        reset_ms: resetMs,
+        max_steps: st.maxSteps,
+        max_stale_steps: st.maxStaleSteps,
+        obs_mode: obsMode,
+      },
+    };
+  }
+
+  observe(slot, opts = {}) {
+    return this._withSlotLock(slot, () => this._observeLocked(slot, opts));
+  }
+
+  async _observeLocked(slot, opts = {}) {
+    await slot.ensureAwake();
+    const st = this._getState(slot);
+    const { obs } = await this._captureObs(slot, st, {
+      obsMode: opts.obs_mode || st.obsMode,
+      width: opts.width ? Math.max(64, Math.min(2160, Math.trunc(Number(opts.width)))) : st.width,
+      height: opts.height ? Math.max(64, Math.min(2160, Math.trunc(Number(opts.height)))) : st.height,
+      includeActivity: opts.include_activity !== false,
+    });
+    return { ok: true, phone_id: slot.id, episode_id: st.episodeId, step: st.step, obs };
+  }
+
+  step(slot, opts = {}) {
+    return this._withSlotLock(slot, () => this._stepLocked(slot, opts));
+  }
+
+  async _stepLocked(slot, opts = {}) {
+    const t0 = Date.now();
+    await slot.ensureAwake();
+    const st = this._getState(slot);
+    if (!st.episodeId) st.episodeId = `ep_${crypto.randomBytes(6).toString("hex")}`;
+    if (st.done) {
+      throw Object.assign(new Error("episode already terminated; call reset before stepping again"), { status: 409, code: "episode_done" });
+    }
+    const nextStep = st.step + 1;
+    const rawAction = (opts.action && typeof opts.action === "object" && !Array.isArray(opts.action)) ? opts.action : opts;
+    const norm = normalizeRlAction(rawAction, { width: st.width, height: st.height, elements: st.lastElements });
+    const hasValidTarget = norm.action === "open_app" ? Boolean(norm.package)
+      : norm.action === "open_url" ? Boolean(norm.url)
+        : (norm.action === "key" || norm.action === "back" || norm.action === "home" || norm.action === "recents") ? Boolean(norm.key)
+          : true;
+
+    const guard = mobile_sandbox_guard_action({
+      action: ACTION_KIND_MAP[norm.action],
+      sensitive_detected: Boolean(opts.sensitive_detected),
+      has_coords: norm.has_coords,
+      has_element_id: norm.has_element_id,
+      has_valid_target: hasValidTarget,
+      step: nextStep,
+      max_steps: st.maxSteps,
+    });
+    if (guard.verdict === MobileSandboxActionGuardVerdict.DenyBudget) {
+      st.done = true;
+      throw Object.assign(new Error(`episode step budget exceeded (${nextStep} > ${st.maxSteps}); call reset`), { status: 409, code: "step_budget_exceeded" });
+    }
+    if (guard.verdict === MobileSandboxActionGuardVerdict.DenyInvalid) {
+      throw Object.assign(new Error(`invalid target for RL action: ${norm.action}`), { status: 400, code: "invalid_action" });
+    }
+    const needHuman = guard.verdict === MobileSandboxActionGuardVerdict.ForceNeedHuman || norm.action === "need_human";
+    const agentDone = norm.action === "done";
+
+    const te0 = Date.now();
+    if (!needHuman && !agentDone && guard.verdict === MobileSandboxActionGuardVerdict.Allow) {
+      await this._executeRlAction(slot, norm, st);
+      slot.invalidateFrameCache?.();
+    }
+    const execMs = Date.now() - te0;
+
+    const settleMs = Math.max(0, Math.min(3000, Math.trunc(Number(opts.settle_ms) || 0)));
+    if (settleMs > 0 && !needHuman && !agentDone && norm.action !== "wait") await sleep(settleMs);
+
+    const { obs, frameHash } = await this._captureObs(slot, st, {
+      obsMode: opts.obs_mode || st.obsMode,
+      width: st.width,
+      height: st.height,
+      includeActivity: opts.include_activity !== false,
+    });
+    const frameChanged = Boolean(!st.lastFrameHash || !frameHash || frameHash !== st.lastFrameHash);
+    st.staleSteps = frameChanged ? 0 : st.staleSteps + 1;
+    st.lastFrameHash = frameHash;
+    st.step = nextStep;
+    st.totalSteps += 1;
+
+    const checkCrash = opts.detect_crashes !== undefined ? Boolean(opts.detect_crashes) : st.detectCrashes;
+    let crashScan = { crash_detected: false, anr_detected: false, fatal_count: 0, anr_count: 0, events: [] };
+    if (checkCrash) {
+      crashScan = await scanCrashAndAnr({ adbBin: this.adbBin, serial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb, adbShell: slot.adbShell || null }).catch(() => crashScan);
+      if (crashScan.crash_detected || crashScan.anr_detected) st.totalCrashes += 1;
+    }
+
+    const shouldVerify = Boolean(st.verifyCfg && (agentDone || opts.verify_now || nextStep >= st.maxSteps));
+    const shouldEvalSubgoals = st.subgoals.length > 0 && !shouldVerify;
+    let verification = null;
+    let evidence = null;
+    let subgoalResults = [];
+    if (shouldVerify || shouldEvalSubgoals) {
+      const vcfg = st.verifyCfg || {};
+      const subgoalSettings = st.subgoals
+        .filter((s) => s?.kind === "setting" && s.namespace && s.key)
+        .map((s) => ({ namespace: s.namespace, key: s.key }));
+      const mergedSettingsKeys = [...(shouldVerify ? (vcfg.settingsKeys || []) : []), ...subgoalSettings];
+      const captured = await captureAndroidEvidence({
+        grpc: slot.grpcClient,
+        adbBin: this.adbBin,
+        serial: slot.adbSerial,
+        execAdb: slot.execAdb || this.execAdb,
+        adbShell: slot.adbShell || null,
+        dumpHierarchy: (dOpts) => this.dumpHierarchyForSlot(slot, dOpts),
+        ...(shouldVerify ? {
+          nonce: vcfg.nonce,
+          expectedPackage: vcfg.expectedPackage,
+          expectedActivity: vcfg.expectedActivity,
+          expectedTimezone: vcfg.expectedTimezone,
+          expectedSender: vcfg.expectedSender,
+          expectedClipboard: vcfg.expectedClipboard,
+          expectedUiText: vcfg.expectedUiText,
+          forbiddenUiText: vcfg.forbiddenUiText,
+          expectedNotifications: vcfg.expectedNotifications,
+          fileChecks: vcfg.fileChecks,
+          contentQueries: vcfg.contentQueries,
+          requireNoCrash: vcfg.requireNoCrash,
+          requireNoAnr: vcfg.requireNoAnr,
+          checkSms: vcfg.checkSms,
+          smsLimit: vcfg.smsLimit,
+          minSmsDateMs: vcfg.minSmsDateMs,
+        } : {}),
+        settingsKeys: mergedSettingsKeys,
+        subgoals: st.subgoals,
+        uiNodes: obs.elements,
+      });
+      evidence = captured.bundle;
+      subgoalResults = captured.meta?.subgoal_results || [];
+      if (shouldVerify) {
+        verification = await verifyTask({ goal: st.task || "verify rl episode", rubric: vcfg.rubric || {}, bundle: captured.bundle, swapCheck: false });
+      }
+    }
+
+    // Fail-closed anti-reward-hacking: terminal reward requires an active verify config AND passing L0 verdict.
+    const l0TerminalOk = Boolean(shouldVerify && verification?.verdict === "pass");
+
+    const kernelStep = mobile_sandbox_rl_episode_step({
+      step: nextStep,
+      max_steps: st.maxSteps,
+      crash_detected: Boolean(crashScan.crash_detected),
+      anr_detected: Boolean(crashScan.anr_detected),
+      stale_steps: st.staleSteps,
+      max_stale_steps: st.maxStaleSteps,
+      agent_done: agentDone,
+      need_human: needHuman,
+      l0_terminal_ok: l0TerminalOk,
+    });
+    st.done = Boolean(kernelStep.done);
+
+    let subgoalReward = 0;
+    const newlyCompletedSubgoals = [];
+    for (const sr of subgoalResults) {
+      if (sr.ok && !st.completedSubgoals.has(sr.id)) {
+        st.completedSubgoals.add(sr.id);
+        newlyCompletedSubgoals.push(sr.id);
+        subgoalReward += sr.weight * st.rewardConfig.subgoalScale;
+      }
+    }
+    const reward = Number((
+      st.rewardConfig.stepPenalty
+      + (!frameChanged ? st.rewardConfig.stalePenalty : 0)
+      + ((crashScan.crash_detected || crashScan.anr_detected) ? st.rewardConfig.crashPenalty : 0)
+      + subgoalReward
+      + (kernelStep.allow_terminal_reward ? st.rewardConfig.terminalReward : 0)
+    ).toFixed(4));
+
+    const stepMs = Date.now() - t0;
+    st.stepMsSamples.push(stepMs);
+    if (st.stepMsSamples.length > 200) st.stepMsSamples.shift();
+
+    const outcomeName = RL_OUTCOME_NAMES[kernelStep.outcome] || "continue";
+    const info = {
+      action: norm.action,
+      exec_ms: execMs,
+      settle_ms: settleMs,
+      obs_ms: obs.obs_ms,
+      step_ms: stepMs,
+      frame_changed: frameChanged,
+      stale_steps: st.staleSteps,
+      crash_detected: crashScan.crash_detected,
+      anr_detected: crashScan.anr_detected,
+      crash_events: crashScan.events,
+      subgoal_results: subgoalResults,
+      newly_completed_subgoals: newlyCompletedSubgoals,
+      reward_breakdown: {
+        step_penalty: st.rewardConfig.stepPenalty,
+        stale_penalty: !frameChanged ? st.rewardConfig.stalePenalty : 0,
+        crash_penalty: (crashScan.crash_detected || crashScan.anr_detected) ? st.rewardConfig.crashPenalty : 0,
+        subgoal_reward: Number(subgoalReward.toFixed(4)),
+        terminal_reward: kernelStep.allow_terminal_reward ? st.rewardConfig.terminalReward : 0,
+      },
+      ...(verification ? { verification, evidence } : {}),
+    };
+
+    this._appendTrajectory(st, {
+      episode_id: st.episodeId,
+      step: nextStep,
+      action: norm,
+      reward,
+      terminated: kernelStep.done && !kernelStep.truncated,
+      truncated: kernelStep.truncated,
+      done: kernelStep.done,
+      outcome: outcomeName,
+      frame_hash: frameHash,
+      foreground_package: obs.foreground_package,
+      crash_detected: crashScan.crash_detected,
+      anr_detected: crashScan.anr_detected,
+      step_ms: stepMs,
+      obs_ms: obs.obs_ms,
+      exec_ms: execMs,
+      ts_ms: Date.now(),
+    });
+
+    return {
+      ok: true,
+      phone_id: slot.id,
+      episode_id: st.episodeId,
+      step: nextStep,
+      obs,
+      reward,
+      terminated: kernelStep.done && !kernelStep.truncated,
+      truncated: kernelStep.truncated,
+      done: kernelStep.done,
+      outcome: outcomeName,
+      info,
+    };
+  }
+
+  async batch(ops = [], runWithSlot) {
+    if (!Array.isArray(ops) || !ops.length) {
+      throw Object.assign(new Error("ops must be a non-empty array"), { status: 400, code: "invalid_batch" });
+    }
+    const t0 = Date.now();
+    const settled = await Promise.allSettled(ops.map((item) => runWithSlot(item, (slot) => {
+      const op = String(item?.op || "step").toLowerCase();
+      if (op === "reset") return this.reset(slot, item);
+      if (op === "observe") return this.observe(slot, item);
+      return this.step(slot, item);
+    })));
+    const wallMs = Date.now() - t0;
+    const results = settled.map((r, i) => r.status === "fulfilled"
+      ? r.value
+      : { ok: false, phone_id: ops[i]?.phone_id || ops[i]?.phone || "", error: r.reason?.code || "batch_error", message: String(r.reason?.message || r.reason) });
+    const succeeded = results.filter((r) => r.ok).length;
+    return {
+      ok: succeeded === results.length,
+      wall_ms: wallMs,
+      count: results.length,
+      succeeded,
+      failed: results.length - succeeded,
+      steps_per_sec: wallMs > 0 ? Number(((succeeded * 1000) / wallMs).toFixed(2)) : 0,
+      results,
+    };
+  }
+
+  getTrajectory(slot) {
+    const st = this._getState(slot);
+    return { ok: true, phone_id: slot.id, episode_id: st.episodeId, count: st.trajectory.length, steps: [...st.trajectory] };
+  }
+
+  getStats(slot) {
+    const st = this._getState(slot);
+    const stepLat = summarizeLatencies(st.stepMsSamples);
+    return {
+      ok: true,
+      phone_id: slot.id,
+      episode_id: st.episodeId,
+      current_step: st.step,
+      total_resets: st.totalResets,
+      total_steps: st.totalSteps,
+      total_crashes: st.totalCrashes,
+      reset_latency: summarizeLatencies(st.resetMsSamples),
+      step_latency: stepLat,
+      obs_latency: summarizeLatencies(st.obsMsSamples),
+      est_steps_per_sec: stepLat.mean_ms > 0 ? Number((1000 / stepLat.mean_ms).toFixed(2)) : 0,
+    };
+  }
+}

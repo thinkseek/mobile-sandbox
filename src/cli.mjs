@@ -3,7 +3,24 @@
 // Commands: doctor | serve | mcp | hierarchy | sms | persona | snapshot | agent | vault
 
 import { EmulatorGrpcClient } from "./grpc_client.mjs";
-import { applyPersona, injectSms, probeAndroidHost, probeDeviceCapabilities, readSmsInbox } from "./driver_android.mjs";
+import {
+  applyPersona,
+  clearAppData,
+  clearLogcat,
+  clearNotifications,
+  forceStopApp,
+  injectSms,
+  listNotifications,
+  listPackages,
+  probeAndroidHost,
+  probeDeviceCapabilities,
+  readLogcat,
+  readSmsInbox,
+  scanCrashAndAnr,
+  setAnimationScales,
+  setNetworkState,
+  setOrientation,
+} from "./driver_android.mjs";
 import { probeIosHost } from "./driver_ios.mjs";
 import { dumpAndroidHierarchy, formatElementTable, parseUiHierarchy } from "./hybrid_perception.mjs";
 import { createSandboxGateway } from "./gateway.mjs";
@@ -77,8 +94,76 @@ async function main() {
       if (sub === "list") console.log(JSON.stringify(await grpc.listSnapshots(), null, 2));
       else if (sub === "save") console.log(JSON.stringify(await grpc.saveSnapshot(argv[2]), null, 2));
       else if (sub === "load") console.log(JSON.stringify(await grpc.loadSnapshot(argv[2]), null, 2));
-      else throw new Error("usage: mobile-sandbox snapshot <list | save NAME | load NAME>");
+      else if (sub === "delete") console.log(JSON.stringify(await grpc.deleteSnapshot(argv[2]), null, 2));
+      else throw new Error("usage: mobile-sandbox snapshot <list | save NAME | load NAME | delete NAME>");
     } finally { grpc.close(); }
+    return;
+  }
+  if (cmd === "clipboard") {
+    const sub = argv[1] || "get";
+    const grpc = new EmulatorGrpcClient();
+    try {
+      if (sub === "get") console.log(JSON.stringify({ ok: true, text: await grpc.getClipboard() }));
+      else if (sub === "set") { await grpc.setClipboard(flag("--text", argv[2] || "")); console.log(JSON.stringify({ ok: true })); }
+      else throw new Error("usage: mobile-sandbox clipboard <get | set --text TEXT>");
+    } finally { grpc.close(); }
+    return;
+  }
+  if (cmd === "apps") {
+    const sub = argv[1] || "list";
+    const serial = flag("--serial");
+    if (sub === "list") console.log(JSON.stringify(await listPackages({ scope: flag("--scope", "third-party"), serial }), null, 2));
+    else if (sub === "force-stop") console.log(JSON.stringify(await forceStopApp(argv[2], { serial }), null, 2));
+    else if (sub === "clear-data") console.log(JSON.stringify(await clearAppData(argv[2], { serial }), null, 2));
+    else throw new Error("usage: mobile-sandbox apps <list | force-stop PKG | clear-data PKG>");
+    return;
+  }
+  if (cmd === "device") {
+    const sub = argv[1] || "status";
+    const serial = flag("--serial");
+    if (sub === "status") {
+      const grpc = new EmulatorGrpcClient();
+      try {
+        console.log(JSON.stringify({ ok: true, status: await grpc.getStatus(), battery: await grpc.getBattery(), gps: await grpc.getGps() }, null, 2));
+      } finally { grpc.close(); }
+    } else if (sub === "animations") console.log(JSON.stringify(await setAnimationScales(Number(argv[2] ?? 0), { serial }), null, 2));
+    else if (sub === "orientation") console.log(JSON.stringify(await setOrientation(argv[2] || "portrait", { serial }), null, 2));
+    else if (sub === "network") console.log(JSON.stringify(await setNetworkState({
+      ...(argv.includes("--airplane-on") ? { airplane: true } : argv.includes("--airplane-off") ? { airplane: false } : {}),
+      ...(argv.includes("--wifi-on") ? { wifi: true } : argv.includes("--wifi-off") ? { wifi: false } : {}),
+      ...(argv.includes("--data-on") ? { mobileData: true } : argv.includes("--data-off") ? { mobileData: false } : {}),
+      serial,
+    }), null, 2));
+    else throw new Error("usage: mobile-sandbox device <status | animations SCALE | orientation MODE | network [--wifi-on|--wifi-off|--airplane-on|--airplane-off|--data-on|--data-off]>");
+    return;
+  }
+  if (cmd === "notifications") {
+    const sub = argv[1] || "list";
+    const serial = flag("--serial");
+    if (sub === "list") console.log(JSON.stringify(await listNotifications({ limit: Number(flag("--limit", "20")), serial }), null, 2));
+    else if (sub === "clear") console.log(JSON.stringify(await clearNotifications({ serial }), null, 2));
+    else throw new Error("usage: mobile-sandbox notifications <list | clear>");
+    return;
+  }
+  if (cmd === "logcat") {
+    const sub = argv[1] || "read";
+    const serial = flag("--serial");
+    if (sub === "read") console.log(JSON.stringify(await readLogcat({ lines: Number(flag("--lines", "100")), filter: flag("--filter"), priority: flag("--priority"), serial }), null, 2));
+    else if (sub === "clear") console.log(JSON.stringify(await clearLogcat({ serial }), null, 2));
+    else if (sub === "crashes") console.log(JSON.stringify(await scanCrashAndAnr({ lines: Number(flag("--lines", "250")), serial }), null, 2));
+    else throw new Error("usage: mobile-sandbox logcat <read | clear | crashes>");
+    return;
+  }
+  if (cmd === "env") {
+    const sub = argv[1] || "stats";
+    const base = flag("--url", process.env.MOBILE_SANDBOX_URL || "http://127.0.0.1:8796").replace(/\/+$/, "");
+    const tok = process.env.MOBILE_SANDBOX_TOKEN || "";
+    const hdrs = { "Content-Type": "application/json", ...(tok ? { "X-Sandbox-Token": tok } : {}) };
+    const payload = flag("--json", "{}");
+    const method = (sub === "stats" || sub === "trajectory") ? "GET" : "POST";
+    const r = await fetch(`${base}/env/${sub}`, { method, headers: hdrs, ...(method === "POST" ? { body: payload } : {}) });
+    console.log(await r.text());
+    if (!r.ok) process.exit(1);
     return;
   }
   if (cmd === "agent") {

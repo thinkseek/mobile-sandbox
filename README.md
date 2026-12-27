@@ -1,17 +1,18 @@
 # `@thinkseek/mobile-sandbox`
 
-面向 AI Agent 与端到端自动化测试的 **最小可运行 Android + iOS 沙箱基础设施（零 npm 依赖，Node >= 22.18）**：保留 `EmulatorController` HTTP/2 gRPC 极速抓帧与 QCOW2 CoW 秒级克隆，内置 **Cairn 形式化验证内核**（Z3 `2^32` 证明的 VM 生命周期状态机、人机接管安全闸与防刷分判决核，原生导入零构建 TypeScript）、**标准 stdio MCP Server（11 工具含 `mobile_verify`）** 以及 **真机 Android 端到端验活套件**。
+面向 AI Agent、端到端测试与 RL 训练的 **高性能 Android + iOS 沙箱基础设施（零 npm 依赖，Node >= 22.18）**：保留 `EmulatorController` HTTP/2 gRPC 极速抓帧（`360×640 RGB888` **`17.1 ms / 58 FPS`**）与 QCOW2 CoW 秒级克隆，集成常驻 `MsUiDaemon`（UI 树 **`2,189 ms → 27.6 ms`**，**`-98.7%`**）、复用 `PersistentAdbShell`、Gym/VecEnv 风格 RL 环境（单槽 `hybrid` **`10.6 steps/s`**、`tree` **`14.6 steps/s`**）、**五合一 Cairn Z3 形式化验证内核**（`75,744` 条证明用例）及 **18 工具标准 stdio MCP Server**。
 
 ```mermaid
 flowchart LR
-  Agent["AI Agent / IDE (Claude Code, Codex, Cursor)"] -->|"stdio JSON-RPC 2.0 (11 tools)"| MCP["src/mcp_server.mjs"]
-  Agent -->|"HTTP / MJPEG / /verify"| GW["src/gateway.mjs (127.0.0.1:8796)"]
+  Agent["AI Agent / RL Trainer"] -->|"stdio JSON-RPC 2.0 (18 tools)"| MCP["src/mcp_server.mjs"]
+  Agent -->|"HTTP / /env/* / /verify / MJPEG"| GW["src/gateway.mjs (127.0.0.1:8796)"]
   MCP --> GW
-  Spec["spec/sandbox_kernel.ca"] -->|"cairnc Z3 2^32 + 34,272 native cases"| Kernel["src/generated/cairn_verified.ts"]
-  Kernel -->|"VM FSM · Action Guard · Verifier · Loop"| GW
-  GW -->|"HTTP/2 gRPC (7ms wake, 17 FPS MTTCG-2)"| Emu["Android KVM / Docker / Redroid"]
-  GW -->|"dumpsys · getprop · SMS · SQLite diff"| Ev["src/evidence_collector.mjs"]
-  GW -->|"SMS OTP / Locale / TZ / GPS"| DrvA["src/driver_android.mjs"]
+  Spec["spec/sandbox_kernel.ca"] -->|"cairnc Z3 2^32 + 75,744 native cases"| Kernel["src/generated/cairn_verified.ts"]
+  Kernel -->|"VM FSM · Action Guard · Verifier · Loop · RL Step"| GW
+  GW -->|"HTTP/2 gRPC (PNG/RGB888, Battery/GPS/Sensor/Pinch)"| Emu["Android KVM / Docker / Redroid"]
+  GW -->|"MsUiDaemon (27.6ms) + PersistentAdbShell"| DrvA["src/driver_android.mjs"]
+  GW -->|"reset/step/observe/batch + trajectory"| RL["src/rl_env.mjs"]
+  GW -->|"batched dumpsys · UI · notif · files · crash/ANR"| Ev["src/evidence_collector.mjs"]
   DrvA --> Vault["src/vault.mjs (0600 local only)"]
 ```
 
@@ -22,8 +23,9 @@ flowchart LR
 ```bash
 node src/cli.mjs doctor
 npm run cairn:verify    # 零外部依赖校验 spec/sandbox_kernel.ca -> cairn_verified.ts SHA-256 链
-npm run calibrate       # 8 项 Cairn 内核判决不变量校验
-npm test                # 18 项单元与集成测试（含 ARM64 探测、UI 回退、Cairn 四内核与闭环回归）
+npm run calibrate       # 15 项 Cairn 内核判决与 RL 终止不变量校验
+npm test                # 37 项单元与集成测试（含硬件 gRPC、常驻 Shell、租约隔离、RL VecEnv、KV 缓存与 18 工具 MCP）
+node benchmarks/rl_bench.mjs # 25 项 n252 KVM Android 15 吞吐、延迟与硬件 RPC 实机基准
 npm run e2e:android     # 10 项真机 Android 闭环验活（stdio MCP -> gRPC/Settings/Persona/SMS OTP -> Cairn 自纠错/熔断/接管闭环）
 npm run eval:export     # 导出 benchmarks/ 40 场景 8 大类不透明盲测分片
 ```
@@ -83,7 +85,30 @@ MOBILE_SANDBOX_GRPC_URL=http://127.0.0.1:8554 node src/cli.mjs serve
 }
 ```
 
-提供 11 个标准工具：`mobile_screenshot`、`mobile_tap`、`mobile_swipe`、`mobile_type`、`mobile_launch`、`mobile_sms_send`、`mobile_sms_inbox`、`mobile_snapshot`、`mobile_persona`、`mobile_run_task`、`mobile_verify`。
+提供 18 个标准工具：`mobile_screenshot`、`mobile_tap`、`mobile_swipe`、`mobile_gesture`、`mobile_type`、`mobile_clipboard`、`mobile_launch`、`mobile_app`、`mobile_device`、`mobile_notifications`、`mobile_logcat`、`mobile_sms_send`、`mobile_sms_inbox`、`mobile_snapshot`、`mobile_persona`、`mobile_run_task`、`mobile_verify`、`mobile_env`。
+
+### 5. RL 环境（Gym/VecEnv）与高密度 Worker 池
+
+```bash
+# 从 golden AVD 在 /dev/shm tmpfs 一键拉起 4 个隔离 CoW worker（输出 MOBILE_SANDBOX_FLEET_JSON）
+./scripts/android-pool.sh up --golden pa_phone_golden --count 4 --ram-mb 2048 --cores 2 --snapshot pa_ready
+./scripts/android-pool.sh status
+./scripts/android-pool.sh down
+
+# 通过 HTTP 调用 RL 环境（支持 hybrid | vision | rgb888 | tree）
+curl -s -X POST http://127.0.0.1:8796/env/reset -H 'Content-Type: application/json' \
+  -d '{"snapshot":"pa_ready","obs_mode":"hybrid","disable_animations":true,"max_steps":30,"detect_crashes":true}'
+curl -s -X POST http://127.0.0.1:8796/env/step -H 'Content-Type: application/json' \
+  -d '{"action":"tap","element_id":1}'
+curl -s -X POST http://127.0.0.1:8796/env/batch -H 'Content-Type: application/json' \
+  -d '{"ops":[{"phone_id":"u1","op":"step","action":"back"},{"phone_id":"u2","op":"observe","obs_mode":"tree"}]}'
+```
+
+核心新增模块与导出：
+- `@thinkseek/mobile-sandbox/fast-hierarchy`（常驻 `MsUiDaemon`，热态 `27.6 ms`）
+- `@thinkseek/mobile-sandbox/adb-shell`（复用 `adb shell -T`）
+- `@thinkseek/mobile-sandbox/rl`（`RlEnvironmentManager` + `POST /env/{reset,step,observe,batch}` + `GET /env/{trajectory,stats}`）
+- `driver_ios.mjs` 补齐 `push`、`privacy`、`pbcopy`/`pbpaste`、`location`、`appearance`、`status_bar`、`terminate`、`uninstall`、`get_app_container`、`clone`、`addmedia`（macOS 生效，Linux 如实返回 `ios_host_required`）。
 
 ## 真实测试账号与状态管理
 

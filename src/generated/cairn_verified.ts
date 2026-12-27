@@ -150,6 +150,37 @@ export interface MobileSandboxLoopNextOut {
     readonly should_continue: boolean;
 }
 
+export const MobileSandboxRlStepOutcome = {
+    Continue: 0,
+    TerminatedSuccess: 1,
+    TerminatedCrash: 2,
+    TerminatedNeedHuman: 3,
+    TruncatedBudget: 4,
+    TruncatedStale: 5,
+    TerminatedFail: 6,
+} as const;
+export type MobileSandboxRlStepOutcome = (typeof MobileSandboxRlStepOutcome)[keyof typeof MobileSandboxRlStepOutcome];
+
+
+export interface MobileSandboxRlStepReq {
+    readonly step: number;
+    readonly max_steps: number;
+    readonly crash_detected: boolean;
+    readonly anr_detected: boolean;
+    readonly stale_steps: number;
+    readonly max_stale_steps: number;
+    readonly agent_done: boolean;
+    readonly need_human: boolean;
+    readonly l0_terminal_ok: boolean;
+}
+
+export interface MobileSandboxRlStepOut {
+    readonly outcome: MobileSandboxRlStepOutcome;
+    readonly done: boolean;
+    readonly truncated: boolean;
+    readonly allow_terminal_reward: boolean;
+}
+
 export function mobile_sandbox_vm_transition(req: MobileSandboxVmTransitionReq): MobileSandboxVmTransitionOut {
     if (req.event === MobileSandboxVmEvent.Fault) {
         return { status: MobileSandboxVmTransitionStatus.Allowed, next_state: MobileSandboxVmState.Faulted, should_call_resume: false, should_call_pause: false };
@@ -269,5 +300,30 @@ export function mobile_sandbox_loop_next(req: MobileSandboxLoopNextReq): MobileS
         return { decision: MobileSandboxLoopDecision.StopNoProgress, should_continue: false };
     }
     return { decision: MobileSandboxLoopDecision.Retry, should_continue: true };
+}
+
+export function mobile_sandbox_rl_episode_step(req: MobileSandboxRlStepReq): MobileSandboxRlStepOut {
+    if (req.need_human) {
+        return { outcome: MobileSandboxRlStepOutcome.TerminatedNeedHuman, done: true, truncated: false, allow_terminal_reward: false };
+    }
+    if (req.crash_detected || req.anr_detected) {
+        return { outcome: MobileSandboxRlStepOutcome.TerminatedCrash, done: true, truncated: false, allow_terminal_reward: false };
+    }
+    if (req.step <= 0 || req.max_steps <= 0 || req.step > req.max_steps) {
+        return { outcome: MobileSandboxRlStepOutcome.TruncatedBudget, done: true, truncated: true, allow_terminal_reward: false };
+    }
+    if (req.agent_done) {
+        if (req.l0_terminal_ok) {
+            return { outcome: MobileSandboxRlStepOutcome.TerminatedSuccess, done: true, truncated: false, allow_terminal_reward: true };
+        }
+        return { outcome: MobileSandboxRlStepOutcome.TerminatedFail, done: true, truncated: false, allow_terminal_reward: false };
+    }
+    if (req.step >= req.max_steps) {
+        return { outcome: MobileSandboxRlStepOutcome.TruncatedBudget, done: true, truncated: true, allow_terminal_reward: false };
+    }
+    if (req.max_stale_steps > 0 && req.stale_steps >= req.max_stale_steps) {
+        return { outcome: MobileSandboxRlStepOutcome.TruncatedStale, done: true, truncated: true, allow_terminal_reward: false };
+    }
+    return { outcome: MobileSandboxRlStepOutcome.Continue, done: false, truncated: false, allow_terminal_reward: false };
 }
 
