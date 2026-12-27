@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Single-source local CI and GitHub Actions entrypoint for thinkseek/mobile-sandbox.
+set -euo pipefail
+
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+cd "$repo_root"
+
+node_major=$(node -p 'Number(process.versions.node.split(".")[0])')
+if [ "$node_major" -lt 22 ]; then
+  echo "error: Node.js >= 22 required (found $(node -v))" >&2
+  exit 1
+fi
+
+echo "==> [1/4] Checking shell script syntax (bash -n)"
+shopt -s nullglob
+sh_files=(scripts/*.sh)
+shopt -u nullglob
+for f in "${sh_files[@]}"; do
+  bash -n "$f"
+done
+
+echo "==> [2/4] Running unit tests (npm test)"
+npm test
+
+echo "==> [3/4] Checking feature-map registry (npm run check:registry)"
+npm run check:registry
+
+echo "==> [4/4] Checking Cairn kernel sync (optional if cairnc present)"
+if [ -n "${CAIRNC_BIN:-}" ] || command -v cairnc >/dev/null 2>&1; then
+  npm run cairn:verify
+else
+  echo "info: cairnc not found in PATH; skipping optional cairn:verify"
+fi
+
+echo "==> check-ci: PASS"

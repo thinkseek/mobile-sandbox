@@ -96,6 +96,21 @@ MOBILE_SANDBOX_GRPC_URL=http://127.0.0.1:8554 node src/cli.mjs serve
 | **双模视觉执行** | `node src/cli.mjs agent --goal "打开设置并查看系统版本" --perception hybrid` | 同步喂 gRPC 截图 + 编号 UI 节点表，支持 `element_id` 接地 |
 | **iOS Simulator 瘦身** | `./scripts/ios-simslim.sh <UDID> --dry-run`（仅 Apple Silicon macOS） | 默认白名单保留 `securityd`/`apsd`/`pasteboardd`/`nsurlsessiond`/`cookied`，瘦身后登录态与推送不坏 |
 
+## Local CI & GitHub Actions
+
+运行与远端 CI 完全一致的单一门禁入口（校验 Node >= 22、全部 `scripts/*.sh` 语法、`npm test`、`npm run check:registry`，以及在装有 `cairnc` 时执行可选 `npm run cairn:verify`）：
+
+```bash
+npm run check:ci        # 等价于 bash scripts/check-ci.sh
+```
+
+当前 GitHub OAuth 凭据缺 `workflow` scope 时，仓库保留即拷即用的工作流模板 [docs/ci-workflow.template.yml](docs/ci-workflow.template.yml)。补齐权限后两行即可启用：
+
+```bash
+mkdir -p .github/workflows && cp docs/ci-workflow.template.yml .github/workflows/ci.yml
+# 随后将 ".github/workflows/ci.yml" 加入 docs/feature-map/registry.json 并提交推送
+```
+
 ## 安全边界
 
 - **本地访问加固**：默认仅绑定 `127.0.0.1`；校验 `Host`/`Origin`/`Sec-Fetch-Site`（`403`）、拦截 `text/plain` 简单跨域 POST（`415`）、APK 安装路径强制 `realpath` 目录监狱、支持可选 `MOBILE_SANDBOX_TOKEN`（`timingSafeEqual`）。

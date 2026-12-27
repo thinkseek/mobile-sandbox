@@ -1,0 +1,36 @@
+# Drop-in GitHub Actions workflow template.
+# Activate once the git/gh credential has `workflow` scope:
+#   mkdir -p .github/workflows
+#   cp docs/ci-workflow.template.yml .github/workflows/ci.yml
+#   # Add ".github/workflows/ci.yml" to docs/feature-map/registry.json, then commit & push.
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Local CI parity (shell syntax, unit tests, registry sanity)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run CI gate
+        run: bash scripts/check-ci.sh

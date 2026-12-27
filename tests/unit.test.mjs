@@ -1516,7 +1516,7 @@ test("driver_android detects Play Store/GMS packages and handles unrooted user-b
 test("android provisioning/launch/clone shell scripts pass bash -n syntax validation", async () => {
   const { execFileSync } = await import("node:child_process");
   const scriptsDir = path.resolve(import.meta.dirname, "../scripts");
-  for (const name of ["android-launch.sh", "android-provision.sh", "android-clone.sh"]) {
+  for (const name of ["android-launch.sh", "android-provision.sh", "android-clone.sh", "check-ci.sh"]) {
     execFileSync("bash", ["-n", path.join(scriptsDir, name)]);
   }
 });
