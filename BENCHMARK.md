@@ -161,3 +161,30 @@ MOBILE_SANDBOX_TMPDIR=/data01/autoprogram/tmp/u3-tmp \
 3. **防 Reward Hacking 与崩溃失控**：Cairn 内核新增第 5 个 Z3 证明算子 `rl_episode_step`（全量证明用例由 `34,272` 增至 **`75,744`**），硬证仅当 `agent_done && l0_terminal_ok && step >= 1 && step <= max_steps && !crash && !anr && !need_human` 时才发放 `allow_terminal_reward`，超预算或无 `verify` 块的 `done` 一律 fail-closed 拒发终局奖励；`subgoals` 严格一次性记账防刷分。
 4. **多轮 VLM KV 缓存命中**：`vision_agent.mjs` 新增默认关闭、按需开启的 `kvCache`（append-only 多轮前缀 + `super-relay.byted.org` `x-session-id` 亲和 + `cached_tokens <= prompt_tokens` 钳位 + 重试失败隔离）。
 5. **高密度 CoW `/dev/shm` Worker 池**：新增 `scripts/android-pool.sh` 支持一键拉起/查看/清理独立 tmpfs CoW 模拟器集群并输出 `MOBILE_SANDBOX_FLEET_JSON`。
+
+### 4-Worker `tmpfs` CoW RL 池实测（`2026-12-27`，`scripts/android-pool.sh` + `pa_phone_golden/pa_ready`）
+
+在 `n252` 上以只读 `pa_phone_golden`（`system-images;android-35;google_apis_playstore;x86_64`，`4096 MB / 4 vCPU`、`pa_ready` 快照）并行拉起 4 个独立 `/dev/shm/ms-rl-pool` worker（端口 `5570–5576` / gRPC `8570–8576`），与在役 `u1`/`u2` 完全隔离，实跑 `benchmarks/rl_bench.mjs --fleet-file /dev/shm/ms-rl-pool/manifest.json --batch-rounds 6` 全部 **`15/15` 通过**（`exit 0`）：
+
+| 维度 | 实测值 | 说明 |
+| --- | ---: | --- |
+| 4 Worker 并行克隆 + 快照就绪 | **`9.22 s`** wall | 单槽快照恢复 `2,298–2,561 ms`（含 gRPC + `sys.boot_completed=1` 校验） |
+| `/dev/shm` 总占用 | **`27 GB`**（`~6.75 GB/worker`） | 通过 `--snapshot pa_ready` 跳过未用 `default_boot`（`-3.9 GB`）及 `sdcard.img` 符号链接（`-2.0 GB`），单槽从 `~12.6 GB` 降至 `6.75 GB` |
+| 并行 4-Worker 快照复位（`snapshot.parallel_reset(4x)`） | **`4,420 ms`** wall（`4/4`） | 单槽 `snapshot_ms` `1,724–2,765 ms`、`adb_wait_ms` `547–552 ms` |
+| 抓帧 `360×640` `PNG` / `RGB888` | `59.1 ms` / **`19.5 ms`** avg | `RGB888` min `14.4 ms`（`691 KB`） |
+| UI 树（`MsUiDaemon` cold / warm ×5） | `275.3 ms` / **`8.9 ms`** avg | min **`8.2 ms`**（`13` 节点） |
+| 单轮批量设备取证（`evidence.batched_single_roundtrip`） | **`164.1 ms`** | `batched: true, crash: false` |
+| 回收核验（`scripts/android-pool.sh down`） | `exit 0` | `/dev/shm/ms-rl-pool` 彻底清除、`5570–5579`/`8570–8579` 零监听端口、在役 `u1`/`u2` 零干扰在线（`fleet_online: 2`） |
+
+**多 Worker `POST /env/batch` 稳态吞吐扩展**（每模式 1 轮 warmup + 6 轮稳态）：
+
+| 观测模式 | `1x` 单槽 | `2x` 并发 | `4x` 并发 | `4x / 1x` 扩展比 |
+| --- | ---: | ---: | ---: | ---: |
+| `hybrid`（视觉 + UI 树） | `7.00 steps/s`（`124.0 ms`） | `13.17 agg steps/s`（`151.8 ms/round`） | **`24.52 agg steps/s`**（`163.1 ms/round`） | **`3.50×`** |
+| `rgb888`（裸像素帧） | `8.53 steps/s`（`99.8 ms`） | `15.90 agg steps/s`（`125.8 ms/round`） | `23.22 agg steps/s`（`172.3 ms/round`） | `2.72×` |
+| `tree`（纯 UI 结构树） | `14.75 steps/s`（`64.7 ms`） | `29.43 agg steps/s`（`67.9 ms/round`） | **`57.14 agg steps/s`**（`70.0 ms/round`） | **`3.87×`** |
+
+**真机实跑暴露并当场修复的 3 项脚本缺陷**：
+1. 并行克隆时 `android-clone.sh` 原 `flock -n`（独占锁）导致 `rl1` 误判 `pa_phone_golden` 被占用；改为 `flock -sn`（共享锁）允许多路并发只读检测。
+2. 未复制 `qemu-version.txt` / `version_num.cache` / `bootcompleted.ini` / `emulator-user.ini` / `hardware-qemu.ini` 时，QEMU 会静默将 `cache.img.qcow2` 从 `137 MB` 重建为 `196 KB` 并退回冷启（`20.6 s`）；补齐元数据复制后快照秒级保留。
+3. 克隆后 `config.ini`、`hardware-qemu.ini` 与 `snapshots/*/hardware.ini` 中残留 `pa_phone_golden` 名称与绝对路径导致快照拒绝加载；改为字面量重写 `config.ini` 的 `avd.id`/`avd.name` 以及 `hardware-qemu.ini`、`snapshots/*/hardware.ini` 中的 `avd.name` 与目录路径，使 `pa_ready` 恢复稳定在 `2.3–2.6 s`。

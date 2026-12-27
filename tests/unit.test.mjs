@@ -2763,3 +2763,139 @@ test("Round-5 review regressions: async GET /stream /clipboard /frame TOCTOU and
     await gw.close();
   }
 });
+
+test("android-clone.sh selective --snapshot + sdcard symlink and android-pool.sh hardening guards", { skip: process.platform === "win32" }, async () => {
+  const { execFileSync, spawn, spawnSync } = await import("node:child_process");
+  const net = await import("node:net");
+  const cloneScript = path.resolve(import.meta.dirname, "../scripts/android-clone.sh");
+  const poolScript = path.resolve(import.meta.dirname, "../scripts/android-pool.sh");
+
+  assert.equal(spawnSync("bash", ["-n", cloneScript], { encoding: "utf8" }).status, 0);
+  assert.equal(spawnSync("bash", ["-n", poolScript], { encoding: "utf8" }).status, 0);
+
+  // Pool refuses unsafe --pool-dir, invalid --snapshot, odd/leading-zero/overlapping ports, and clone rejects --snapshot without --with-snapshots
+  assert.notEqual(spawnSync("bash", [poolScript, "status", "--pool-dir", "/etc"], { encoding: "utf8" }).status, 0);
+  assert.notEqual(spawnSync("bash", [poolScript, "up", "--snapshot", "../bad"], { encoding: "utf8" }).status, 0);
+  assert.notEqual(spawnSync("bash", [poolScript, "up", "--base-port", "5571", "--base-grpc", "8570", "--count", "2"], { encoding: "utf8" }).status, 0);
+  assert.notEqual(spawnSync("bash", [poolScript, "up", "--base-port", "05570", "--base-grpc", "8570", "--count", "2"], { encoding: "utf8" }).status, 0);
+  assert.notEqual(spawnSync("bash", [poolScript, "up", "--base-port", "5570", "--base-grpc", "5572", "--count", "2"], { encoding: "utf8" }).status, 0);
+  assert.notEqual(spawnSync("bash", [cloneScript, "--snapshot", "pa_ready", "w_bad", "gold"], { encoding: "utf8" }).status, 0);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ms-pool-unit-"));
+  try {
+    // Down without sentinel must fail and leave dir intact
+    const nonPool = path.join(tmp, "not-a-pool");
+    fs.mkdirSync(nonPool);
+    fs.writeFileSync(path.join(nonPool, "keep.txt"), "safe");
+    assert.notEqual(spawnSync("bash", [poolScript, "down", "--pool-dir", nonPool], { encoding: "utf8" }).status, 0);
+    assert.equal(fs.existsSync(path.join(nonPool, "keep.txt")), true);
+
+    // Status on missing pool returns running: false
+    const st = spawnSync("bash", [poolScript, "status", "--pool-dir", path.join(tmp, "missing-pool")], { encoding: "utf8" });
+    assert.equal(st.status, 0);
+    assert.equal(JSON.parse(st.stdout).running, false);
+
+    // Selective --snapshot copies ONLY requested snapshot and symlinks sdcard.img when sdcard.img.qcow2 exists
+    const srcHome = path.join(tmp, "src");
+    const dstHome = path.join(tmp, "dst");
+    fs.mkdirSync(path.join(srcHome, "gold.avd", "snapshots", "pa_ready"), { recursive: true });
+    fs.mkdirSync(path.join(srcHome, "gold.avd", "snapshots", "default_boot"), { recursive: true });
+    fs.writeFileSync(path.join(srcHome, "gold.ini"), "target=android-35\n");
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "config.ini"), "avd.id = gold\navd.name = gold\nhw.ramSize=4096\nhw.cpu.ncore=4\n");
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "qemu-version.txt"), "2");
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "hardware-qemu.ini"), `avd.name = gold\ndisk.dataPartition.path = ${path.join(srcHome, "gold.avd", "userdata-qemu.img")}\n`);
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "userdata-qemu.img"), "raw-base");
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "userdata-qemu.img.qcow2"), "qcow2-snap");
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "sdcard.img"), "raw-sdcard");
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "sdcard.img.qcow2"), "qcow2-sdcard");
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "snapshots", "pa_ready", "hardware.ini"), `avd.name = gold\ndisk.cachePartition.path = ${path.join(srcHome, "gold.avd", "cache.img")}\nhw.ramSize = 4096\nhw.cpu.ncore = 4\n`);
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "snapshots", "pa_ready", "snapshot.pb"), "ready-pb");
+    fs.writeFileSync(path.join(srcHome, "gold.avd", "snapshots", "default_boot", "snapshot.pb"), "default-pb");
+
+    execFileSync("bash", [cloneScript, "--with-snapshots", "--snapshot", "pa_ready", "--src-home", srcHome, "--dst-home", dstHome, "w_sel", "gold"]);
+    const wDir = path.join(dstHome, "w_sel.avd");
+    assert.equal(fs.existsSync(path.join(wDir, "snapshots", "pa_ready", "snapshot.pb")), true);
+    assert.equal(fs.existsSync(path.join(wDir, "snapshots", "default_boot")), false);
+    assert.equal(fs.lstatSync(path.join(wDir, "sdcard.img")).isSymbolicLink(), true);
+    assert.equal(fs.readFileSync(path.join(wDir, "sdcard.img.qcow2"), "utf8"), "qcow2-sdcard");
+    assert.equal(fs.readFileSync(path.join(wDir, "qemu-version.txt"), "utf8"), "2");
+    assert.match(fs.readFileSync(path.join(wDir, "config.ini"), "utf8"), /^avd\.id = w_sel$/m);
+    assert.match(fs.readFileSync(path.join(wDir, "config.ini"), "utf8"), /^avd\.name = w_sel$/m);
+    assert.match(fs.readFileSync(path.join(wDir, "hardware-qemu.ini"), "utf8"), /^avd\.name = w_sel$/m);
+    assert.ok(fs.readFileSync(path.join(wDir, "hardware-qemu.ini"), "utf8").includes(path.join(wDir, "userdata-qemu.img")));
+    assert.match(fs.readFileSync(path.join(wDir, "snapshots", "pa_ready", "hardware.ini"), "utf8"), /^avd\.name = w_sel$/m);
+    assert.ok(fs.readFileSync(path.join(wDir, "snapshots", "pa_ready", "hardware.ini"), "utf8").includes(path.join(wDir, "cache.img")));
+    assert.match(fs.readFileSync(cloneScript, "utf8"), /flock -sn "\$lockf"/);
+
+    // Missing requested snapshot fails cleanly without creating partial target dir
+    const missRes = spawnSync("bash", [cloneScript, "--with-snapshots", "--snapshot", "nope_snap", "--src-home", srcHome, "--dst-home", dstHome, "w_miss", "gold"], { encoding: "utf8" });
+    assert.notEqual(missRes.status, 0);
+    assert.equal(fs.existsSync(path.join(dstHome, "w_miss.avd")), false);
+
+    // Pool up refuses invalid --snapshot / non-sentinel existing pool dir
+    const fakePool = path.join(tmp, "fake-pool");
+    fs.mkdirSync(fakePool);
+    assert.notEqual(spawnSync("bash", [poolScript, "up", "--golden", "gold", "--avd-home", srcHome, "--pool-dir", fakePool, "--snapshot", "pa_ready"], { encoding: "utf8" }).status, 0);
+
+    // Pool status inspects manifest PID liveness & closed gRPC port cleanly (uses exited child PID, never hardcoded 999999)
+    const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
+    const stPool = path.join(tmp, "st-pool");
+    fs.mkdirSync(path.join(stPool, "pids"), { recursive: true });
+    fs.writeFileSync(path.join(stPool, "pids", "rl0.pid"), `${deadPid}\n`);
+    fs.writeFileSync(path.join(stPool, "manifest.json"), JSON.stringify({
+      ok: true, pool_dir: stPool, golden: "gold", snapshot: "pa_ready", ram_mb: 4096, cores: 4,
+      fleet: [{ id: "rl0", avd: "ms_rl0", grpcUrl: "http://127.0.0.1:19999", adbSerial: "emulator-19998", width: 540, height: 960 }],
+    }));
+    const stLive = spawnSync("bash", [poolScript, "status", "--pool-dir", stPool], { encoding: "utf8" });
+    assert.equal(stLive.status, 0);
+    const parsedSt = JSON.parse(stLive.stdout);
+    assert.equal(parsedSt.running, false);
+    assert.equal(parsedSt.ram_mb, 4096);
+    assert.equal(parsedSt.cores, 4);
+    assert.equal(parsedSt.slots[0].alive, false);
+    assert.equal(parsedSt.slots[0].grpc_ready, false);
+
+    // P1-2 regression: stale .pid pointing at an unrelated live process must NOT be reported alive or killed by down
+    const bystander = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
+    try {
+      fs.writeFileSync(path.join(stPool, "pids", "rl0.pid"), `${bystander.pid}\n`);
+      const stBystander = JSON.parse(spawnSync("bash", [poolScript, "status", "--pool-dir", stPool], { encoding: "utf8" }).stdout);
+      assert.equal(stBystander.slots[0].alive, false);
+      const downRes = spawnSync("bash", [poolScript, "down", "--pool-dir", stPool], { encoding: "utf8" });
+      assert.equal(downRes.status, 0);
+      assert.equal(fs.existsSync(stPool), false);
+      assert.doesNotThrow(() => process.kill(bystander.pid, 0));
+    } finally {
+      try { bystander.kill("SIGKILL"); } catch {}
+    }
+
+    // P1-1 regression: invalid/empty avd in manifest must NOT shift IFS columns or bypass lingering-port guard
+    const srv = net.createServer();
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const livePort = srv.address().port;
+    const shiftPool = path.join(tmp, "shift-pool");
+    fs.mkdirSync(path.join(shiftPool, "pids"), { recursive: true });
+    fs.writeFileSync(path.join(shiftPool, "manifest.json"), JSON.stringify({
+      ok: true, pool_dir: shiftPool, golden: "gold", snapshot: "pa_ready", ram_mb: 4096, cores: 4,
+      fleet: [{ id: "rl0", avd: "invalid avd!", grpcUrl: "http://127.0.0.1:29999", adbSerial: `emulator-${livePort}`, width: 540, height: 960 }],
+    }));
+    try {
+      const blockedDown = spawnSync("bash", [poolScript, "down", "--pool-dir", shiftPool], { encoding: "utf8" });
+      assert.notEqual(blockedDown.status, 0);
+      assert.match(blockedDown.stderr, new RegExp(`port:${livePort}`));
+      assert.equal(fs.existsSync(shiftPool), true);
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+    const cleanShiftDown = spawnSync("bash", [poolScript, "down", "--pool-dir", shiftPool], { encoding: "utf8" });
+    assert.equal(cleanShiftDown.status, 0);
+    assert.equal(fs.existsSync(shiftPool), false);
+
+    // Pool auto-detects hw.ramSize/hw.cpu.ncore from snapshot hardware.ini (syntax check via awk extraction)
+    const poolSrc = fs.readFileSync(poolScript, "utf8");
+    assert.match(poolSrc, /read_ini_value "\$\{AVD_HOME\}\/\$\{GOLDEN\}\.avd\/snapshots\/\$\{SNAPSHOT\}\/hardware\.ini" "hw\.ramSize"/);
+    assert.match(poolSrc, /read_ini_value "\$\{AVD_HOME\}\/\$\{GOLDEN\}\.avd\/snapshots\/\$\{SNAPSHOT\}\/hardware\.ini" "hw\.cpu\.ncore"/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
