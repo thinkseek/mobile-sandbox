@@ -200,16 +200,25 @@ function parseBoolMap(obj, items) {
 }
 
 function parseJudgeJson(raw) {
+  const tryParseObj = (s) => {
+    try {
+      const parsed = JSON.parse(s);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
   if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
   if (typeof raw !== "string") return null;
-  let text = raw.trim();
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced) text = fenced[1].trim();
+  const text = raw.trim();
   if (!text) return null;
-  try {
-    const parsed = JSON.parse(text);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
-  } catch { /* fall through to balanced object scan */ }
+  const direct = tryParseObj(text);
+  if (direct) return direct;
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) {
+    const inner = tryParseObj(fenced[1].trim());
+    if (inner) return inner;
+  }
   const start = text.indexOf("{");
   if (start < 0) return null;
   let depth = 0;
@@ -227,14 +236,7 @@ function parseJudgeJson(raw) {
     else if (ch === "{") depth += 1;
     else if (ch === "}") {
       depth -= 1;
-      if (depth === 0) {
-        try {
-          const parsed = JSON.parse(text.slice(start, i + 1));
-          return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
-        } catch {
-          return null;
-        }
-      }
+      if (depth === 0) return tryParseObj(text.slice(start, i + 1));
     }
   }
   return null;

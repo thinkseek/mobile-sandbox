@@ -3140,12 +3140,29 @@ test("Wave 1 hardening: strict verifier booleans, fenced/truncated JSON fail-clo
   const trueStrRes = await verifyTask({ goal: "save", rubric, bundle, swapCheck: false, callJudge: async () => '{"essential":{"e1":"true"}}' });
   assert.equal(trueStrRes.verdict, "pass");
 
-  // F3: fenced/prose JSON parses; empty/truncated JSON fails closed without throwing.
+  // F3: fenced/prose JSON parses; valid JSON with inner fence is parsed intact; empty/truncated JSON fails closed without throwing.
   const fencedRes = await verifyTask({
     goal: "save", rubric, bundle, swapCheck: false,
     callJudge: async () => 'Sure!\n```json\n{"essential":{"e1":true}}\n```',
   });
   assert.equal(fencedRes.verdict, "pass");
+  const innerFencePacked = await evaluateRubricPacked({
+    goal: "save", rubric, bundle, swapCheck: false,
+    callJudge: async () => '{"essential":{"e1":true},"notes":"Saw ```Saved``` in UI"}',
+  });
+  assert.equal(innerFencePacked.essential_missing, 0);
+  assert.equal(innerFencePacked.judge_confident, true);
+  const proseInnerFencePacked = await evaluateRubricPacked({
+    goal: "save", rubric, bundle, swapCheck: false,
+    callJudge: async () => 'Result: {"essential":{"e1":true},"notes":"Saw ```Saved``` in UI"}',
+  });
+  assert.equal(proseInnerFencePacked.essential_missing, 0);
+  assert.equal(proseInnerFencePacked.judge_confident, true);
+  const proseInnerFenceRes = await verifyTask({
+    goal: "save", rubric, bundle, swapCheck: false,
+    callJudge: async () => 'Result: {"essential":{"e1":true},"notes":"Saw ```Saved``` in UI"}',
+  });
+  assert.equal(proseInnerFenceRes.verdict, "pass");
   const emptyRes = await verifyTask({ goal: "save", rubric, bundle, swapCheck: false, callJudge: async () => "" });
   assert.equal(emptyRes.verdict, "fail");
   assert.equal((await evaluateRubricPacked({ goal: "save", rubric, bundle, swapCheck: false, callJudge: async () => "" })).judge_confident, false);
