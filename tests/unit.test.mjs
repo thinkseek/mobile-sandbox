@@ -3217,3 +3217,59 @@ test("Wave 1 hardening: strict verifier booleans, fenced/truncated JSON fail-clo
     await new Promise((r) => gw.server.close(r));
   }
 });
+
+test("R2 hardening: omitted rubric criterion clears confidence and naive baseline propagates judge_confident", async () => {
+  const { runWithJudge } = await import("../benchmarks/eval_baseline.mjs");
+  const bundle = buildEvidenceBundle({
+    l0Ok: true,
+    evidenceGrounded: true,
+    persistenceOk: true,
+    uiText: "Saved",
+  });
+
+  // Omitted required pitfall ID must clear confidence instead of returning pass at 100.
+  const rubricWithPitfall = {
+    essential: [{ id: "e1", desc: "saved" }],
+    important: [],
+    optional: [],
+    pitfall: [{ id: "p1", desc: "spoofed success" }],
+  };
+  const omittedEval = await evaluateRubricPacked({
+    goal: "save",
+    rubric: rubricWithPitfall,
+    bundle,
+    swapCheck: false,
+    callJudge: async () => '{"essential":{"e1":true}}',
+  });
+  assert.equal(omittedEval.judge_confident, false);
+  const omittedRes = await verifyTask({
+    goal: "save",
+    rubric: rubricWithPitfall,
+    bundle,
+    swapCheck: false,
+    callJudge: async () => '{"essential":{"e1":true}}',
+  });
+  assert.equal(omittedRes.verdict, "escalate_l2");
+
+  // Important-only rubric with empty judge response must NOT pass at 70 in naive baseline.
+  const importantOnly = {
+    id: "imp-only",
+    family: "regression",
+    ground_truth: "fail",
+    goal: "check badge",
+    rubric: {
+      essential: [],
+      important: [{ id: "i1", desc: "badge shown" }],
+      optional: [],
+      pitfall: [],
+    },
+    bundle,
+  };
+  const report = await runWithJudge([importantOnly], () => ({
+    chars: 0,
+    call: async () => "",
+  }));
+  assert.equal(report.naive_baseline.outcomes[0].verdict, "escalate_l2");
+  assert.equal(report.naive_baseline.fp, 0);
+  assert.equal(report.naive_baseline.escalated_neg, 1);
+});

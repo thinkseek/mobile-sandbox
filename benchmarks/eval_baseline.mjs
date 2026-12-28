@@ -149,7 +149,7 @@ export async function runWithJudge(scenarios, makeCaller) {
       essential_missing: nJudged.essential_missing,
       important_hits: nJudged.important_hits, important_total: nJudged.important_total,
       optional_hits: nJudged.optional_hits, optional_total: nJudged.optional_total,
-      judge_confident: true, rollouts_agree: true,
+      judge_confident: nJudged.judge_confident, rollouts_agree: true,
     });
     naiveRows.push({ id: sc.id, family: sc.family, ground_truth: sc.ground_truth, verdict: nOut.verdict, score: nOut.score, judge_calls: 1, prompt_chars: nCaller.chars, latency_ms: Date.now() - tn0 });
 
@@ -334,7 +334,9 @@ async function main() {
   throw new Error("pass --export-dir, (--score-file | --merge-dir) + --scenarios-file, or --judge-url");
 }
 
-main().catch((err) => {
-  console.error(`eval_baseline error: ${err?.message || err}`);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+  main().catch((err) => {
+    console.error(`eval_baseline error: ${err?.message || err}`);
+    process.exit(1);
+  });
+}
