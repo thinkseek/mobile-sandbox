@@ -1,8 +1,3 @@
-# Drop-in GitHub Actions workflow template.
-# Activate once the git/gh credential has `workflow` scope:
-#   mkdir -p .github/workflows
-#   cp docs/ci-workflow.template.yml .github/workflows/ci.yml
-#   # Add ".github/workflows/ci.yml" to docs/feature-map/registry.json, then commit & push.
 name: CI
 
 on:

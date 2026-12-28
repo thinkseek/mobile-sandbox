@@ -129,12 +129,7 @@ curl -s -X POST http://127.0.0.1:8796/env/batch -H 'Content-Type: application/js
 npm run check:ci        # 等价于 bash scripts/check-ci.sh
 ```
 
-当前 GitHub OAuth 凭据缺 `workflow` scope 时，仓库保留即拷即用的工作流模板 [docs/ci-workflow.template.yml](docs/ci-workflow.template.yml)。补齐权限后两行即可启用：
-
-```bash
-mkdir -p .github/workflows && cp docs/ci-workflow.template.yml .github/workflows/ci.yml
-# 随后将 ".github/workflows/ci.yml" 加入 docs/feature-map/registry.json 并提交推送
-```
+GitHub Actions 工作流 [.github/workflows/ci.yml](.github/workflows/ci.yml) 已启用，会在每个 PR 与 `main` 推送上自动执行 `bash scripts/check-ci.sh`。
 
 ## 安全边界
 
