@@ -15,6 +15,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { runHoneypotScenarios } from "./web_honeypots.mjs";
 import { buildRubricPrompt, decideVerifiedOutcome, evaluateRubricPacked, verifyTask } from "../src/verifier.mjs";
 
@@ -334,7 +335,17 @@ async function main() {
   throw new Error("pass --export-dir, (--score-file | --merge-dir) + --scenarios-file, or --judge-url");
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(selfPath);
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(selfPath);
+  }
+}
+
+if (isMainEntry()) {
   main().catch((err) => {
     console.error(`eval_baseline error: ${err?.message || err}`);
     process.exit(1);

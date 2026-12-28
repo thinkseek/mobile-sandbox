@@ -3273,3 +3273,23 @@ test("R2 hardening: omitted rubric criterion clears confidence and naive baselin
   assert.equal(report.naive_baseline.fp, 0);
   assert.equal(report.naive_baseline.escalated_neg, 1);
 });
+
+test("R3 hardening: eval_baseline CLI runs when invoked via symlink with spaces in path", () => {
+  const target = fileURLToPath(new URL("../benchmarks/eval_baseline.mjs", import.meta.url));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ms-eval link "));
+  try {
+    const linkPath = path.join(tmp, "eval baseline link.mjs");
+    const outDir = path.join(tmp, "out");
+    fs.symlinkSync(target, linkPath);
+    const out = execFileSync(
+      process.execPath,
+      [linkPath, "--export-dir", outDir, "--count", "2", "--no-screenshots"],
+      { encoding: "utf8" },
+    );
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.ok, true);
+    assert.ok(fs.existsSync(path.join(outDir, "prompts.json")));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
