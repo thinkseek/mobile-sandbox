@@ -977,6 +977,130 @@ test("Cairn loop_next governs self-correcting retry, no-progress circuit breaker
   }
 });
 
+test("validateVerifyConfig enforces PA-aligned bounds, shapes, sms_limit clamp, and settings_keys dedupe", async () => {
+  const gw = createSandboxGateway({
+    host: "127.0.0.1", port: 0, idlePauseMs: 0,
+    fleet: [{ id: "u1", avd: "sandbox_u1", width: 540, height: 960, grpcClient: { async getVmState() { return { code: 1, state: "RUNNING" }; }, async setVmState() { return { code: 1, state: "RUNNING" }; }, close() {} } }],
+  });
+  const validate = gw.rlEnv.verifyConfigValidator;
+  assert.equal(typeof validate, "function");
+  const expectInvalid = (cfg, code, msgRe) => {
+    assert.throws(
+      () => validate(cfg),
+      (err) => err?.status === 400 && err?.code === code && (!msgRe || msgRe.test(String(err?.message || ""))),
+      `expected ${code} for ${JSON.stringify(cfg)}`,
+    );
+  };
+  const base = { expected_package: "com.android.settings" };
+
+  // Array count caps.
+  expectInvalid({ expected_ui_text: Array.from({ length: 17 }, (_, i) => `t${i}`) }, "invalid_verify", /expected_ui_text.*at most 16/);
+  expectInvalid({ forbidden_ui_text: Array.from({ length: 17 }, (_, i) => `t${i}`) }, "invalid_verify", /forbidden_ui_text.*at most 16/);
+  expectInvalid({ expected_notifications: Array.from({ length: 17 }, () => ({ contains: "x" })) }, "invalid_verify", /expected_notifications.*at most 16/);
+  expectInvalid({ file_checks: Array.from({ length: 17 }, (_, i) => ({ path: `/sdcard/f${i}.txt` })) }, "invalid_verify", /file_checks.*at most 16/);
+  expectInvalid({ content_queries: Array.from({ length: 9 }, () => ({ uri: "content://a/b" })) }, "invalid_verify", /content_queries.*at most 8/);
+  expectInvalid({ settings_keys: Array.from({ length: 17 }, (_, i) => ({ namespace: "global", key: `k${i}`, expected: "1" })) }, "too_many_settings_keys");
+  expectInvalid({ expected_ui_text: "not-array" }, "invalid_verify", /expected_ui_text.*array/);
+  expectInvalid({ file_checks: {} }, "invalid_verify", /file_checks.*array/);
+  expectInvalid({ content_queries: "nope" }, "invalid_verify", /content_queries.*array/);
+  expectInvalid({ expected_notifications: "nope" }, "invalid_verify", /expected_notifications.*array/);
+
+  // String length caps and item shape.
+  expectInvalid({ expected_ui_text: ["x".repeat(201)] }, "invalid_verify", /invalid expected_ui_text entry/);
+  expectInvalid({ expected_ui_text: ["  "] }, "invalid_verify", /invalid expected_ui_text entry/);
+  expectInvalid({ expected_ui_text: [42] }, "invalid_verify", /invalid expected_ui_text entry/);
+  expectInvalid({ forbidden_ui_text: ["x".repeat(201)] }, "invalid_verify", /invalid forbidden_ui_text entry/);
+  expectInvalid({ expected_notifications: [{ contains: "" }] }, "invalid_verify", /invalid expected_notifications entry/);
+  expectInvalid({ expected_notifications: [{ contains: "x".repeat(201) }] }, "invalid_verify", /invalid expected_notifications entry/);
+  expectInvalid({ expected_notifications: [null] }, "invalid_verify", /invalid expected_notifications entry/);
+  expectInvalid({ expected_notifications: [{ contains: "ok", package: "bad pkg" }] }, "invalid_verify", /invalid expected_notifications package/);
+
+  // Oversized nonce.
+  expectInvalid({ nonce: "n".repeat(257) }, "invalid_verify", /nonce.*256/);
+  assert.equal(validate({ nonce: "n".repeat(256) }).nonce.length, 256);
+
+  // file_checks shape/type validation.
+  expectInvalid({ file_checks: [null] }, "invalid_verify", /invalid file_checks entry/);
+  expectInvalid({ file_checks: [["/sdcard/a"]] }, "invalid_verify", /invalid file_checks entry/);
+  expectInvalid({ file_checks: [{ path: "/sdcard/../etc/passwd" }] }, "invalid_verify", /invalid file_checks path/);
+  expectInvalid({ file_checks: [{ path: "" }] }, "invalid_verify", /invalid file_checks path/);
+  expectInvalid({ file_checks: [{ path: "/sdcard/a", exists: "yes" }] }, "invalid_verify", /file_checks\.exists must be a boolean/);
+  expectInvalid({ file_checks: [{ path: "/sdcard/a", sha256: "deadbeef" }] }, "invalid_verify", /invalid file_checks\.sha256/);
+  expectInvalid({ file_checks: [{ path: "/sdcard/a", contains: "" }] }, "invalid_verify", /invalid file_checks\.contains/);
+  expectInvalid({ file_checks: [{ path: "/sdcard/a", contains: "x".repeat(201) }] }, "invalid_verify", /invalid file_checks\.contains/);
+  expectInvalid({ file_checks: [{ path: "/sdcard/a", contains: 7 }] }, "invalid_verify", /invalid file_checks\.contains/);
+  const validFileCfg = validate({
+    file_checks: [{
+      path: " /sdcard/a.txt ",
+      exists: true,
+      sha256: "A".repeat(64),
+      contains: "hello",
+    }],
+  });
+  assert.deepEqual(validFileCfg.fileChecks, [{ path: "/sdcard/a.txt", exists: true, sha256: "a".repeat(64), contains: "hello" }]);
+
+  // content_queries shape/type validation.
+  expectInvalid({ content_queries: [null] }, "invalid_verify", /invalid content_queries entry/);
+  expectInvalid({ content_queries: [["content://a/b"]] }, "invalid_verify", /invalid content_queries entry/);
+  expectInvalid({ content_queries: [{ uri: "http://example.com" }] }, "invalid_verify", /invalid content_queries\.uri/);
+  expectInvalid({ content_queries: [{ uri: "content://a/b", projection: "x" }] }, "invalid_verify", /invalid content_queries\.projection/);
+  expectInvalid({ content_queries: [{ uri: "content://a/b", projection: ["bad col"] }] }, "invalid_verify", /invalid content_queries\.projection/);
+  expectInvalid({ content_queries: [{ uri: "content://a/b", projection: Array.from({ length: 17 }, () => "c") }] }, "invalid_verify", /invalid content_queries\.projection/);
+  expectInvalid({ content_queries: [{ uri: "content://a/b", where: "x".repeat(201) }] }, "invalid_verify", /invalid content_queries\.where/);
+  expectInvalid({ content_queries: [{ uri: "content://a/b", where: "a\nb" }] }, "invalid_verify", /invalid content_queries\.where/);
+  expectInvalid({ content_queries: [{ uri: "content://a/b", limit: 0 }] }, "invalid_verify", /invalid content_queries\.limit/);
+  expectInvalid({ content_queries: [{ uri: "content://a/b", limit: 201 }] }, "invalid_verify", /invalid content_queries\.limit/);
+  expectInvalid({ content_queries: [{ uri: "content://a/b", limit: 1.5 }] }, "invalid_verify", /invalid content_queries\.limit/);
+  expectInvalid({ content_queries: [{ uri: "content://a/b", min_rows: -1 }] }, "invalid_verify", /invalid content_queries\.min_rows/);
+  expectInvalid({ content_queries: [{ uri: "content://a/b", min_rows: 201 }] }, "invalid_verify", /invalid content_queries\.min_rows/);
+  expectInvalid({ content_queries: [{ uri: "content://a/b", contains: "" }] }, "invalid_verify", /invalid content_queries\.contains/);
+  expectInvalid({ content_queries: [{ uri: "content://a/b", contains: "x".repeat(201) }] }, "invalid_verify", /invalid content_queries\.contains/);
+  const validQueryCfg = validate({
+    content_queries: [{ uri: " content://com.example/items ", projection: [" _id ", "body"] }],
+  });
+  assert.deepEqual(validQueryCfg.contentQueries, [{
+    uri: "content://com.example/items",
+    projection: ["_id", "body"],
+    where: "",
+    limit: 50,
+    min_rows: 1,
+  }]);
+
+  // sms_limit clamp mirrors PA: Math.max(1, Math.min(20, Math.trunc(Number(v)) || 5)).
+  const smsLimitOf = (sms_limit) => validate({ ...base, ...(sms_limit === undefined ? {} : { sms_limit }) }).smsLimit;
+  assert.equal(smsLimitOf(undefined), 5);
+  assert.equal(smsLimitOf(1), 1);
+  assert.equal(smsLimitOf(7), 7);
+  assert.equal(smsLimitOf("12"), 12);
+  assert.equal(smsLimitOf(20), 20);
+  assert.equal(smsLimitOf(21), 20);
+  assert.equal(smsLimitOf(1e6), 20);
+  assert.equal(smsLimitOf(0), 5);
+  assert.equal(smsLimitOf(-3), 1);
+  assert.equal(smsLimitOf("abc"), 5);
+  assert.equal(smsLimitOf(2.9), 2);
+
+  // settings_keys dedupe preserves first occurrence.
+  const dedupCfg = validate({
+    settings_keys: [
+      { namespace: "global", key: "airplane_mode_on", expected: "1" },
+      { namespace: "global", key: "airplane_mode_on", expected: "0" },
+      { namespace: "secure", key: "enabled_accessibility_services", expected: "x" },
+      { namespace: "global", key: "airplane_mode_on", expected: "0" },
+    ],
+  });
+  assert.deepEqual(dedupCfg.settingsKeys, [
+    { namespace: "global", key: "airplane_mode_on", expected: "1" },
+    { namespace: "secure", key: "enabled_accessibility_services", expected: "x" },
+  ]);
+
+  // Normalized expected_* lists trim whitespace.
+  const trimmedCfg = validate({ expected_ui_text: ["  Hello  "], forbidden_ui_text: ["  Crash  "] });
+  assert.deepEqual(trimmedCfg.expectedUiText, ["Hello"]);
+  assert.deepEqual(trimmedCfg.forbiddenUiText, ["Crash"]);
+  await gw.close();
+});
+
 test("launchAndroidPackage prefers resolve-activity + non-blocking am start and falls back to monkey", async () => {
   const calls1 = [];
   await launchAndroidPackage("com.thinkseek.msarm64", {
