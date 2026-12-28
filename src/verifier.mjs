@@ -127,9 +127,9 @@ export function decideVerifiedOutcome(input = {}) {
  */
 export function buildEvidenceBundle({
   l0Checks = {},
-  persistenceOk = true,
+  persistenceOk = false,
   nonceRequired = false,
-  nonceVerified = true,
+  nonceVerified = false,
   beforeHash = "",
   afterHash = "",
   dbDiff = null,
@@ -184,9 +184,9 @@ export function buildEvidenceBundle({
 }
 
 function parseBoolMap(obj, items) {
-  const out = {};
+  const out = Object.create(null);
   for (const item of items) {
-    out[item.id] = Boolean(obj?.[item.id]);
+    out[item.id] = obj != null && Object.hasOwn(obj, item.id) && obj[item.id] === true;
   }
   return out;
 }

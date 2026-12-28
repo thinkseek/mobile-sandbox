@@ -1,15 +1,17 @@
 // 0600 local test-account credential vault.
 // Keeps real test-account credentials outside Git/Docker images and redacts secrets in logs.
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-const SECRET_RE = /(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{12,}|(["']?(?:password|passwd|token|secret|otp|api_key)["']?\s*[=:]\s*["']?)[^\s"',;}]{4,})/gi;
+const SECRET_RE = /(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{12,}|(["']?(?:password|passwd|token|secret|otp|api_key)["']?\s*[=:]\s*")((?:\\.|[^"\\])+)|(["']?(?:password|passwd|token|secret|otp|api_key)["']?\s*[=:]\s*')((?:\\.|[^'\\])+)|(["']?(?:password|passwd|token|secret|otp|api_key)["']?\s*[=:]\s*)(?:Bearer\s+[A-Za-z0-9._~+/=-]+|[^\s"',;}]+))/gi;
 
 export function redactSecrets(input) {
-  return String(input ?? "").replace(SECRET_RE, (m, _g1, prefix) =>
-    prefix ? `${prefix}[REDACTED]` : m.startsWith("Bearer") ? "Bearer [REDACTED]" : "[REDACTED]"
-  );
+  return String(input ?? "").replace(SECRET_RE, (m, _g1, dqPrefix, _dqVal, sqPrefix, _sqVal, rawPrefix) => {
+    const prefix = dqPrefix ?? sqPrefix ?? rawPrefix;
+    return prefix ? `${prefix}[REDACTED]` : m.startsWith("Bearer") ? "Bearer [REDACTED]" : "[REDACTED]";
+  });
 }
 
 export class AccountVault {
@@ -20,16 +22,12 @@ export class AccountVault {
   }
 
   load() {
+    let fd;
     try {
-      const st = fs.statSync(this.filePath);
-      if ((st.mode & 0o077) !== 0) {
-        try { fs.chmodSync(this.filePath, 0o600); } catch {}
-      }
-      const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("vault root must be a JSON object");
-      }
-      this.entries = Object.assign(Object.create(null), parsed);
+      fd = fs.openSync(
+        this.filePath,
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0),
+      );
     } catch (err) {
       if (err?.code === "ENOENT") {
         this.entries = Object.create(null);
@@ -37,15 +35,47 @@ export class AccountVault {
       }
       throw new Error(`failed to load vault ${this.filePath}: ${err?.message || err}`);
     }
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) {
+        throw new Error(`vault path is not a regular file: ${this.filePath}`);
+      }
+      if ((st.mode & 0o077) !== 0) {
+        try {
+          fs.fchmodSync(fd, 0o600);
+        } catch (err) {
+          throw new Error(`could not restrict vault permissions: ${err.message}`, { cause: err });
+        }
+      }
+      const parsed = JSON.parse(fs.readFileSync(fd, "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("vault root must be a JSON object");
+      }
+      this.entries = Object.assign(Object.create(null), parsed);
+    } catch (err) {
+      throw new Error(`failed to load vault ${this.filePath}: ${err?.message || err}`);
+    } finally {
+      fs.closeSync(fd);
+    }
     return this;
   }
 
   save() {
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${this.filePath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.entries, null, 2) + "\n", { mode: 0o600 });
-    fs.renameSync(tmp, this.filePath);
-    try { fs.chmodSync(this.filePath, 0o600); } catch {}
+    const tmp = `${this.filePath}.${randomUUID()}.tmp`;
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    try {
+      try {
+        fs.fchmodSync(fd, 0o600);
+        fs.writeFileSync(fd, JSON.stringify(this.entries, null, 2) + "\n");
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, this.filePath);
+    } catch (err) {
+      fs.rmSync(tmp, { force: true });
+      throw err;
+    }
   }
 
   set(id, { app = "", username = "", password = "", phone = "", email = "", snapshot = "", notes = "" } = {}) {

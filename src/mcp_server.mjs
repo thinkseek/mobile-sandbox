@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const PKG_VERSION = (() => {
   try {
@@ -72,14 +72,22 @@ export async function handleMcpRequest(msg, {
     jsonrpc: "2.0", id,
     result: { isError, content: [{ type: "text", text: JSON.stringify(obj) }] },
   });
-  const get = async (route, extra = "") => {
-    const r = await fetchImpl(`${base}${route}${qs(args, extra)}`, { headers: headers() });
-    return textOut(await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` })), !r.ok);
+  const request = async (route, options) => {
+    try {
+      const r = await fetchImpl(`${base}${route}`, { ...options, redirect: "error" });
+      let data;
+      try {
+        data = await r.json();
+      } catch {
+        return textOut({ ok: false, error: `invalid JSON response (HTTP ${r.status})` }, true);
+      }
+      return textOut(data, !r.ok);
+    } catch (err) {
+      return textOut({ error: String(err?.message || err) }, true);
+    }
   };
-  const post = async (route, body = {}) => {
-    const r = await fetchImpl(`${base}${route}${qs(args)}`, { method: "POST", headers: headers(true), body: JSON.stringify(body) });
-    return textOut(await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` })), !r.ok);
-  };
+  const get = (route, extra = "") => request(`${route}${qs(args, extra)}`, { headers: headers() });
+  const post = (route, body = {}) => request(`${route}${qs(args)}`, { method: "POST", headers: headers(true), body: JSON.stringify(body) });
 
   const DEVICE_POST_ROUTES = Object.freeze({
     battery: "/device/battery",
@@ -106,13 +114,15 @@ export async function handleMcpRequest(msg, {
 
   try {
     if (name === "mobile_screenshot") {
-      const fRes = await fetchImpl(`${base}/frame.png${qs(args, args.fresh ? "fresh=1" : "")}`, { headers: headers() });
+      const fRes = await fetchImpl(`${base}/frame.png${qs(args, args.fresh ? "fresh=1" : "")}`, { headers: headers(), redirect: "error" });
       if (!fRes.ok) return textOut({ error: `HTTP ${fRes.status}` }, true);
       const b64 = Buffer.from(await fRes.arrayBuffer()).toString("base64");
       const content = [{ type: "image", data: b64, mimeType: "image/png" }];
       if (args.include_hierarchy !== false) {
-        const hRes = await fetchImpl(`${base}/hierarchy${qs(args)}`, { headers: headers() });
-        if (hRes.ok) content.push({ type: "text", text: await hRes.text() });
+        try {
+          const hRes = await fetchImpl(`${base}/hierarchy${qs(args)}`, { headers: headers(), redirect: "error" });
+          if (hRes.ok) content.push({ type: "text", text: await hRes.text() });
+        } catch {}
       }
       return { jsonrpc: "2.0", id, result: { isError: false, content } };
     }
@@ -191,6 +201,7 @@ export async function runMcpStdio() {
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) &&
+    fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
   runMcpStdio();
 }
