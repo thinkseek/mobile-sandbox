@@ -3152,6 +3152,17 @@ test("Wave 1 hardening: strict verifier booleans, fenced/truncated JSON fail-clo
   });
   assert.equal(innerFencePacked.essential_missing, 0);
   assert.equal(innerFencePacked.judge_confident, true);
+  const innerFenceRes = await verifyTask({
+    goal: "save", rubric, bundle, swapCheck: false,
+    callJudge: async () => '{"essential":{"e1":true},"notes":"Saw ```Saved``` in UI"}',
+  });
+  assert.equal(innerFenceRes.verdict, "pass");
+  const arrResp = '[{"essential":{"e1":true}}]';
+  assert.equal((await evaluateRubricPacked({ goal: "save", rubric, bundle, swapCheck: false, callJudge: async () => arrResp })).judge_confident, false);
+  assert.equal((await verifyTask({ goal: "save", rubric, bundle, swapCheck: false, callJudge: async () => arrResp })).verdict, "fail");
+  const fencedArrResp = '```json\n[{"essential":{"e1":true}}]\n```';
+  assert.equal((await evaluateRubricPacked({ goal: "save", rubric, bundle, swapCheck: false, callJudge: async () => fencedArrResp })).judge_confident, false);
+  assert.equal((await verifyTask({ goal: "save", rubric, bundle, swapCheck: false, callJudge: async () => fencedArrResp })).verdict, "fail");
   const proseInnerFencePacked = await evaluateRubricPacked({
     goal: "save", rubric, bundle, swapCheck: false,
     callJudge: async () => 'Result: {"essential":{"e1":true},"notes":"Saw ```Saved``` in UI"}',
@@ -3296,16 +3307,33 @@ test("R3 hardening: eval_baseline CLI runs when invoked via symlink with spaces 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ms-eval link "));
   try {
     const linkPath = path.join(tmp, "eval baseline link.mjs");
-    const outDir = path.join(tmp, "out");
+    const scenFile = path.join(tmp, "scenarios.json");
+    const respFile = path.join(tmp, "responses.json");
+    const outFile = path.join(tmp, "report.json");
+    const bundle = buildEvidenceBundle({ l0Checks: { no_crash: true }, persistenceOk: true, uiText: "Saved" });
+    fs.writeFileSync(scenFile, JSON.stringify([{
+      id: "s1",
+      family: "smoke",
+      ground_truth: "pass",
+      goal: "save",
+      rubric: { essential: [{ id: "e1", desc: "saved" }], important: [], optional: [], pitfall: [] },
+      bundle,
+    }]));
+    fs.writeFileSync(respFile, JSON.stringify({
+      "s1:naive": '{"essential":{"e1":true}}',
+      "s1:hardened_fwd": '{"essential":{"e1":true}}',
+      "s1:hardened_rev": '{"essential":{"e1":true}}',
+    }));
     fs.symlinkSync(target, linkPath);
-    const out = execFileSync(
+    execFileSync(
       process.execPath,
-      [linkPath, "--export-dir", outDir, "--count", "2", "--no-screenshots"],
+      [linkPath, "--scenarios-file", scenFile, "--score-file", respFile, "--out-report", outFile],
       { encoding: "utf8" },
     );
-    const parsed = JSON.parse(out);
-    assert.equal(parsed.ok, true);
-    assert.ok(fs.existsSync(path.join(outDir, "prompts.json")));
+    assert.ok(fs.existsSync(outFile));
+    const parsed = JSON.parse(fs.readFileSync(outFile, "utf8"));
+    assert.equal(parsed.naive_baseline.tp, 1);
+    assert.equal(parsed.hardened_cascade.tp, 1);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
