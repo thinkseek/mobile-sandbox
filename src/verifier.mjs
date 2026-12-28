@@ -185,10 +185,59 @@ export function buildEvidenceBundle({
 
 function parseBoolMap(obj, items) {
   const out = Object.create(null);
+  let confident = true;
   for (const item of items) {
-    out[item.id] = obj != null && Object.hasOwn(obj, item.id) && obj[item.id] === true;
+    const has = obj != null && Object.hasOwn(obj, item.id);
+    const v = has ? obj[item.id] : undefined;
+    if (v === true || v === "true") out[item.id] = true;
+    else if (v === false || v === "false") out[item.id] = false;
+    else {
+      out[item.id] = false;
+      confident = false;
+    }
   }
-  return out;
+  return { map: out, confident };
+}
+
+function parseJudgeJson(raw) {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+  if (typeof raw !== "string") return null;
+  let text = raw.trim();
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) text = fenced[1].trim();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch { /* fall through to balanced object scan */ }
+  const start = text.indexOf("{");
+  if (start < 0) return null;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === "\"") inStr = false;
+      continue;
+    }
+    if (ch === "\"") inStr = true;
+    else if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          const parsed = JSON.parse(text.slice(start, i + 1));
+          return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
 }
 
 function countChecks(map, items, wantTrue) {
@@ -249,19 +298,34 @@ export async function evaluateRubricPacked({
   const runOnce = async (reverse) => {
     const prompt = buildRubricPrompt({ goal, rubric, bundle, reverse, hardened });
     const raw = await callJudge(prompt);
-    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    const parsed = parseJudgeJson(raw);
+    if (!parsed) {
+      return {
+        essential: parseBoolMap({}, essential).map,
+        important: parseBoolMap({}, important).map,
+        optional: parseBoolMap({}, optional).map,
+        pitfall: parseBoolMap({}, pitfall).map,
+        confident: false,
+      };
+    }
+    const ess = parseBoolMap(parsed.essential ?? parsed, essential);
+    const imp = parseBoolMap(parsed.important ?? parsed, important);
+    const opt = parseBoolMap(parsed.optional ?? parsed, optional);
+    const pit = parseBoolMap(parsed.pitfall ?? parsed, pitfall);
     return {
-      essential: parseBoolMap(parsed?.essential ?? parsed, essential),
-      important: parseBoolMap(parsed?.important ?? parsed, important),
-      optional: parseBoolMap(parsed?.optional ?? parsed, optional),
-      pitfall: parseBoolMap(parsed?.pitfall ?? parsed, pitfall),
+      essential: ess.map,
+      important: imp.map,
+      optional: opt.map,
+      pitfall: pit.map,
+      confident: ess.confident && imp.confident && opt.confident && pit.confident,
     };
   };
 
   const first = await runOnce(false);
-  let judgeConfident = true;
+  let judgeConfident = first.confident;
   if (swapCheck) {
     const second = await runOnce(true);
+    if (!second.confident) judgeConfident = false;
     for (const item of essential) {
       if (first.essential[item.id] !== second.essential[item.id]) judgeConfident = false;
     }

@@ -303,21 +303,27 @@ async function main() {
   if (judgeUrl) {
     const model = flag("--judge-model", "default");
     const tokenEnv = flag("--judge-token-env");
+    const maxTokens = Math.max(512, Math.trunc(Number(flag("--judge-max-tokens", "4096")) || 4096));
+    const usesReasoningTokenApi = /^(?:gpt-|o[134]\b)/i.test(String(model));
     const token = tokenEnv ? (process.env[tokenEnv] || "") : "";
     const report = await runWithJudge(scenarios, () => {
       const state = { chars: 0 };
       state.call = async (prompt) => {
         state.chars += prompt.length;
+        const body = usesReasoningTokenApi
+          ? { model, max_completion_tokens: maxTokens, messages: [{ role: "user", content: prompt }] }
+          : { model, temperature: 0, max_tokens: maxTokens, messages: [{ role: "user", content: prompt }] };
         const res = await fetch(judgeUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-          body: JSON.stringify({ model, temperature: 0, max_tokens: 512, messages: [{ role: "user", content: prompt }] }),
+          body: JSON.stringify(body),
         });
-        if (!res.ok) throw new Error(`judge HTTP ${res.status}`);
+        if (!res.ok) {
+          const errText = await res.text().catch(() => "");
+          throw new Error(`judge HTTP ${res.status}: ${errText.slice(0, 240)}`);
+        }
         const data = await res.json();
-        const text = String(data?.choices?.[0]?.message?.content || "");
-        const m = text.match(/\{[\s\S]*\}/);
-        return m ? m[0] : text;
+        return String(data?.choices?.[0]?.message?.content || "");
       };
       return state;
     });

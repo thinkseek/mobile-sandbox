@@ -32,7 +32,7 @@ import { SIMSLIM_KEEP_ALLOWLIST, buildSimctlArgs, buildSimslimArgs } from "../sr
 import { createSandboxGateway } from "../src/gateway.mjs";
 import { MCP_TOOLS, handleMcpRequest } from "../src/mcp_server.mjs";
 import { launchAndroidPackage, parseAgentAction, runVerifiedLoop, runVisionTask } from "../src/vision_agent.mjs";
-import { buildEvidenceBundle, decideVerifiedOutcome, findUnresolvedWriteErrors, runKernelInvariantChecks, verifyTask } from "../src/verifier.mjs";
+import { buildEvidenceBundle, decideVerifiedOutcome, evaluateRubricPacked, findUnresolvedWriteErrors, runKernelInvariantChecks, verifyTask } from "../src/verifier.mjs";
 import { NetworkRecorder, captureAndroidEvidence, captureEvidenceWithRestart } from "../src/evidence_collector.mjs";
 import { BENCHMARK_FAMILIES, buildBenchmarkScenarioDefs } from "../benchmarks/web_honeypots.mjs";
 import {
@@ -3118,4 +3118,102 @@ test("security regressions: vault redaction/chmod/symlink, MCP no-redirect, veri
     callJudge: async () => ({ essential: { saved: "false" }, important: {}, optional: {}, pitfall: {} }),
   });
   assert.equal(badBoolCheck.verdict, "fail");
+});
+
+test("Wave 1 hardening: strict verifier booleans, fenced/truncated JSON fail-closed, astra VLM payload, symlink MCP & HTTP/1.0 empty Host guard", async () => {
+  const net = await import("node:net");
+  const { spawnSync } = await import("node:child_process");
+
+  // F1: string "false" / "0" must NOT coerce to true via Boolean().
+  const bundle = buildEvidenceBundle({
+    l0Ok: true,
+    evidenceGrounded: true,
+    persistenceOk: true,
+    uiText: "Saved",
+  });
+  const rubric = { essential: [{ id: "e1", desc: "saved" }], important: [], optional: [], pitfall: [] };
+  const falseStrRes = await verifyTask({ goal: "save", rubric, bundle, swapCheck: false, callJudge: async () => '{"e1":"false"}' });
+  assert.equal(falseStrRes.verdict, "fail");
+  const zeroStrRes = await verifyTask({ goal: "save", rubric, bundle, swapCheck: false, callJudge: async () => '{"e1":"0"}' });
+  assert.equal(zeroStrRes.verdict, "fail");
+  assert.equal((await evaluateRubricPacked({ goal: "save", rubric, bundle, swapCheck: false, callJudge: async () => '{"e1":"0"}' })).judge_confident, false);
+  const trueStrRes = await verifyTask({ goal: "save", rubric, bundle, swapCheck: false, callJudge: async () => '{"essential":{"e1":"true"}}' });
+  assert.equal(trueStrRes.verdict, "pass");
+
+  // F3: fenced/prose JSON parses; empty/truncated JSON fails closed without throwing.
+  const fencedRes = await verifyTask({
+    goal: "save", rubric, bundle, swapCheck: false,
+    callJudge: async () => 'Sure!\n```json\n{"essential":{"e1":true}}\n```',
+  });
+  assert.equal(fencedRes.verdict, "pass");
+  const emptyRes = await verifyTask({ goal: "save", rubric, bundle, swapCheck: false, callJudge: async () => "" });
+  assert.equal(emptyRes.verdict, "fail");
+  assert.equal((await evaluateRubricPacked({ goal: "save", rubric, bundle, swapCheck: false, callJudge: async () => "" })).judge_confident, false);
+  const truncRes = await verifyTask({ goal: "save", rubric, bundle, swapCheck: false, callJudge: async () => '{"essential":{"e1":tr' });
+  assert.equal(truncRes.verdict, "fail");
+  assert.equal((await evaluateRubricPacked({ goal: "save", rubric, bundle, swapCheck: false, callJudge: async () => '{"essential":{"e1":tr' })).judge_confident, false);
+
+  // F2: gpt-6.2-astra sends max_completion_tokens without temperature/max_tokens.
+  const seenBodies = [];
+  const fakePng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z0AAAAASUVORK5CYII=", "base64");
+  const vRes = await runVisionTask({
+    grpc: {
+      width: 540,
+      height: 960,
+      getScreenshot: async () => fakePng,
+    },
+    dumpHierarchy: async () => "",
+    settleMs: 0,
+    goal: "stop now",
+    maxSteps: 1,
+    vlmUrl: "http://127.0.0.1:1/v1/chat/completions",
+    vlmModel: "gpt-6.2-astra",
+    fetchImpl: async (_url, opts) => {
+      seenBodies.push(JSON.parse(opts.body));
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"done","summary":"ok"}' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), { status: 200 });
+    },
+  });
+  assert.equal(vRes.status, "done");
+  assert.equal(seenBodies[0].max_completion_tokens, 512);
+  assert.equal("max_tokens" in seenBodies[0], false);
+  assert.equal("temperature" in seenBodies[0], false);
+
+  // F4: symlinked bin entrypoint still runs stdio MCP JSON-RPC initialize.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ms-hardening-"));
+  try {
+    const linkPath = path.join(tmp, "mcp-link.mjs");
+    fs.symlinkSync(path.resolve("src/mcp_server.mjs"), linkPath);
+    const mcpRes = spawnSync(process.execPath, [linkPath], {
+      input: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n",
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(mcpRes.status, 0);
+    const parsedMcp = JSON.parse(mcpRes.stdout.trim());
+    assert.equal(parsedMcp.id, 1);
+    assert.equal(parsedMcp.result.serverInfo.name, "mobile-sandbox-mcp");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // F5: raw HTTP/1.0 request without Host header must be rejected with 403 forbidden_host.
+  const gw = createSandboxGateway({ fleet: [], token: "" });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  try {
+    const { port } = gw.server.address();
+    const rawResp = await new Promise((resolve, reject) => {
+      const sock = net.createConnection({ host: "127.0.0.1", port }, () => {
+        sock.write("GET /fleet HTTP/1.0\r\n\r\n");
+      });
+      let buf = "";
+      sock.setEncoding("utf8");
+      sock.on("data", (d) => { buf += d; });
+      sock.on("end", () => resolve(buf));
+      sock.on("error", reject);
+    });
+    assert.match(rawResp, /^HTTP\/1\.\d 403 /);
+    assert.match(rawResp, /forbidden_host/);
+  } finally {
+    await new Promise((r) => gw.server.close(r));
+  }
 });
