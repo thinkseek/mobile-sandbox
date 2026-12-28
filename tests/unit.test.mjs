@@ -3023,3 +3023,99 @@ test("android-clone.sh selective --snapshot + sdcard symlink and android-pool.sh
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("security regressions: vault redaction/chmod/symlink, MCP no-redirect, verifier fail-closed", async () => {
+  // 1. Quoted credentials with spaces/escapes, short explicit keys, and unquoted bearer assignments are redacted completely.
+  assert.equal(redactSecrets('token="Bearer super secret 123"'), 'token="[REDACTED]"');
+  assert.equal(redactSecrets('password="a\\"b c"'), 'password="[REDACTED]"');
+  assert.equal(redactSecrets("password='it\\'s secret'"), "password='[REDACTED]'");
+  assert.equal(redactSecrets("password=abc"), "password=[REDACTED]");
+  const bearerRedacted = redactSecrets("api_key=Bearer supersecret456");
+  assert.equal(bearerRedacted, "api_key=[REDACTED]");
+  assert.equal(redactSecrets(bearerRedacted), bearerRedacted);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-sec-"));
+  const vaultFile = path.join(dir, "vault.json");
+  const targetFile = path.join(dir, "outside.txt");
+  const legacyTmp = `${vaultFile}.tmp`;
+  const vaultLink = path.join(dir, "vault-link.json");
+  try {
+    // 2. AccountVault.save() uses unique wx tmp files, forces 0600 via fchmod, and ignores .tmp symlinks.
+    fs.writeFileSync(targetFile, "untouched");
+    fs.symlinkSync(targetFile, legacyTmp);
+    const v = new AccountVault(vaultFile);
+    v.set("a1", { app: "demo", password: "pw-value-1" });
+    assert.equal(fs.readFileSync(targetFile, "utf8"), "untouched");
+    assert.equal(fs.lstatSync(legacyTmp).isSymbolicLink(), true);
+    assert.equal(fs.statSync(vaultFile).mode & 0o777, 0o600);
+
+    // 3. AccountVault.load() rejects symlinks and fails closed if fchmod fails on a group/world-readable file.
+    fs.symlinkSync(vaultFile, vaultLink);
+    assert.throws(() => new AccountVault(vaultLink), /failed to load vault/);
+    fs.chmodSync(vaultFile, 0o644);
+    const origFchmod = fs.fchmodSync;
+    fs.fchmodSync = () => {
+      throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    };
+    try {
+      assert.throws(() => new AccountVault(vaultFile), /could not restrict vault permissions/);
+    } finally {
+      fs.fchmodSync = origFchmod;
+    }
+    fs.chmodSync(vaultFile, 0o600);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 4. MCP client passes redirect: "error" on regular routes and screenshot fetches; hierarchy redirect keeps image.
+  const seenOpts = [];
+  const fakeFetch = async (url, opts) => {
+    seenOpts.push({ url, redirect: opts?.redirect });
+    if (String(url).includes("/frame.png")) {
+      return new Response(TINY_PNG, { status: 200 });
+    }
+    if (String(url).includes("/hierarchy")) {
+      throw new TypeError("redirect blocked");
+    }
+    return new Response(JSON.stringify({ messages: [] }), { status: 200 });
+  };
+  await handleMcpRequest(
+    { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "mobile_sms_inbox", arguments: { limit: 1 } } },
+    { gatewayUrl: "http://127.0.0.1:9999", token: "tok", fetchImpl: fakeFetch },
+  );
+  const shot = await handleMcpRequest(
+    { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "mobile_screenshot", arguments: {} } },
+    { gatewayUrl: "http://127.0.0.1:9999", token: "tok", fetchImpl: fakeFetch },
+  );
+  assert.equal(seenOpts.length, 3);
+  assert.ok(seenOpts.every((o) => o.redirect === "error"), JSON.stringify(seenOpts));
+  assert.equal(shot.result.isError, false);
+  assert.equal(shot.result.content.length, 1);
+
+  // 5. buildEvidenceBundle({}) fails closed; parseBoolMap ignores inherited prototype keys and non-boolean truthy values.
+  const emptyBundle = buildEvidenceBundle({});
+  assert.equal(emptyBundle.persistence_ok, false);
+  assert.equal(emptyBundle.nonce_verified, false);
+  const baseBundle = buildEvidenceBundle({
+    l0Checks: { no_crash: true },
+    persistenceOk: true,
+    nonceRequired: false,
+    beforeHash: "a",
+    afterHash: "b",
+    uiNodes: [{ role: "text", text: "ok", desc: "" }],
+  });
+  const protoCheck = await verifyTask({
+    goal: "check proto",
+    rubric: { essential: [{ id: "toString" }], important: [{ id: "constructor" }] },
+    bundle: baseBundle,
+    callJudge: async () => ({ essential: {}, important: {}, optional: {}, pitfall: {} }),
+  });
+  assert.equal(protoCheck.verdict, "fail");
+  const badBoolCheck = await verifyTask({
+    goal: "check strict bool",
+    rubric: { essential: [{ id: "saved" }] },
+    bundle: baseBundle,
+    callJudge: async () => ({ essential: { saved: "false" }, important: {}, optional: {}, pitfall: {} }),
+  });
+  assert.equal(badBoolCheck.verdict, "fail");
+});
