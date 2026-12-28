@@ -201,7 +201,15 @@ export async function runMcpStdio() {
   }
 }
 
-if (process.argv[1] && fs.existsSync(process.argv[1]) &&
-    fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+}
+
+if (isMainEntry()) {
   runMcpStdio();
 }

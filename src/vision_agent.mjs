@@ -402,8 +402,12 @@ function parseRetryDelayMs(res, rawBody, attempt) {
 
 async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReasoningEffort = "", timeoutMs = 30000, deadlineMs = 0, systemPrompt, userText, pngBuf, fetchImpl }) {
   const headers = { "Content-Type": "application/json", ...(vlmToken ? { Authorization: `Bearer ${vlmToken}` } : {}) };
+  const usesReasoningTokenApi = /^(?:gpt-|o[134]\b)/i.test(String(vlmModel || ""));
   const payload = JSON.stringify({
-    model: vlmModel, temperature: 0.1, max_tokens: vlmMaxTokens,
+    model: vlmModel,
+    ...(usesReasoningTokenApi
+      ? { max_completion_tokens: vlmMaxTokens }
+      : { temperature: 0.1, max_tokens: vlmMaxTokens }),
     ...(vlmReasoningEffort ? { reasoning_effort: vlmReasoningEffort } : {}),
     messages: [
       { role: "system", content: systemPrompt },

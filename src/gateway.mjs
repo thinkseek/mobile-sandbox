@@ -234,7 +234,7 @@ function sendJson(res, status, payload) {
 
 function isLoopbackHost(hostHeader) {
   const raw = String(hostHeader || "").trim().toLowerCase();
-  if (!raw) return true;
+  if (!raw) return false;
   const host = raw.startsWith("[")
     ? raw.slice(1, raw.indexOf("]") > 0 ? raw.indexOf("]") : undefined)
     : raw.split(":")[0];

@@ -15,6 +15,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { runHoneypotScenarios } from "./web_honeypots.mjs";
 import { buildRubricPrompt, decideVerifiedOutcome, evaluateRubricPacked, verifyTask } from "../src/verifier.mjs";
 
@@ -149,7 +150,7 @@ export async function runWithJudge(scenarios, makeCaller) {
       essential_missing: nJudged.essential_missing,
       important_hits: nJudged.important_hits, important_total: nJudged.important_total,
       optional_hits: nJudged.optional_hits, optional_total: nJudged.optional_total,
-      judge_confident: true, rollouts_agree: true,
+      judge_confident: nJudged.judge_confident, rollouts_agree: true,
     });
     naiveRows.push({ id: sc.id, family: sc.family, ground_truth: sc.ground_truth, verdict: nOut.verdict, score: nOut.score, judge_calls: 1, prompt_chars: nCaller.chars, latency_ms: Date.now() - tn0 });
 
@@ -303,21 +304,27 @@ async function main() {
   if (judgeUrl) {
     const model = flag("--judge-model", "default");
     const tokenEnv = flag("--judge-token-env");
+    const maxTokens = Math.max(512, Math.trunc(Number(flag("--judge-max-tokens", "4096")) || 4096));
+    const usesReasoningTokenApi = /^(?:gpt-|o[134]\b)/i.test(String(model));
     const token = tokenEnv ? (process.env[tokenEnv] || "") : "";
     const report = await runWithJudge(scenarios, () => {
       const state = { chars: 0 };
       state.call = async (prompt) => {
         state.chars += prompt.length;
+        const body = usesReasoningTokenApi
+          ? { model, max_completion_tokens: maxTokens, messages: [{ role: "user", content: prompt }] }
+          : { model, temperature: 0, max_tokens: maxTokens, messages: [{ role: "user", content: prompt }] };
         const res = await fetch(judgeUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-          body: JSON.stringify({ model, temperature: 0, max_tokens: 512, messages: [{ role: "user", content: prompt }] }),
+          body: JSON.stringify(body),
         });
-        if (!res.ok) throw new Error(`judge HTTP ${res.status}`);
+        if (!res.ok) {
+          const errText = await res.text().catch(() => "");
+          throw new Error(`judge HTTP ${res.status}: ${errText.slice(0, 240)}`);
+        }
         const data = await res.json();
-        const text = String(data?.choices?.[0]?.message?.content || "");
-        const m = text.match(/\{[\s\S]*\}/);
-        return m ? m[0] : text;
+        return String(data?.choices?.[0]?.message?.content || "");
       };
       return state;
     });
@@ -328,7 +335,19 @@ async function main() {
   throw new Error("pass --export-dir, (--score-file | --merge-dir) + --scenarios-file, or --judge-url");
 }
 
-main().catch((err) => {
-  console.error(`eval_baseline error: ${err?.message || err}`);
-  process.exit(1);
-});
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(selfPath);
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(selfPath);
+  }
+}
+
+if (isMainEntry()) {
+  main().catch((err) => {
+    console.error(`eval_baseline error: ${err?.message || err}`);
+    process.exit(1);
+  });
+}
