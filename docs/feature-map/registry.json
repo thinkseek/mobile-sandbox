@@ -223,6 +223,7 @@
       ],
       "files": [
         ".gitignore",
+        ".github/workflows/ci.yml",
         "BENCHMARK.md",
         "LICENSE",
         "README.md",
@@ -232,7 +233,6 @@
         "docker/Dockerfile.android-kvm",
         "docker/docker-compose.yml",
         "docker/entrypoint.sh",
-        "docs/ci-workflow.template.yml",
         "docs/feature-map/registry.json",
         "package.json",
         "scripts/android-clone.sh",
