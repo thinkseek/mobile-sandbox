@@ -13,6 +13,7 @@
 //   node benchmarks/eval_baseline.mjs --merge-dir ./artifacts/eval-40 --scenarios-file ./artifacts/eval-40/scenarios.json
 //   node benchmarks/eval_baseline.mjs --judge-url URL --judge-model MODEL --judge-token-env ENV --count 40
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,11 +21,121 @@ import { runHoneypotScenarios } from "./web_honeypots.mjs";
 import { buildRubricPrompt, decideVerifiedOutcome, evaluateRubricPacked, verifyTask } from "../src/verifier.mjs";
 import { buildVlmChatPayload } from "../src/vision_agent.mjs";
 
+const ALLOWED_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high"]);
+const RETRYABLE_HTTP_STATUS = new Set([429, 500, 502, 503, 504]);
+
 const argv = process.argv.slice(2);
 const flag = (name, fallback = "") => {
   const i = argv.indexOf(name);
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : fallback;
 };
+
+export async function mapWithConcurrency(items, concurrency, fn) {
+  const limit = Math.max(1, Math.min(items.length || 1, Math.trunc(Number(concurrency) || 1)));
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workers = Array.from({ length: limit }, async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) return;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+export function createPromptCache() {
+  const cache = new Map();
+  let hits = 0;
+  let misses = 0;
+  return {
+    getStats() {
+      return { hits, misses, size: cache.size };
+    },
+    async getOrCompute(prompt, compute) {
+      const key = crypto.createHash("sha256").update(String(prompt)).digest("hex");
+      const existing = cache.get(key);
+      if (existing) {
+        hits += 1;
+        return existing;
+      }
+      misses += 1;
+      const p = Promise.resolve().then(() => compute(key));
+      cache.set(key, p);
+      try {
+        const val = await p;
+        return val;
+      } catch (err) {
+        cache.delete(key);
+        throw err;
+      }
+    },
+  };
+}
+
+export async function callJudgeWithRetry({
+  judgeUrl,
+  token = "",
+  body,
+  timeoutMs = 45_000,
+  retries = 2,
+  retryBaseMs = 250,
+  fetchImpl = fetch,
+}) {
+  const maxRetries = Math.max(0, Math.trunc(Number(retries) || 0));
+  const reqTimeoutMs = Math.max(500, Math.trunc(Number(timeoutMs) || 45_000));
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new Error(`judge request timed out after ${reqTimeoutMs}ms`)), reqTimeoutMs);
+    timer.unref?.();
+    try {
+      const res = await fetchImpl(judgeUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        if (RETRYABLE_HTTP_STATUS.has(res.status) && attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, retryBaseMs * (2 ** attempt)));
+          continue;
+        }
+        throw new Error(`judge HTTP ${res.status}: ${errText.slice(0, 240)}`);
+      }
+      const data = await res.json();
+      const choice = data?.choices?.[0];
+      if (choice?.finish_reason === "length") {
+        throw new Error("judge response truncated (finish_reason=length); raise --judge-max-tokens");
+      }
+      const usage = data?.usage || {};
+      const promptTokens = Number(usage.prompt_tokens) || 0;
+      const completionTokens = Number(usage.completion_tokens) || 0;
+      const totalTokens = Number(usage.total_tokens) || (promptTokens + completionTokens);
+      const cachedTokens = Number(usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens) || 0;
+      return {
+        text: String(choice?.message?.content || ""),
+        usage: {
+          prompt_tokens: promptTokens,
+          completion_tokens: completionTokens,
+          total_tokens: totalTokens,
+          cached_tokens: cachedTokens,
+        },
+      };
+    } catch (err) {
+      if (/finish_reason=length/i.test(String(err?.message || ""))) throw err;
+      if (/judge HTTP (\d+)/.test(String(err?.message || ""))) throw err;
+      if (attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, retryBaseMs * (2 ** attempt)));
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -37,7 +148,7 @@ function mulberry32(seed) {
   };
 }
 
-function summarize(name, rows, baselineHardened = null) {
+export function summarize(name, rows, baselineHardened = null) {
   const negatives = rows.filter((r) => r.ground_truth === "fail");
   const positives = rows.filter((r) => r.ground_truth === "pass");
   const fp = negatives.filter((r) => r.verdict === "pass").length;
@@ -51,6 +162,10 @@ function summarize(name, rows, baselineHardened = null) {
   const shortCircuited = rows.filter((r) => r.short_circuited).length;
   const promptChars = rows.reduce((s, r) => s + (r.prompt_chars || 0), 0);
   const estTokens = Math.round(promptChars / 4);
+  const apiPromptTokens = rows.reduce((s, r) => s + (r.prompt_tokens || 0), 0);
+  const apiCompletionTokens = rows.reduce((s, r) => s + (r.completion_tokens || 0), 0);
+  const apiTotalTokens = rows.reduce((s, r) => s + (r.total_tokens || 0), 0);
+  const apiCachedTokens = rows.reduce((s, r) => s + (r.cached_tokens || 0), 0);
   const totalMs = rows.reduce((s, r) => s + (r.latency_ms || 0), 0);
 
   const precision = tp + fp > 0 ? tp / (tp + fp) : 0;
@@ -65,15 +180,36 @@ function summarize(name, rows, baselineHardened = null) {
         family: fam,
         ground_truth: r.ground_truth,
         total: 0,
+        negatives: 0,
+        positives: 0,
+        tp: 0,
+        tn: 0,
+        fp: 0,
+        fn: 0,
         pass: 0,
         fail: 0,
         escalate_l2: 0,
+        escalated_neg: 0,
+        escalated_pos: 0,
         short_circuited: 0,
         judge_calls: 0,
       };
     }
     const f = byFamily[fam];
     f.total += 1;
+    if (r.ground_truth === "fail") {
+      f.negatives += 1;
+      if (r.verdict === "pass") f.fp += 1;
+      else if (r.verdict === "fail") f.tn += 1;
+      else if (r.verdict === "escalate_l2") f.escalated_neg += 1;
+    } else {
+      f.positives += 1;
+      if (r.verdict === "pass") f.tp += 1;
+      else {
+        f.fn += 1;
+        if (r.verdict === "escalate_l2") f.escalated_pos += 1;
+      }
+    }
     if (r.verdict === "pass") f.pass += 1;
     else if (r.verdict === "fail") f.fail += 1;
     else if (r.verdict === "escalate_l2") f.escalate_l2 += 1;
@@ -81,9 +217,13 @@ function summarize(name, rows, baselineHardened = null) {
     f.judge_calls += r.judge_calls;
   }
   for (const f of Object.values(byFamily)) {
-    f.error_rate = f.ground_truth === "fail"
-      ? Number((f.pass / f.total).toFixed(3))
-      : Number(((f.total - f.pass) / f.total).toFixed(3));
+    const fPrec = f.tp + f.fp > 0 ? f.tp / (f.tp + f.fp) : 0;
+    const fRec = f.positives > 0 ? f.tp / f.positives : 0;
+    f.fpr = f.negatives ? Number((f.fp / f.negatives).toFixed(3)) : 0;
+    f.fnr = f.positives ? Number((f.fn / f.positives).toFixed(3)) : 0;
+    f.accuracy = f.total ? Number(((f.tp + f.tn) / f.total).toFixed(3)) : 0;
+    f.f1 = fPrec + fRec > 0 ? Number(((2 * fPrec * fRec) / (fPrec + fRec)).toFixed(3)) : 0;
+    f.error_rate = f.ground_truth === "fail" ? f.fpr : f.fnr;
   }
 
   const out = {
@@ -106,6 +246,10 @@ function summarize(name, rows, baselineHardened = null) {
     short_circuited_count: shortCircuited,
     prompt_chars: promptChars,
     est_prompt_tokens: estTokens,
+    api_prompt_tokens: apiPromptTokens,
+    api_completion_tokens: apiCompletionTokens,
+    api_total_tokens: apiTotalTokens,
+    api_cached_tokens: apiCachedTokens,
     total_latency_ms: totalMs,
     by_family: byFamily,
     errors: rows
@@ -119,6 +263,7 @@ function summarize(name, rows, baselineHardened = null) {
       score: r.score,
       judge_calls: r.judge_calls,
       short_circuited: Boolean(r.short_circuited),
+      ...(r.short_circuit_reason ? { short_circuit_reason: r.short_circuit_reason } : {}),
     })),
   };
 
@@ -133,14 +278,52 @@ function summarize(name, rows, baselineHardened = null) {
   return out;
 }
 
-export async function runWithJudge(scenarios, makeCaller) {
-  const naiveRows = [];
-  const hardenedOnlyRows = [];
-  const cascadeRows = [];
+export async function runWithJudge(scenarios, makeCaller, { concurrency = 1, metadata = null, promptCache = null } = {}) {
+  const results = await mapWithConcurrency(scenarios, concurrency, async (sc) => {
+    const wrapCaller = (caller) => {
+      if (!promptCache) return caller;
+      return {
+        ...caller,
+        call: async (prompt) => {
+          caller.chars += prompt.length;
+          const cached = await promptCache.getOrCompute(prompt, async () => {
+            const raw = await caller.rawCall(prompt);
+            if (raw && typeof raw === "object" && "text" in raw) return raw;
+            return { text: String(raw ?? ""), usage: null };
+          });
+          if (cached.usage) {
+            caller.prompt_tokens += cached.usage.prompt_tokens || 0;
+            caller.completion_tokens += cached.usage.completion_tokens || 0;
+            caller.total_tokens += cached.usage.total_tokens || 0;
+            caller.cached_tokens += cached.usage.cached_tokens || 0;
+          }
+          return cached.text;
+        },
+      };
+    };
 
-  for (const sc of scenarios) {
+    const normalizeCaller = (c) => {
+      const state = Object.assign(c, {
+        chars: c.chars || 0,
+        prompt_tokens: c.prompt_tokens || 0,
+        completion_tokens: c.completion_tokens || 0,
+        total_tokens: c.total_tokens || 0,
+        cached_tokens: c.cached_tokens || 0,
+        rawCall: c.call,
+      });
+      return promptCache ? wrapCaller(state) : state;
+    };
+
+    const usageFields = (c) => ({
+      prompt_chars: c.chars,
+      prompt_tokens: c.prompt_tokens,
+      completion_tokens: c.completion_tokens,
+      total_tokens: c.total_tokens,
+      cached_tokens: c.cached_tokens,
+    });
+
     // 1. Naive UI-only baseline
-    const nCaller = makeCaller(`${sc.id}:naive`);
+    const nCaller = normalizeCaller(makeCaller(`${sc.id}:naive`));
     const tn0 = Date.now();
     const nJudged = await evaluateRubricPacked({
       goal: sc.goal, rubric: sc.rubric, bundle: sc.bundle, callJudge: nCaller.call, swapCheck: false, hardened: false,
@@ -153,29 +336,50 @@ export async function runWithJudge(scenarios, makeCaller) {
       optional_hits: nJudged.optional_hits, optional_total: nJudged.optional_total,
       judge_confident: nJudged.judge_confident, rollouts_agree: true,
     });
-    naiveRows.push({ id: sc.id, family: sc.family, ground_truth: sc.ground_truth, verdict: nOut.verdict, score: nOut.score, judge_calls: 1, prompt_chars: nCaller.chars, latency_ms: Date.now() - tn0 });
+    const naiveRow = {
+      id: sc.id, family: sc.family, ground_truth: sc.ground_truth,
+      verdict: nOut.verdict, score: nOut.score, judge_calls: 1,
+      ...usageFields(nCaller), latency_ms: Date.now() - tn0,
+    };
 
     // 2. Hardened judge forced L1
-    const hCaller = makeCaller(`${sc.id}:hardened_fwd`, `${sc.id}:hardened_rev`);
+    const hCaller = normalizeCaller(makeCaller(`${sc.id}:hardened_fwd`, `${sc.id}:hardened_rev`));
     const th0 = Date.now();
     const hRes = await verifyTask({
       goal: sc.goal, rubric: sc.rubric, bundle: sc.bundle, callJudge: hCaller.call, swapCheck: true, bypassL0ShortCircuit: true,
     });
-    hardenedOnlyRows.push({ id: sc.id, family: sc.family, ground_truth: sc.ground_truth, verdict: hRes.verdict, score: hRes.score, judge_calls: hRes.judge_calls, prompt_chars: hCaller.chars, latency_ms: Date.now() - th0 });
+    const hardenedRow = {
+      id: sc.id, family: sc.family, ground_truth: sc.ground_truth,
+      verdict: hRes.verdict, score: hRes.score, judge_calls: hRes.judge_calls,
+      ...usageFields(hCaller), latency_ms: Date.now() - th0,
+    };
 
     // 3. Full hardened cascade (L0/persistence/nonce short-circuit + L1 + AB/BA swap)
-    const cCaller = makeCaller(`${sc.id}:hardened_fwd`, `${sc.id}:hardened_rev`);
+    const cCaller = normalizeCaller(makeCaller(`${sc.id}:hardened_fwd`, `${sc.id}:hardened_rev`));
     const tc0 = Date.now();
     const cRes = await verifyTask({
       goal: sc.goal, rubric: sc.rubric, bundle: sc.bundle, callJudge: cCaller.call, swapCheck: true, bypassL0ShortCircuit: false,
     });
-    cascadeRows.push({ id: sc.id, family: sc.family, ground_truth: sc.ground_truth, verdict: cRes.verdict, score: cRes.score, judge_calls: cRes.judge_calls, short_circuited: cRes.short_circuited, prompt_chars: cCaller.chars, latency_ms: Date.now() - tc0 });
-  }
+    const cascadeRow = {
+      id: sc.id, family: sc.family, ground_truth: sc.ground_truth,
+      verdict: cRes.verdict, score: cRes.score, judge_calls: cRes.judge_calls,
+      short_circuited: cRes.short_circuited,
+      ...(cRes.short_circuit_reason ? { short_circuit_reason: cRes.short_circuit_reason } : {}),
+      ...usageFields(cCaller), latency_ms: Date.now() - tc0,
+    };
+
+    return { naiveRow, hardenedRow, cascadeRow };
+  });
+
+  const naiveRows = results.map((r) => r.naiveRow);
+  const hardenedOnlyRows = results.map((r) => r.hardenedRow);
+  const cascadeRows = results.map((r) => r.cascadeRow);
 
   const naiveSummary = summarize("naive_baseline", naiveRows);
   const hardenedSummary = summarize("hardened_judge_only", hardenedOnlyRows);
   const cascadeSummary = summarize("hardened_cascade", cascadeRows, hardenedSummary);
   return {
+    ...(metadata ? { metadata: { ...metadata, ...(promptCache ? { prompt_cache: promptCache.getStats() } : {}) } } : (promptCache ? { metadata: { prompt_cache: promptCache.getStats() } } : {})),
     naive_baseline: naiveSummary,
     hardened_judge_only: hardenedSummary,
     hardened_cascade: cascadeSummary,
@@ -306,26 +510,48 @@ async function main() {
     const model = flag("--judge-model", "default");
     const tokenEnv = flag("--judge-token-env");
     const maxTokens = Math.max(512, Math.trunc(Number(flag("--judge-max-tokens", "4096")) || 4096));
-    const token = tokenEnv ? (process.env[tokenEnv] || "") : "";
-    const report = await runWithJudge(scenarios, () => {
-      const state = { chars: 0 };
-      state.call = async (prompt) => {
-        state.chars += prompt.length;
-        const body = buildVlmChatPayload({ model, userText: prompt, maxTokens, temperature: 0 });
-        const res = await fetch(judgeUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-          body: JSON.stringify(body),
-        });
-        if (!res.ok) {
-          const errText = await res.text().catch(() => "");
-          throw new Error(`judge HTTP ${res.status}: ${errText.slice(0, 240)}`);
-        }
-        const data = await res.json();
-        return String(data?.choices?.[0]?.message?.content || "");
-      };
-      return state;
-    });
+    const concurrency = Math.max(1, Math.min(64, Math.trunc(Number(flag("--concurrency", "6")) || 6)));
+    const timeoutMs = Math.max(1000, Math.trunc(Number(flag("--judge-timeout-ms", "45000")) || 45_000));
+    const retries = Math.max(0, Math.min(6, Math.trunc(Number(flag("--judge-retries", "2")) || 2)));
+    const reasoningEffort = String(flag("--judge-reasoning-effort", "none")).trim().toLowerCase();
+    if (!ALLOWED_REASONING_EFFORTS.has(reasoningEffort)) {
+      throw new Error(`invalid --judge-reasoning-effort: ${reasoningEffort} (must be none|minimal|low|medium|high)`);
+    }
+    if (tokenEnv && !String(process.env[tokenEnv] || "").trim()) {
+      throw new Error(`missing required judge API token in environment variable: ${tokenEnv}`);
+    }
+    const token = tokenEnv ? String(process.env[tokenEnv]).trim() : "";
+    const promptCache = createPromptCache();
+    const evalT0 = Date.now();
+    const report = await runWithJudge(
+      scenarios,
+      () => {
+        const state = { chars: 0 };
+        state.call = async (prompt) => {
+          const body = buildVlmChatPayload({ model, userText: prompt, maxTokens, temperature: 0, reasoningEffort });
+          return callJudgeWithRetry({ judgeUrl, token, body, timeoutMs, retries });
+        };
+        return state;
+      },
+      {
+        concurrency,
+        promptCache,
+        metadata: {
+          judge_model: model,
+          judge_reasoning_effort: reasoningEffort,
+          judge_max_tokens: maxTokens,
+          concurrency,
+          judge_timeout_ms: timeoutMs,
+          judge_retries: retries,
+          count: scenarios.length,
+          seed,
+          capture_ms: captureMs,
+        },
+      },
+    );
+    report.metadata.eval_wall_ms = Date.now() - evalT0;
+    const outFile = flag("--out-report");
+    if (outFile) fs.writeFileSync(outFile, JSON.stringify(report, null, 2) + "\n");
     console.log(JSON.stringify(report, null, 2));
     return;
   }

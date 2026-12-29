@@ -376,6 +376,14 @@ if [[ "$CORES_EXPLICIT" -eq 0 ]]; then
   [[ -n "$detected_cores" ]] || detected_cores="$(read_ini_value "${AVD_HOME}/${GOLDEN}.avd/config.ini" "hw.cpu.ncore")"
   if [[ "$detected_cores" =~ ^[1-9][0-9]*$ ]]; then CORES="$detected_cores"; fi
 fi
+LCD_WIDTH="$(read_ini_value "${AVD_HOME}/${GOLDEN}.avd/snapshots/${SNAPSHOT}/hardware.ini" "hw.lcd.width")"
+[[ -n "$LCD_WIDTH" ]] || LCD_WIDTH="$(read_ini_value "${AVD_HOME}/${GOLDEN}.avd/hardware-qemu.ini" "hw.lcd.width")"
+[[ -n "$LCD_WIDTH" ]] || LCD_WIDTH="$(read_ini_value "${AVD_HOME}/${GOLDEN}.avd/config.ini" "hw.lcd.width")"
+[[ "$LCD_WIDTH" =~ ^[1-9][0-9]*$ ]] || LCD_WIDTH="540"
+LCD_HEIGHT="$(read_ini_value "${AVD_HOME}/${GOLDEN}.avd/snapshots/${SNAPSHOT}/hardware.ini" "hw.lcd.height")"
+[[ -n "$LCD_HEIGHT" ]] || LCD_HEIGHT="$(read_ini_value "${AVD_HOME}/${GOLDEN}.avd/hardware-qemu.ini" "hw.lcd.height")"
+[[ -n "$LCD_HEIGHT" ]] || LCD_HEIGHT="$(read_ini_value "${AVD_HOME}/${GOLDEN}.avd/config.ini" "hw.lcd.height")"
+[[ "$LCD_HEIGHT" =~ ^[1-9][0-9]*$ ]] || LCD_HEIGHT="960"
 
 if [[ -d "$POOL_DIR" ]]; then
   if [[ ! -f "${POOL_DIR}/manifest.json" && ! -d "${POOL_DIR}/pids" ]]; then
@@ -462,8 +470,10 @@ for i in $(seq 0 $((COUNT - 1))); do
 done
 
 MANIFEST="$("$NODE_BIN" -e '
-  const [poolDir, golden, snapshot, ramMb, cores, basePort, baseGrpc, count] = process.argv.slice(1);
+  const [poolDir, golden, snapshot, ramMb, cores, basePort, baseGrpc, count, lcdWidth, lcdHeight] = process.argv.slice(1);
   const n = Number(count);
+  const width = Number(lcdWidth) || 540;
+  const height = Number(lcdHeight) || 960;
   const fleet = Array.from({ length: n }, (_, i) => {
     const slotId = `rl${i}`;
     const p = Number(basePort) + i * 2;
@@ -473,8 +483,8 @@ MANIFEST="$("$NODE_BIN" -e '
       avd: `ms_${slotId}`,
       grpcUrl: `http://127.0.0.1:${gp}`,
       adbSerial: `emulator-${p}`,
-      width: 540,
-      height: 960,
+      width,
+      height,
     };
   });
   console.log(JSON.stringify({
@@ -486,59 +496,88 @@ MANIFEST="$("$NODE_BIN" -e '
     cores: Number(cores),
     fleet,
   }));
-' "$POOL_DIR" "$GOLDEN" "$SNAPSHOT" "$RAM_MB" "$CORES" "$BASE_PORT" "$BASE_GRPC" "$COUNT")"
+' "$POOL_DIR" "$GOLDEN" "$SNAPSHOT" "$RAM_MB" "$CORES" "$BASE_PORT" "$BASE_GRPC" "$COUNT" "$LCD_WIDTH" "$LCD_HEIGHT")"
 echo "$MANIFEST" > "${POOL_DIR}/manifest.json"
 
 if [[ "$WAIT_READY" -eq 1 ]]; then
   ADB_BIN="${SDK_ROOT}/platform-tools/adb"
-  DEADLINE=$((SECONDS + READY_TIMEOUT))
-  LAST_RECONNECT=0
-  READY=0
-  while [[ "$SECONDS" -lt "$DEADLINE" ]]; do
-    ALL_OK=1
-    ANY_GRPC=0
-    EXITED_SLOT=""
-    for i in $(seq 0 $((COUNT - 1))); do
-      slot_id="rl${i}"
-      p=$((BASE_PORT + i * 2))
-      gp=$((BASE_GRPC + i * 2))
-      pid="$(cat "${POOL_DIR}/pids/${slot_id}.pid" 2>/dev/null || true)"
-      if [[ ! "$pid" =~ ^[0-9]+$ ]] || ! kill -0 "$pid" 2>/dev/null; then
-        EXITED_SLOT="$slot_id"
-        ALL_OK=0
-        break
-      fi
-      if ! port_in_use "$gp"; then
-        ALL_OK=0
-        continue
-      fi
-      ANY_GRPC=1
-      booted="$(timeout 3 "$ADB_BIN" -s "emulator-${p}" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n' || true)"
-      if [[ "$booted" != "1" ]]; then
-        ALL_OK=0
-      fi
-    done
-    if [[ -n "$EXITED_SLOT" ]]; then
-      echo "android-pool: worker ${EXITED_SLOT} exited prematurely during --wait" >&2
-      for lf in "${POOL_DIR}/logs"/rl*.log; do
-        echo "=== ${lf} ===" >&2
-        tail -n 30 "$lf" >&2 || true
-      done
-      pool_teardown || true
-      exit 1
-    fi
-    if [[ "$ALL_OK" -eq 1 ]]; then
-      READY=1
-      break
-    fi
-    if [[ "$ANY_GRPC" -eq 1 && $((SECONDS - LAST_RECONNECT)) -ge 5 && -x "$ADB_BIN" ]]; then
-      "$ADB_BIN" reconnect offline >/dev/null 2>&1 || true
-      LAST_RECONNECT="$SECONDS"
-    fi
-    sleep 1
-  done
-  if [[ "$READY" -ne 1 ]]; then
-    echo "android-pool: timed out after ${READY_TIMEOUT}s waiting for ${COUNT} workers" >&2
+  if ! "$NODE_BIN" -e '
+    const fs = require("node:fs");
+    const net = require("node:net");
+    const path = require("node:path");
+    const { execFile } = require("node:child_process");
+    const [poolDir, adbBin, basePortStr, baseGrpcStr, countStr, timeoutStr] = process.argv.slice(1);
+    const basePort = Number(basePortStr);
+    const baseGrpc = Number(baseGrpcStr);
+    const count = Number(countStr);
+    const timeoutMs = Number(timeoutStr) * 1000;
+    const hasAdb = (() => { try { fs.accessSync(adbBin, fs.constants.X_OK); return true; } catch { return false; } })();
+
+    const checkPort = (port) => new Promise((resolve) => {
+      const s = net.connect({ host: "127.0.0.1", port });
+      const done = (ok) => { try { s.destroy(); } catch {} resolve(ok); };
+      s.setTimeout(400, () => done(false));
+      s.on("connect", () => done(true));
+      s.on("error", () => done(false));
+    });
+
+    const checkBooted = (serial) => new Promise((resolve) => {
+      if (!hasAdb) return resolve(false);
+      execFile(adbBin, ["-s", serial, "shell", "getprop", "sys.boot_completed"], { timeout: 3000 }, (err, stdout) => {
+        if (err) return resolve(false);
+        resolve(String(stdout || "").trim() === "1");
+      });
+    });
+
+    const reconnectPoolSlots = (targets) => Promise.all(targets.map((sl) => new Promise((resolve) => {
+      if (!hasAdb) return resolve();
+      execFile(adbBin, ["-s", sl.serial, "reconnect"], { timeout: 3000 }, () => resolve());
+    })));
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const slots = Array.from({ length: count }, (_, i) => ({
+      id: `rl${i}`,
+      serial: `emulator-${basePort + i * 2}`,
+      grpcPort: baseGrpc + i * 2,
+      pidFile: path.join(poolDir, "pids", `rl${i}.pid`),
+      booted: false,
+    }));
+
+    (async () => {
+      const deadline = Date.now() + timeoutMs;
+      let lastReconnect = 0;
+      while (Date.now() < deadline) {
+        for (const sl of slots) {
+          let pid = 0;
+          try { pid = Number(fs.readFileSync(sl.pidFile, "utf8").trim()); } catch {}
+          if (!Number.isInteger(pid) || pid <= 0) {
+            console.error(`android-pool: worker ${sl.id} missing valid pid during --wait`);
+            process.exit(2);
+          }
+          try { process.kill(pid, 0); } catch {
+            console.error(`android-pool: worker ${sl.id} exited prematurely during --wait`);
+            process.exit(2);
+          }
+        }
+        const grpcStates = await Promise.all(slots.map((sl) => checkPort(sl.grpcPort)));
+        const anyGrpc = grpcStates.some(Boolean);
+        await Promise.all(slots.map(async (sl, idx) => {
+          if (!sl.booted && grpcStates[idx]) {
+            sl.booted = await checkBooted(sl.serial);
+          }
+        }));
+        if (slots.every((sl, idx) => grpcStates[idx] && sl.booted)) process.exit(0);
+        if (anyGrpc && Date.now() - lastReconnect >= 5000) {
+          lastReconnect = Date.now();
+          const pending = slots.filter((sl, idx) => grpcStates[idx] && !sl.booted);
+          if (pending.length) await reconnectPoolSlots(pending);
+        }
+        await sleep(500);
+      }
+      console.error(`android-pool: timed out after ${timeoutStr}s waiting for ${count} workers`);
+      process.exit(1);
+    })();
+  ' "$POOL_DIR" "$ADB_BIN" "$BASE_PORT" "$BASE_GRPC" "$COUNT" "$READY_TIMEOUT"; then
     for lf in "${POOL_DIR}/logs"/rl*.log; do
       echo "=== ${lf} ===" >&2
       tail -n 30 "$lf" >&2 || true

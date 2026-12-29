@@ -30,7 +30,8 @@ function createStoppedError(message = "ui hierarchy daemon stopped") {
 }
 
 function createStreamReader(stdout) {
-  let buf = Buffer.alloc(0);
+  let chunks = [];
+  let bufferedBytes = 0;
   let closed = false;
   let closeErr = null;
   let pending = null;
@@ -42,30 +43,71 @@ function createStreamReader(stdout) {
     return p;
   };
 
+  const resetBuffer = () => {
+    chunks = [];
+    bufferedBytes = 0;
+  };
+
+  const indexOfByte = (byteVal) => {
+    let offset = 0;
+    for (let i = 0; i < chunks.length; i += 1) {
+      const c = chunks[i];
+      const idx = c.indexOf(byteVal);
+      if (idx >= 0) return offset + idx;
+      offset += c.length;
+    }
+    return -1;
+  };
+
+  const consume = (count) => {
+    if (count <= 0) return Buffer.alloc(0);
+    if (chunks.length === 1) {
+      const c = chunks[0];
+      const out = c.subarray(0, count);
+      if (count >= c.length) resetBuffer();
+      else { chunks[0] = c.subarray(count); bufferedBytes -= count; }
+      return out;
+    }
+    if (chunks[0].length >= count) {
+      const c = chunks[0];
+      const out = c.subarray(0, count);
+      if (count === c.length) chunks.shift();
+      else chunks[0] = c.subarray(count);
+      bufferedBytes -= count;
+      return out;
+    }
+    const merged = Buffer.concat(chunks, bufferedBytes);
+    const out = merged.subarray(0, count);
+    const rem = merged.subarray(count);
+    chunks = rem.length ? [rem] : [];
+    bufferedBytes = rem.length;
+    return out;
+  };
+
   const tryFulfill = () => {
     if (!pending) return;
     if (pending.mode === "line") {
-      const idx = buf.indexOf(0x0a);
-      if (idx > MAX_LINE_BYTES || (idx < 0 && buf.length > MAX_LINE_BYTES)) {
+      const idx = indexOfByte(0x0a);
+      if (idx > MAX_LINE_BYTES || (idx < 0 && bufferedBytes > MAX_LINE_BYTES)) {
         const err = new Error(`ui hierarchy daemon line exceeded ${MAX_LINE_BYTES} bytes`);
         closeErr = err;
         closed = true;
-        buf = Buffer.alloc(0);
+        resetBuffer();
         const p = clearPending();
         p.reject(err);
         return;
       }
       if (idx >= 0) {
-        const line = buf.subarray(0, idx).toString("utf8").replace(/\r$/, "");
-        buf = buf.subarray(idx + 1);
+        const lineBuf = consume(idx);
+        consume(1);
+        const line = lineBuf.toString("utf8").replace(/\r$/, "");
         const p = clearPending();
         p.resolve(line);
         return;
       }
     } else if (pending.mode === "exact") {
-      if (buf.length >= pending.count) {
-        const chunk = buf.subarray(0, pending.count);
-        buf = buf.subarray(pending.count);
+      if (bufferedBytes >= pending.count) {
+        const chunk = consume(pending.count);
         const p = clearPending();
         p.resolve(chunk);
         return;
@@ -81,12 +123,13 @@ function createStreamReader(stdout) {
     if (closed) return;
     const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     if (!b.length) return;
-    buf = buf.length ? Buffer.concat([buf, b]) : b;
-    if (buf.length > MAX_XML_BYTES + 1024 && !pending) {
+    chunks.push(b);
+    bufferedBytes += b.length;
+    if (bufferedBytes > MAX_XML_BYTES + 1024 && !pending) {
       const err = new Error("ui hierarchy daemon output buffer exceeded limit");
       closeErr = err;
       closed = true;
-      buf = Buffer.alloc(0);
+      resetBuffer();
     }
     tryFulfill();
   };

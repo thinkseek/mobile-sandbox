@@ -567,14 +567,27 @@ export class EmulatorGrpcClient {
     return f ? f.value.toString("utf8") : "";
   }
 
-  async typeText(text, { adbSerial, adbShell = null, clipboardPreloaded = false } = {}) {
+  async typeText(text, { adbSerial, adbShell = null, clipboardPreloaded = false, preferDirectKey = false } = {}) {
     const str = String(text ?? "");
     if (!str) return;
-    const isShortAscii = /^[\x20-\x7e]+$/.test(str) && str.length <= 24;
+    const isPrintableAscii = /^[\x20-\x7e]+$/.test(str);
+    const isShortAscii = isPrintableAscii && str.length <= 24;
     let serial = adbSerial || this.adbSerial || "";
     let lastErr = null;
     if (!serial && this.resolveAdbSerial) {
       try { serial = await this.resolveAdbSerial() || ""; } catch (err) { lastErr = err; }
+    }
+    // Terminal emulators (e.g. Termux TerminalView) silently swallow KEYCODE_PASTE (279) with exit 0.
+    // When requested for a terminal surface and input is printable ASCII, dispatch direct key events.
+    if (preferDirectKey && isPrintableAscii) {
+      try {
+        for (let i = 0; i < str.length; i += 24) {
+          await this.sendKey({ text: str.slice(i, i + 24) });
+        }
+        return;
+      } catch (err) {
+        lastErr = err;
+      }
     }
     // Prefer atomic clipboard paste when an ADB target is known: on Android 14 emulators with
     // hw.keyboard=no or closed keyboard lid, EmulatorController/sendKey({ text }) silently drops

@@ -27,7 +27,7 @@ const ANR_RE = /\bANR in\b|\bam_anr\b/i;
 
 export const posixSingleQuote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
 
-function isWithinDir(targetPath, rootPath) {
+export function isWithinDir(targetPath, rootPath) {
   const prefix = rootPath.endsWith(path.sep) ? rootPath : `${rootPath}${path.sep}`;
   return targetPath === rootPath || targetPath.startsWith(prefix);
 }
