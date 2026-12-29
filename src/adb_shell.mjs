@@ -12,7 +12,7 @@ function createStoppedError(message = "persistent adb shell stopped") {
   return Object.assign(new Error(message), { code: "adb_shell_stopped" });
 }
 
-function waitForProcClose(proc, timeoutMs) {
+export function waitForProcClose(proc, timeoutMs) {
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
   return new Promise((resolve) => {
     let done = false;
@@ -29,7 +29,7 @@ function waitForProcClose(proc, timeoutMs) {
   });
 }
 
-function forceKillProc(proc) {
+export function forceKillProc(proc) {
   if (!proc) return;
   try { proc.stdin?.destroy?.(); } catch {}
   try { proc.stdout?.destroy?.(); } catch {}

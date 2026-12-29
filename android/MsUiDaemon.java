@@ -31,8 +31,12 @@ public class MsUiDaemon {
         }
     }
 
-    private static void dumpNode(AccessibilityNodeInfo node, StringBuilder sb, Rect rect, int depth, int[] counter) {
-        if (node == null || depth > MAX_DEPTH || counter[0] >= MAX_NODES) return;
+    private static void dumpNode(AccessibilityNodeInfo node, StringBuilder sb, Rect rect, int depth, int[] counter, boolean[] truncated) {
+        if (node == null) return;
+        if (depth > MAX_DEPTH || counter[0] >= MAX_NODES) {
+            truncated[0] = true;
+            return;
+        }
         counter[0]++;
         node.getBoundsInScreen(rect);
         sb.append("<node text=\""); esc(sb, node.getText());
@@ -48,10 +52,18 @@ public class MsUiDaemon {
         sb.append("\" bounds=\"[").append(rect.left).append(',').append(rect.top)
           .append("][").append(rect.right).append(',').append(rect.bottom).append("]\">");
         int count = node.getChildCount();
-        for (int i = 0; i < count && counter[0] < MAX_NODES; i++) {
+        for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
-            if (child != null && child.isVisibleToUser()) {
-                dumpNode(child, sb, rect, depth + 1, counter);
+            if (child == null) {
+                truncated[0] = true;
+                continue;
+            }
+            if (child.isVisibleToUser()) {
+                if (counter[0] >= MAX_NODES || depth + 1 > MAX_DEPTH) {
+                    truncated[0] = true;
+                    break;
+                }
+                dumpNode(child, sb, rect, depth + 1, counter, truncated);
             }
         }
         sb.append("</node>");
@@ -98,9 +110,14 @@ public class MsUiDaemon {
                     out.flush();
                     continue;
                 }
-                StringBuilder sb = new StringBuilder(8192);
-                sb.append("<?xml version='1.0' encoding='UTF-8' standalone='yes'?><hierarchy rotation=\"0\">");
-                dumpNode(root, sb, rect, 0, new int[]{0});
+                StringBuilder body = new StringBuilder(8192);
+                boolean[] truncated = new boolean[]{false};
+                dumpNode(root, body, rect, 0, new int[]{0}, truncated);
+                StringBuilder sb = new StringBuilder(body.length() + 128);
+                sb.append(truncated[0]
+                    ? "<?xml version='1.0' encoding='UTF-8' standalone='yes'?><hierarchy rotation=\"0\" truncated=\"true\">"
+                    : "<?xml version='1.0' encoding='UTF-8' standalone='yes'?><hierarchy rotation=\"0\">");
+                sb.append(body);
                 sb.append("</hierarchy>");
                 byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
                 out.write(("OK " + bytes.length + "\n").getBytes(StandardCharsets.UTF_8));

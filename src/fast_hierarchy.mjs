@@ -7,6 +7,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { forceKillProc, waitForProcClose } from "./adb_shell.mjs";
+import { extractAllUiText } from "./hybrid_perception.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_DAEMON_JAR_PATH = path.resolve(__dirname, "..", "android", "ms-ui-daemon.jar");
@@ -128,31 +130,6 @@ function createStreamReader(stdout) {
       } catch {}
     },
   };
-}
-
-function waitForProcClose(proc, timeoutMs) {
-  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      if (timer) clearTimeout(timer);
-      try { proc.off("close", finish); } catch {}
-      resolve();
-    };
-    const timer = setTimeout(finish, timeoutMs);
-    timer.unref?.();
-    proc.once("close", finish);
-  });
-}
-
-function forceKillProc(proc) {
-  if (!proc) return;
-  try { proc.stdin?.destroy?.(); } catch {}
-  try { proc.stdout?.destroy?.(); } catch {}
-  try { proc.stderr?.destroy?.(); } catch {}
-  try { proc.kill("SIGKILL"); } catch {}
 }
 
 export class UiHierarchyDaemon {
@@ -455,19 +432,43 @@ export class UiHierarchyDaemon {
   }
 }
 
-export async function dumpFastOrFallback({ daemon, adbBin, serial, execAdb, verifySerial = null, timeoutMs = 2_500, fallback }) {
+function isIncompleteHierarchyXml(xml) {
+  const raw = String(xml || "");
+  if (!raw) return true;
+  return extractAllUiText(raw).truncated;
+}
+
+export async function dumpFastOrFallback({
+  daemon,
+  adbBin,
+  serial,
+  execAdb,
+  verifySerial = null,
+  timeoutMs = 2_500,
+  requireComplete = false,
+  skipDaemon = false,
+  fallback,
+}) {
   const startedAt = Date.now();
   let daemonErr = null;
-  try {
-    const res = await daemon.dump({ adbBin, serial, execAdb, verifySerial, timeoutMs });
-    if (res?.xml) return res;
-    daemonErr = new Error("empty xml from ui hierarchy daemon");
-  } catch (err) {
-    if (err?.code === "adb_serial_unavailable") {
-      await daemon.stop();
-      throw err;
+  if (skipDaemon) {
+    daemonErr = new Error("skipping truncated ui hierarchy daemon");
+  } else {
+    try {
+      const res = await daemon.dump({ adbBin, serial, execAdb, verifySerial, timeoutMs });
+      if (res?.xml) {
+        if (!(requireComplete && isIncompleteHierarchyXml(res.xml))) return res;
+        daemonErr = new Error("incomplete xml from ui hierarchy daemon");
+      } else {
+        daemonErr = new Error("empty xml from ui hierarchy daemon");
+      }
+    } catch (err) {
+      if (err?.code === "adb_serial_unavailable") {
+        await daemon.stop();
+        throw err;
+      }
+      daemonErr = err;
     }
-    daemonErr = err;
   }
   await daemon.stop();
   if (execAdb && serial && daemonErr?.code !== "daemon_stopped") {
@@ -486,8 +487,50 @@ export async function dumpFastOrFallback({ daemon, adbBin, serial, execAdb, veri
     error: String(daemonErr?.message || daemonErr || "daemon failed").slice(0, 200),
     elapsed_ms: Date.now() - startedAt,
   };
-  if (fb && Array.isArray(fb.attempts)) {
-    return { ...fb, attempts: [failedAttempt, ...fb.attempts] };
+  if (typeof fb === "string") {
+    return { xml: fb, usedFallback: true, attempts: [failedAttempt] };
+  }
+  if (fb && typeof fb === "object" && !Array.isArray(fb)) {
+    return {
+      ...fb,
+      usedFallback: true,
+      ...(Array.isArray(fb.attempts) ? { attempts: [failedAttempt, ...fb.attempts] } : {}),
+    };
   }
   return fb;
+}
+
+export function createFastHierarchyDumper({
+  daemon,
+  adbBin,
+  serial,
+  execAdb,
+  verifySerial = null,
+  timeoutMs = 2_500,
+  fallback,
+}) {
+  return async (dOpts = {}) => {
+    const targetSerial = String(dOpts?.serial || serial || "").trim();
+    const targetAdbBin = dOpts?.adbBin || adbBin;
+    const targetExecAdb = dOpts?.execAdb || execAdb;
+    const targetTimeout = dOpts?.timeoutMs || timeoutMs;
+    const runFallback = () => fallback(dOpts);
+    if (daemon && fastHierarchyEnabled() && targetSerial) {
+      return dumpFastOrFallback({
+        daemon,
+        adbBin: targetAdbBin,
+        serial: targetSerial,
+        execAdb: targetExecAdb,
+        verifySerial,
+        timeoutMs: targetTimeout,
+        requireComplete: Boolean(dOpts?.requireComplete),
+        skipDaemon: Boolean(dOpts?.skipDaemon),
+        fallback: runFallback,
+      });
+    }
+    const fb = await runFallback();
+    if (typeof fb === "string") return { xml: fb, usedFallback: true };
+    if (fb && typeof fb === "object" && !Array.isArray(fb)) return { ...fb, usedFallback: true };
+    return fb;
+  };
 }

@@ -46,13 +46,26 @@ function makeChunk(type, data) {
   return Buffer.concat([len, crcInput, crc]);
 }
 
-function paeth(a, b, c) {
-  const p = a + b - c;
-  const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
-  return pa <= pb && pa <= pc ? a : (pb <= pc ? b : c);
+const MAX_PNG_PIXELS = 8_388_608;
+
+function isValidDecodedPng(img) {
+  return Boolean(
+    img
+    && typeof img === "object"
+    && Buffer.isBuffer(img.pixels)
+    && Number.isInteger(img.width)
+    && Number.isInteger(img.height)
+    && img.width >= 64 && img.width <= 4096
+    && img.height >= 64 && img.height <= 4096
+    && img.width * img.height <= MAX_PNG_PIXELS
+    && (img.colorType === 2 || img.colorType === 6)
+    && img.bpp === (img.colorType === 6 ? 4 : 3)
+    && img.stride === img.width * img.bpp
+    && img.pixels.length >= img.stride * img.height,
+  );
 }
 
-function decodePng(buf) {
+export function decodePngRgb(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIG)) return null;
   let width = 0, height = 0, bitDepth = 0, colorType = 0, interlace = 0;
   const idats = [];
@@ -77,31 +90,73 @@ function decodePng(buf) {
     }
     off = dataEnd + 4;
   }
-  if (!width || !height || width < 64 || height < 64 || width > 4096 || height > 4096 || width * height > 8_388_608 || bitDepth !== 8 || interlace !== 0) return null;
+  if (!width || !height || width < 64 || height < 64 || width > 4096 || height > 4096 || width * height > MAX_PNG_PIXELS || bitDepth !== 8 || interlace !== 0) return null;
   if (colorType !== 2 && colorType !== 6) return null;
+  if (idats.length === 0) return null;
   const bpp = colorType === 6 ? 4 : 3;
   const stride = width * bpp;
   const expectedRawLen = (stride + 1) * height;
-  const raw = zlib.inflateSync(Buffer.concat(idats), { maxOutputLength: expectedRawLen });
+  const idatBuf = idats.length === 1 ? idats[0] : Buffer.concat(idats);
+  let raw;
+  try {
+    raw = zlib.inflateSync(idatBuf, { maxOutputLength: expectedRawLen });
+  } catch {
+    return null;
+  }
   if (raw.length < expectedRawLen) return null;
 
   const pixels = Buffer.allocUnsafe(stride * height);
   for (let y = 0; y < height; y++) {
-    const filter = raw[y * (stride + 1)];
-    const srcOff = y * (stride + 1) + 1;
+    const rowIn = y * (stride + 1);
+    const filter = raw[rowIn];
+    const srcOff = rowIn + 1;
     const dstOff = y * stride;
-    for (let x = 0; x < stride; x++) {
-      const val = raw[srcOff + x];
-      const a = x >= bpp ? pixels[dstOff + x - bpp] : 0;
-      const b = y > 0 ? pixels[dstOff - stride + x] : 0;
-      const c = (x >= bpp && y > 0) ? pixels[dstOff - stride + x - bpp] : 0;
-      let recon = val;
-      if (filter === 1) recon = (val + a) & 0xff;
-      else if (filter === 2) recon = (val + b) & 0xff;
-      else if (filter === 3) recon = (val + ((a + b) >> 1)) & 0xff;
-      else if (filter === 4) recon = (val + paeth(a, b, c)) & 0xff;
-      else if (filter !== 0) return null;
-      pixels[dstOff + x] = recon;
+    const prevOff = dstOff - stride;
+    switch (filter) {
+      case 0:
+        raw.copy(pixels, dstOff, srcOff, srcOff + stride);
+        break;
+      case 1:
+        for (let x = 0; x < bpp; x++) pixels[dstOff + x] = raw[srcOff + x];
+        for (let x = bpp; x < stride; x++) pixels[dstOff + x] = (raw[srcOff + x] + pixels[dstOff + x - bpp]) & 0xff;
+        break;
+      case 2:
+        if (y === 0) {
+          raw.copy(pixels, dstOff, srcOff, srcOff + stride);
+        } else {
+          for (let x = 0; x < stride; x++) pixels[dstOff + x] = (raw[srcOff + x] + pixels[prevOff + x]) & 0xff;
+        }
+        break;
+      case 3:
+        if (y === 0) {
+          for (let x = 0; x < bpp; x++) pixels[dstOff + x] = raw[srcOff + x];
+          for (let x = bpp; x < stride; x++) pixels[dstOff + x] = (raw[srcOff + x] + (pixels[dstOff + x - bpp] >> 1)) & 0xff;
+        } else {
+          for (let x = 0; x < bpp; x++) pixels[dstOff + x] = (raw[srcOff + x] + (pixels[prevOff + x] >> 1)) & 0xff;
+          for (let x = bpp; x < stride; x++) pixels[dstOff + x] = (raw[srcOff + x] + ((pixels[dstOff + x - bpp] + pixels[prevOff + x]) >> 1)) & 0xff;
+        }
+        break;
+      case 4:
+        if (y === 0) {
+          for (let x = 0; x < bpp; x++) pixels[dstOff + x] = raw[srcOff + x];
+          for (let x = bpp; x < stride; x++) pixels[dstOff + x] = (raw[srcOff + x] + pixels[dstOff + x - bpp]) & 0xff;
+        } else {
+          for (let x = 0; x < bpp; x++) pixels[dstOff + x] = (raw[srcOff + x] + pixels[prevOff + x]) & 0xff;
+          for (let x = bpp; x < stride; x++) {
+            const a = pixels[dstOff + x - bpp];
+            const b = pixels[prevOff + x];
+            const c = pixels[prevOff + x - bpp];
+            const p = a + b - c;
+            const pa = p >= a ? p - a : a - p;
+            const pb = p >= b ? p - b : b - p;
+            const pc = p >= c ? p - c : c - p;
+            const pr = pa <= pb && pa <= pc ? a : (pb <= pc ? b : c);
+            pixels[dstOff + x] = (raw[srcOff + x] + pr) & 0xff;
+          }
+        }
+        break;
+      default:
+        return null;
     }
   }
   return { width, height, colorType, bpp, stride, pixels };
@@ -123,10 +178,8 @@ function encodePng({ width, height, colorType, stride, pixels }) {
     const srcOff = y * stride;
     const dstOff = y * (stride + 1);
     raw[dstOff] = 1;
-    for (let x = 0; x < stride; x++) {
-      const left = x >= bpp ? pixels[srcOff + x - bpp] : 0;
-      raw[dstOff + 1 + x] = (pixels[srcOff + x] - left) & 0xff;
-    }
+    for (let x = 0; x < bpp; x++) raw[dstOff + 1 + x] = pixels[srcOff + x];
+    for (let x = bpp; x < stride; x++) raw[dstOff + 1 + x] = (pixels[srcOff + x] - pixels[srcOff + x - bpp]) & 0xff;
   }
   const compressed = zlib.deflateSync(raw, { level: 1 });
   return Buffer.concat([PNG_SIG, makeChunk("IHDR", ihdr), makeChunk("IDAT", compressed), makeChunk("IEND", Buffer.alloc(0))]);
@@ -172,9 +225,9 @@ function drawLabel(img, text, x0, y0, scale = 1) {
   }
 }
 
-export function isBlankTransitionFrame(pngBuf) {
+export function isBlankTransitionFrame(pngOrDecoded) {
   try {
-    const img = decodePng(pngBuf);
+    const img = isValidDecodedPng(pngOrDecoded) ? pngOrDecoded : decodePngRgb(pngOrDecoded);
     if (!img) return false;
     // Fine 4px interior scan (skip top 8% status bar & bottom 8% nav bar) to detect true
     // solid-color Activity transition blanks without false-flagging minimalist text/button UIs.
@@ -201,9 +254,12 @@ export function isBlankTransitionFrame(pngBuf) {
   }
 }
 
-export function annotateVisionScreenshot(pngBuf, { gridStep = 100, lastTap = null } = {}) {
+export function annotateVisionScreenshot(pngBuf, { gridStep = 100, lastTap = null, useGrid = true, decoded = null } = {}) {
+  if (!useGrid) return pngBuf;
   try {
-    const img = decodePng(pngBuf);
+    const img = isValidDecodedPng(decoded)
+      ? { ...decoded, pixels: Buffer.from(decoded.pixels.subarray(0, decoded.stride * decoded.height)) }
+      : decodePngRgb(pngBuf);
     if (!img) return pngBuf;
     const step = Math.max(50, Math.min(300, Math.trunc(Number(gridStep) || 100)));
     const labelScale = img.width >= 480 ? 2 : 1;

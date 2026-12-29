@@ -18,6 +18,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runHoneypotScenarios } from "./web_honeypots.mjs";
 import { buildRubricPrompt, decideVerifiedOutcome, evaluateRubricPacked, verifyTask } from "../src/verifier.mjs";
+import { buildVlmChatPayload } from "../src/vision_agent.mjs";
 
 const argv = process.argv.slice(2);
 const flag = (name, fallback = "") => {
@@ -305,15 +306,12 @@ async function main() {
     const model = flag("--judge-model", "default");
     const tokenEnv = flag("--judge-token-env");
     const maxTokens = Math.max(512, Math.trunc(Number(flag("--judge-max-tokens", "4096")) || 4096));
-    const usesReasoningTokenApi = /^(?:gpt-|o[134]\b)/i.test(String(model));
     const token = tokenEnv ? (process.env[tokenEnv] || "") : "";
     const report = await runWithJudge(scenarios, () => {
       const state = { chars: 0 };
       state.call = async (prompt) => {
         state.chars += prompt.length;
-        const body = usesReasoningTokenApi
-          ? { model, max_completion_tokens: maxTokens, messages: [{ role: "user", content: prompt }] }
-          : { model, temperature: 0, max_tokens: maxTokens, messages: [{ role: "user", content: prompt }] };
+        const body = buildVlmChatPayload({ model, userText: prompt, maxTokens, temperature: 0 });
         const res = await fetch(judgeUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },

@@ -25,7 +25,7 @@ const CONTENT_URI_RE = /^content:\/\/[a-zA-Z0-9._/-]+$/;
 const CRASH_RE = /FATAL EXCEPTION|Fatal signal \d+|Build fingerprint:|\bANR in\b|\bam_crash\b|\bam_anr\b/i;
 const ANR_RE = /\bANR in\b|\bam_anr\b/i;
 
-const shQuote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+export const posixSingleQuote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
 
 function isWithinDir(targetPath, rootPath) {
   const prefix = rootPath.endsWith(path.sep) ? rootPath : `${rootPath}${path.sep}`;
@@ -451,7 +451,7 @@ export async function startIntent({
     if (!u || /[\s\x00-\x1f\x7f]/.test(u) || !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(u)) {
       throw Object.assign(new Error(`invalid intent dataUri: ${u}`), { status: 400, code: "invalid_intent" });
     }
-    args.push("-d", shQuote(u));
+    args.push("-d", posixSingleQuote(u));
     hasTarget = true;
   }
   if (packageName) {
@@ -461,7 +461,7 @@ export async function startIntent({
   if (component) {
     const c = String(component).trim();
     if (!COMPONENT_RE.test(c)) throw Object.assign(new Error(`invalid intent component: ${c}`), { status: 400, code: "invalid_intent" });
-    args.push("-n", shQuote(c));
+    args.push("-n", posixSingleQuote(c));
     hasTarget = true;
   }
   if (category) {
@@ -475,7 +475,7 @@ export async function startIntent({
       if (typeof v === "boolean") args.push("--ez", k, v ? "true" : "false");
       else if (typeof v === "number" && Number.isInteger(v)) args.push("--ei", k, String(v));
       else if (typeof v === "number" && Number.isFinite(v)) args.push("--ef", k, String(v));
-      else args.push("--es", k, shQuote(String(v ?? "")));
+      else args.push("--es", k, posixSingleQuote(String(v ?? "")));
     }
   }
   if (!hasTarget) throw Object.assign(new Error("intent requires action, dataUri, packageName, or component"), { status: 400, code: "invalid_intent" });
@@ -645,7 +645,7 @@ export async function pullFile({ remotePath, localPath, filesDir = "", adbBin = 
 export async function statRemoteFile({ remotePath, sha256 = false, readTextMaxBytes = 0, adbBin = findAdbBin(), serial = "", execAdb = runAdb } = {}) {
   const remote = validateRemotePath(remotePath);
   if (!remote) throw Object.assign(new Error("remotePath must stay inside /sdcard/ or /data/local/tmp/"), { status: 400, code: "invalid_remote_path" });
-  const qr = shQuote(remote);
+  const qr = posixSingleQuote(remote);
   const parts = [`if [ -e ${qr} ]; then echo "EXISTS=1"; wc -c < ${qr} 2>/dev/null | tr -d ' \\r'; else echo "EXISTS=0"; fi`];
   if (sha256) parts.push(`if [ -f ${qr} ]; then sha256sum ${qr} 2>/dev/null | awk '{print "SHA256="$1}'; fi`);
   const maxBytes = Math.max(0, Math.min(16_384, Math.trunc(Number(readTextMaxBytes) || 0)));
@@ -673,7 +673,7 @@ export async function queryContentProvider({ uri, projection = [], where = "", l
   const args = ["shell", "content", "query", "--uri", cleanUri];
   const proj = Array.isArray(projection) ? projection.map((p) => String(p || "").trim()).filter((p) => /^[A-Za-z0-9_]+$/.test(p)) : [];
   if (proj.length) args.push("--projection", proj.join(":"));
-  if (where) args.push("--where", shQuote(String(where)));
+  if (where) args.push("--where", posixSingleQuote(String(where)));
   const { stdout } = await execAdb(args, { adbBin, serial, timeoutMs: 12_000 });
   if (/\[ERROR\]|Unsupported argument/i.test(String(stdout || ""))) {
     throw new Error(`content query failed: ${String(stdout).trim().slice(0, 160)}`);

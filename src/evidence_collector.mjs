@@ -2,30 +2,32 @@
 // Uses built-in `node:sqlite` for deterministic table row diffs, HTTP write-status recording,
 // optional headless Chrome CDP DOM+screenshot capture, and reload/restart persistence checks.
 
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { frameDigest } from "./hybrid_perception.mjs";
 import { findAdbBin, runAdb } from "./grpc_client.mjs";
 import {
   captureBatchedAndroidState,
+  detectCrashesInLog,
   listNotifications,
   parseResumedActivity,
   queryContentProvider,
   readSmsInbox,
   statRemoteFile,
 } from "./driver_android.mjs";
-import { dumpAndroidHierarchy, extractAllUiText, parseUiHierarchy } from "./hybrid_perception.mjs";
+import { UiHierarchyDaemon, createFastHierarchyDumper, fastHierarchyEnabled } from "./fast_hierarchy.mjs";
+import {
+  dumpAndroidHierarchy,
+  dumpAndroidHierarchyDetailed,
+  extractAllUiText,
+  frameDigest,
+  parseUiHierarchy,
+} from "./hybrid_perception.mjs";
 import { buildEvidenceBundle, findUnresolvedWriteErrors } from "./verifier.mjs";
 
 const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-function sha256(val) {
-  return crypto.createHash("sha256").update(String(val ?? "")).digest("hex").slice(0, 16);
-}
 
 /**
  * Reads every user table in a SQLite file as deterministic sorted JSON rows.
@@ -47,7 +49,7 @@ export function snapshotSqlite(dbPath) {
         const sorted = {};
         for (const k of Object.keys(r).sort()) sorted[k] = r[k];
         const json = JSON.stringify(sorted);
-        return { hash: sha256(json), row: sorted, json };
+        return { hash: frameDigest(json), row: sorted, json };
       }).sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0));
       tables[name] = canonical;
       totalRows += canonical.length;
@@ -119,7 +121,7 @@ export class NetworkRecorder {
       path: String(reqPath || "/"),
       status: Number(status) || 0,
       ok_flag: Boolean(okFlag),
-      req_body_sha256: body ? sha256(body) : "",
+      req_body_sha256: body ? frameDigest(String(body)) : "",
       ts_ms: Date.now(),
     });
   }
@@ -241,6 +243,7 @@ export async function captureAndroidEvidence({
   serial = "",
   execAdb = runAdb,
   adbShell = null,
+  uiDaemon = null,
   dumpHierarchy = dumpAndroidHierarchy,
   nonce = "",
   expectedPackage = "",
@@ -267,6 +270,7 @@ export async function captureAndroidEvidence({
   l0Checks = {},
   uiText = "",
   uiXml = "",
+  uiXmlFromFallback = false,
   uiNodes = [],
   dbDiff = null,
   networkEvents = [],
@@ -370,12 +374,7 @@ export async function captureAndroidEvidence({
     }
     if (needCrashScan) {
       const logRes = await safeAdb(["shell", "logcat", "-d", "-b", "main,system,crash,events", "-v", "time", "-t", "200"], 8_000);
-      if (logRes.ok) {
-        const text = logRes.stdout;
-        const crashHit = /FATAL EXCEPTION|Fatal signal \d+|Build fingerprint:|\bam_crash\b/i.test(text);
-        const anrHit = /\bANR in\b|\bam_anr\b/i.test(text);
-        crashScan = { crash_detected: crashHit, anr_detected: anrHit, fatal_count: crashHit ? 1 : 0, anr_count: anrHit ? 1 : 0, events: [] };
-      }
+      if (logRes.ok) crashScan = detectCrashesInLog(logRes.stdout);
     }
   } else if (!resumedActivity && (expectedPackage || expectedActivity)) {
     const topRes = await safeAdb(["shell", "dumpsys", "activity", "top"], 10_000);
@@ -425,12 +424,14 @@ export async function captureAndroidEvidence({
   let uiCaptured = Boolean(resolvedUiNodes.length > 0 || String(uiText || "").trim().length > 0);
   let uiTextComplete = Boolean(String(uiText || "").trim().length > 0);
   let uiCaptureError = "";
-  const applyXml = (xml) => {
+  const applyXml = (xml, { replaceNodes = false } = {}) => {
     const fullUi = extractAllUiText(xml);
     combinedUiText = fullUi.text;
     uiTextComplete = !fullUi.truncated;
     uiCaptureError = fullUi.truncated ? "ui_hierarchy_truncated" : "";
-    if (!resolvedUiNodes.length) resolvedUiNodes = parseUiHierarchy(xml, { maxElements: 120 });
+    if (replaceNodes || !resolvedUiNodes.length) {
+      resolvedUiNodes = parseUiHierarchy(xml, { maxElements: 120 });
+    }
     uiCaptured = true;
   };
   if (typeof uiXml === "string" && uiXml.trim()) {
@@ -440,17 +441,35 @@ export async function captureAndroidEvidence({
       uiCaptureError = String(err?.message || err).slice(0, 200);
     }
   }
-  if (needUiTree && (!uiCaptured || !uiTextComplete)) {
+  const priorUiXmlTruncated = Boolean(typeof uiXml === "string" && uiXml.trim() && !uiTextComplete);
+  if (needUiTree && uiXmlFromFallback && !uiCaptured && !uiCaptureError) {
+    uiCaptureError = "empty_hierarchy_xml";
+  }
+  if (needUiTree && !uiXmlFromFallback && (!uiCaptured || !uiTextComplete)) {
+    const useProvidedDaemon = Boolean(uiDaemon && fastHierarchyEnabled() && serial && dumpHierarchy === dumpAndroidHierarchy);
+    const useOwnedDaemon = Boolean(!uiDaemon && fastHierarchyEnabled() && serial && dumpHierarchy === dumpAndroidHierarchy && execAdb === runAdb);
+    const ownedDaemon = useOwnedDaemon ? new UiHierarchyDaemon({ idleTimeoutMs: 20_000 }) : null;
     try {
-      const dump = await dumpHierarchy({ adbBin, serial, execAdb });
+      const activeDump = (useProvidedDaemon || useOwnedDaemon)
+        ? createFastHierarchyDumper({
+            daemon: uiDaemon || ownedDaemon,
+            adbBin,
+            serial,
+            execAdb,
+            fallback: (dOpts = {}) => dumpAndroidHierarchyDetailed({ adbBin, serial, execAdb, ...dOpts }),
+          })
+        : dumpHierarchy;
+      const dump = await activeDump({ adbBin, serial, execAdb, requireComplete: true, skipDaemon: priorUiXmlTruncated });
       const xml = typeof dump === "string" ? dump : (dump?.xml || "");
       if (xml) {
-        applyXml(xml);
+        applyXml(xml, { replaceNodes: true });
       } else if (!uiCaptureError) {
         uiCaptureError = "empty_hierarchy_xml";
       }
     } catch (err) {
       if (!uiCaptureError) uiCaptureError = String(err?.message || err).slice(0, 200);
+    } finally {
+      if (ownedDaemon) await ownedDaemon.stop().catch(() => {});
     }
   }
 

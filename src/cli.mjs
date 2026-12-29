@@ -225,10 +225,11 @@ async function main() {
           perception: flag("--perception", "hybrid"),
           grpc,
           adbSerial,
-          verifyAttempt: async ({ beforePng, afterPng }) => {
+          verifyAttempt: async ({ beforePng, afterPng, uiDaemon }) => {
             const captured = await captureAndroidEvidence({
               grpc,
               serial: adbSerial,
+              uiDaemon,
               nonce,
               expectedPackage,
               expectedTimezone,
