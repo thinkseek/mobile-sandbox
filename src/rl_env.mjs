@@ -4,19 +4,21 @@
 // lossless JSONL trajectory export, and rolling throughput stats.
 
 import crypto from "node:crypto";
-import { clampCoord, mapKeyName, sleep } from "./grpc_client.mjs";
+import { clampCoord, findAdbBin, mapKeyName, runAdb, sleep } from "./grpc_client.mjs";
 import {
   applyPersona,
   clearLogcat,
   getForegroundActivity,
+  posixSingleQuote,
   scanCrashAndAnr,
   setAnimationScales,
   waitForAdbReady,
 } from "./driver_android.mjs";
-import { frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
-import { launchAndroidPackage, posixSingleQuote, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
+import { UiHierarchyDaemon, createFastHierarchyDumper, fastHierarchyEnabled } from "./fast_hierarchy.mjs";
+import { dumpAndroidHierarchyDetailed, frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
+import { launchAndroidPackage, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
 import { captureAndroidEvidence } from "./evidence_collector.mjs";
-import { verifyTask } from "./verifier.mjs";
+import { normalizeVerifyConfig, verifyTask } from "./verifier.mjs";
 import {
   MobileSandboxActionGuardVerdict,
   MobileSandboxAgentActionKind,
@@ -121,12 +123,33 @@ function summarizeLatencies(samples = []) {
 }
 
 export class RlEnvironmentManager {
-  constructor({ adbBin, execAdb, dumpHierarchyForSlot, verifyConfigValidator = null } = {}) {
+  constructor({
+    adbBin = findAdbBin(),
+    execAdb = runAdb,
+    dumpHierarchyForSlot = null,
+    verifyConfigValidator = normalizeVerifyConfig,
+  } = {}) {
     this.adbBin = adbBin;
     this.execAdb = execAdb;
-    this.dumpHierarchyForSlot = dumpHierarchyForSlot;
+    this.dumpHierarchyForSlot = dumpHierarchyForSlot || ((slot, dOpts) => this._defaultDumpHierarchyForSlot(slot, dOpts));
     this.verifyConfigValidator = verifyConfigValidator;
     this.states = new Map();
+  }
+
+  async _defaultDumpHierarchyForSlot(slot, dOpts = {}) {
+    const exec = slot.execAdb || this.execAdb;
+    const fallback = (opts = {}) => dumpAndroidHierarchyDetailed({
+      adbBin: this.adbBin, serial: slot.adbSerial, execAdb: exec, ...dOpts, ...opts,
+    });
+    let daemon = slot.uiDaemon || null;
+    if (!daemon && exec === runAdb && fastHierarchyEnabled() && slot.adbSerial) {
+      const st = this._getState(slot);
+      if (st.pendingDaemonStop) await st.pendingDaemonStop;
+      if (!st.ownedUiDaemon) st.ownedUiDaemon = new UiHierarchyDaemon({ idleTimeoutMs: 20_000 });
+      daemon = st.ownedUiDaemon;
+    }
+    const dumper = createFastHierarchyDumper({ daemon, adbBin: this.adbBin, serial: slot.adbSerial, execAdb: exec, fallback });
+    return dumper(dOpts);
   }
 
   _getState(slot) {
@@ -137,6 +160,8 @@ export class RlEnvironmentManager {
         step: 0,
         done: false,
         opChain: Promise.resolve(),
+        ownedUiDaemon: null,
+        pendingDaemonStop: null,
         maxSteps: 50,
         maxStaleSteps: 0,
         staleSteps: 0,
@@ -151,6 +176,7 @@ export class RlEnvironmentManager {
         lastFrameHash: "",
         lastElements: [],
         lastUiXml: "",
+        lastUiXmlFromFallback: false,
         trajectory: [],
         rewardConfig: { stepPenalty: -0.01, stalePenalty: -0.05, crashPenalty: -1.0, terminalReward: 1.0, subgoalScale: 0.25 },
         totalResets: 0,
@@ -167,7 +193,18 @@ export class RlEnvironmentManager {
 
   clearSlotState(slot, { resetStats = false } = {}) {
     const st = this.states.get(slot?.id);
-    if (!st) return;
+    if (!st) return Promise.resolve();
+    if (st.ownedUiDaemon) {
+      const prev = st.ownedUiDaemon;
+      st.ownedUiDaemon = null;
+      const stopP = st.pendingDaemonStop
+        ? st.pendingDaemonStop.then(() => prev.stop().catch(() => {}))
+        : prev.stop().catch(() => {});
+      st.pendingDaemonStop = stopP;
+      stopP.finally(() => {
+        if (st.pendingDaemonStop === stopP) st.pendingDaemonStop = null;
+      });
+    }
     Object.assign(st, {
       episodeId: "",
       step: 0,
@@ -186,6 +223,7 @@ export class RlEnvironmentManager {
       lastFrameHash: "",
       lastElements: [],
       lastUiXml: "",
+      lastUiXmlFromFallback: false,
       trajectory: [],
       rewardConfig: { stepPenalty: -0.01, stalePenalty: -0.05, crashPenalty: -1.0, terminalReward: 1.0, subgoalScale: 0.25 },
       ...(resetStats ? {
@@ -197,6 +235,7 @@ export class RlEnvironmentManager {
         obsMsSamples: [],
       } : {}),
     });
+    return st.pendingDaemonStop || Promise.resolve();
   }
 
   _withSlotLock(slot, fn) {
@@ -235,9 +274,14 @@ export class RlEnvironmentManager {
     };
 
     const captureTree = async () => {
-      if (!wantTree) return "";
+      if (!wantTree) return { xml: "", fromFallback: false };
       const res = await this.dumpHierarchyForSlot(slot, { maxElements: 120 });
-      return typeof res === "string" ? res : (res?.xml || "");
+      if (typeof res === "string") return { xml: res, fromFallback: false };
+      const fromFallback = Boolean(
+        res?.usedFallback
+        || (Array.isArray(res?.attempts) && res.attempts.some((a) => a?.method === "daemon" && !a?.ok)),
+      );
+      return { xml: res?.xml || "", fromFallback };
     };
 
     const captureAct = async () => {
@@ -250,7 +294,8 @@ export class RlEnvironmentManager {
       }).catch(() => ({ package: "", activity: "" }));
     };
 
-    const [fRes, xml, actRes] = await Promise.all([captureFrame(), captureTree(), captureAct()]);
+    const [fRes, treeRes, actRes] = await Promise.all([captureFrame(), captureTree(), captureAct()]);
+    const xml = treeRes.xml;
     frameBuf = fRes || Buffer.alloc(0);
     if (xml) {
       xmlBytes = Buffer.byteLength(xml, "utf8");
@@ -264,8 +309,10 @@ export class RlEnvironmentManager {
     if (wantTree && width === st.width && height === st.height) {
       st.lastElements = elements;
       st.lastUiXml = xml || "";
+      st.lastUiXmlFromFallback = Boolean(treeRes.fromFallback);
     } else if (!wantTree) {
       st.lastUiXml = "";
+      st.lastUiXmlFromFallback = false;
     }
 
     return {
@@ -297,6 +344,10 @@ export class RlEnvironmentManager {
     const sx = (v) => clampCoord(Math.round(v * scaleX), slot.width);
     const sy = (v) => clampCoord(Math.round(v * scaleY), slot.height);
     const x = sx(norm.x), y = sy(norm.y), x2 = sx(norm.x2), y2 = sy(norm.y2), cx = sx(norm.cx), cy = sy(norm.cy);
+    const focusAndClear = async (clear = true) => {
+      if (norm.focus_target) { await g.tap(x, y); await sleep(80); }
+      if (clear) await exec(["shell", "input keycombination 113 29 && input keyevent 67"], { adbBin: this.adbBin, serial: slot.adbSerial, timeoutMs: 8000 });
+    };
     switch (norm.action) {
       case "tap": return g.tap(x, y);
       case "double_tap": return typeof g.doubleTap === "function" ? g.doubleTap(x, y) : g.tap(x, y);
@@ -305,14 +356,12 @@ export class RlEnvironmentManager {
       case "drag": return typeof g.drag === "function" ? g.drag(x, y, x2, y2, { holdMs: norm.ms, steps: norm.steps }) : g.swipe(x, y, x2, y2, norm.steps);
       case "pinch": return g.pinch(cx, cy, Math.max(10, Math.round(norm.start_dist * scaleDist)), Math.max(10, Math.round(norm.end_dist * scaleDist)), { steps: norm.steps });
       case "type":
-        if (norm.focus_target) { await g.tap(x, y); await sleep(80); }
-        if (norm.replace) await exec(["shell", "input keycombination 113 29 && input keyevent 67"], { adbBin: this.adbBin, serial: slot.adbSerial, timeoutMs: 8000 });
+        await focusAndClear(norm.replace);
         await g.typeText(norm.text, { adbSerial: slot.adbSerial });
         if (norm.submit) await g.sendKey({ key: "Enter" });
         return;
       case "clear_text":
-        if (norm.focus_target) { await g.tap(x, y); await sleep(80); }
-        return exec(["shell", "input keycombination 113 29 && input keyevent 67"], { adbBin: this.adbBin, serial: slot.adbSerial, timeoutMs: 8000 });
+        return focusAndClear(true);
       case "clipboard_set": return g.setClipboard(norm.text);
       case "key":
       case "back":
@@ -365,6 +414,8 @@ export class RlEnvironmentManager {
     let snapshotMs = 0;
     if (snapshot) {
       await slot.uiDaemon?.stop?.();
+      if (st.pendingDaemonStop) await st.pendingDaemonStop;
+      if (st.ownedUiDaemon) await st.ownedUiDaemon.stop().catch(() => {});
       await slot.adbShell?.stop?.();
       slot.invalidateFrameCache?.();
       const ts = Date.now();
@@ -421,6 +472,7 @@ export class RlEnvironmentManager {
       lastFrameHash: "",
       lastElements: [],
       lastUiXml: "",
+      lastUiXmlFromFallback: false,
       trajectory: [],
       rewardConfig: {
         stepPenalty: Number.isFinite(Number(rc.step_penalty)) ? Number(rc.step_penalty) : -0.01,
@@ -589,6 +641,7 @@ export class RlEnvironmentManager {
         settingsKeys: mergedSettingsKeys,
         subgoals: st.subgoals,
         uiXml: st.lastUiXml || "",
+        uiXmlFromFallback: Boolean(st.lastUiXmlFromFallback),
         uiNodes: obs.elements,
       });
       evidence = captured.bundle;

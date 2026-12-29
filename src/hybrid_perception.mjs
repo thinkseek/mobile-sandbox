@@ -149,7 +149,9 @@ export function extractAllUiText(xml, { maxChars = 512 * 1024 } = {}) {
       len += val.length + 1;
     }
   }
-  return { text: parts.join("\n"), nodeCount, truncated: false };
+  const hasHierarchyRoot = /<hierarchy\b/i.test(raw) && /<\/hierarchy\s*>/i.test(raw);
+  const daemonTruncated = !hasHierarchyRoot || /<hierarchy\b[^>]*\btruncated="true"/i.test(raw);
+  return { text: parts.join("\n"), nodeCount, truncated: daemonTruncated };
 }
 
 export function formatElementTable(elements, maxChars = 2400) {
@@ -182,10 +184,11 @@ export function resetUiDumpCache(serial = "") {
 
 function extractHierarchyXml(stdout) {
   const text = String(stdout || "");
-  const start = text.indexOf("<?xml");
-  const alt = text.indexOf("<hierarchy");
-  const off = start >= 0 ? start : alt;
-  return off >= 0 ? text.slice(off) : "";
+  const hier = text.indexOf("<hierarchy");
+  if (hier < 0) return "";
+  const decl = text.indexOf("<?xml");
+  const off = decl >= 0 && decl < hier ? decl : hier;
+  return text.slice(off);
 }
 
 async function execUiDump(execAdb, shellCommand, { adbBin, serial, timeoutMs }) {

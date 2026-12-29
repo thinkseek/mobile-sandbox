@@ -6,8 +6,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { clampCoord, findAdbBin, mapKeyName, runAdb, sleep } from "./grpc_client.mjs";
-import { dumpAndroidHierarchy, formatElementTable, frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
-import { annotateVisionScreenshot, isBlankTransitionFrame } from "./png_overlay.mjs";
+import { posixSingleQuote } from "./driver_android.mjs";
+import { UiHierarchyDaemon, createFastHierarchyDumper, fastHierarchyEnabled } from "./fast_hierarchy.mjs";
+import { dumpAndroidHierarchy, dumpAndroidHierarchyDetailed, formatElementTable, frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
+import { annotateVisionScreenshot, decodePngRgb, isBlankTransitionFrame } from "./png_overlay.mjs";
+import { extractJsonObjectSlice } from "./verifier.mjs";
 import {
   MobileSandboxAgentActionKind,
   MobileSandboxActionGuardVerdict,
@@ -17,6 +20,8 @@ import {
   mobile_sandbox_guard_action,
   mobile_sandbox_loop_next,
 } from "./generated/cairn_verified.ts";
+
+export { posixSingleQuote };
 
 export const DEFAULT_VLM_URL = "http://127.0.0.1:18080/v1/chat/completions";
 export const DEFAULT_VLM_MODEL = "gpt-6-sol";
@@ -40,7 +45,59 @@ export function kvCacheEnabled(explicit) {
   return TRUTHY_RE.test(String(process.env.MOBILE_SANDBOX_KV_CACHE || "").trim());
 }
 
-function createKvCacheFetch(baseFetch, { cacheState, maxTurns = DEFAULT_KV_CACHE_MAX_TURNS }) {
+export function isReasoningTokenModel(model) {
+  return /^(?:gpt-|o[134]\b)/i.test(String(model || ""));
+}
+
+export function buildVlmChatPayload({
+  model,
+  messages = null,
+  systemPrompt = undefined,
+  userText = "",
+  pngBuf = null,
+  imageDetail = "auto",
+  maxTokens = 512,
+  temperature = 0.1,
+  reasoningEffort = "",
+  metadata = null,
+} = {}) {
+  let resolvedMessages;
+  if (Array.isArray(messages)) {
+    resolvedMessages = messages;
+  } else {
+    resolvedMessages = [];
+    if (typeof systemPrompt === "string") resolvedMessages.push({ role: "system", content: systemPrompt });
+    const userContent = pngBuf && pngBuf.length
+      ? [
+          { type: "text", text: userText },
+          { type: "image_url", image_url: { url: `data:image/png;base64,${pngBuf.toString("base64")}`, detail: imageDetail } },
+        ]
+      : userText;
+    resolvedMessages.push({ role: "user", content: userContent });
+  }
+  const payload = { model };
+  if (isReasoningTokenModel(model)) {
+    payload.max_completion_tokens = maxTokens;
+  } else {
+    payload.temperature = temperature;
+    payload.max_tokens = maxTokens;
+  }
+  if (reasoningEffort) payload.reasoning_effort = reasoningEffort;
+  payload.messages = resolvedMessages;
+  if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
+    payload.metadata = metadata;
+  }
+  return payload;
+}
+
+function extractAssistantText(respJson) {
+  const content = respJson?.choices?.[0]?.message?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("\n");
+  return null;
+}
+
+export function createKvCacheFetch(baseFetch, { cacheState, maxTurns = DEFAULT_KV_CACHE_MAX_TURNS }) {
   return async (url, opts) => {
     const isJsonPost = opts?.method === "POST" && typeof opts?.body === "string";
     if (!isJsonPost) return baseFetch(url, opts);
@@ -84,10 +141,7 @@ function createKvCacheFetch(baseFetch, { cacheState, maxTurns = DEFAULT_KV_CACHE
     const raw = await res.text();
     let respJson = null;
     try { respJson = JSON.parse(raw); } catch {}
-    const content = respJson?.choices?.[0]?.message?.content;
-    const assistantText = typeof content === "string"
-      ? content
-      : Array.isArray(content) ? content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("\n") : "";
+    const assistantText = extractAssistantText(respJson) || "";
     if (assistantText) {
       const pt = Number(respJson?.usage?.prompt_tokens || 0);
       const rawCt = Number(respJson?.usage?.prompt_tokens_details?.cached_tokens ?? respJson?.usage?.cached_tokens ?? 0);
@@ -209,8 +263,6 @@ export function validateHttpUrl(raw) {
   } catch { return null; }
 }
 
-export const posixSingleQuote = (str) => `'${String(str).replace(/'/g, "'\\''")}'`;
-
 export function loadVlmToken(explicitToken = "") {
   if (explicitToken && String(explicitToken).trim()) return String(explicitToken).trim();
   for (const k of ["MOBILE_SANDBOX_VLM_TOKEN", "PA_VLM_TOKEN"]) {
@@ -228,17 +280,12 @@ function extractFirstJsonObject(rawText) {
   const text = String(rawText || "").trim();
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const s = fenced ? fenced[1].trim() : text;
-  const start = s.indexOf("{");
-  if (start < 0) throw new Error("VLM reply did not contain a JSON object");
-  let depth = 0, inStr = false, esc = false;
-  for (let i = start; i < s.length; i++) {
-    const ch = s[i];
-    if (inStr) { if (esc) esc = false; else if (ch === "\\") esc = true; else if (ch === '"') inStr = false; continue; }
-    if (ch === '"') inStr = true;
-    else if (ch === "{") depth++;
-    else if (ch === "}" && --depth === 0) return JSON.parse(s.slice(start, i + 1));
+  const extracted = extractJsonObjectSlice(s, { rejectArrayPrefix: false });
+  if (!extracted.found) {
+    if (extracted.reason === "unterminated") throw new Error("unterminated JSON object in VLM reply");
+    throw new Error("VLM reply did not contain a JSON object");
   }
-  throw new Error("unterminated JSON object in VLM reply");
+  return JSON.parse(extracted.slice);
 }
 
 function normalizeIdentifier(str) {
@@ -402,18 +449,16 @@ function parseRetryDelayMs(res, rawBody, attempt) {
 
 async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReasoningEffort = "", timeoutMs = 30000, deadlineMs = 0, systemPrompt, userText, pngBuf, fetchImpl }) {
   const headers = { "Content-Type": "application/json", ...(vlmToken ? { Authorization: `Bearer ${vlmToken}` } : {}) };
-  const usesReasoningTokenApi = /^(?:gpt-|o[134]\b)/i.test(String(vlmModel || ""));
-  const payload = JSON.stringify({
+  const payload = JSON.stringify(buildVlmChatPayload({
     model: vlmModel,
-    ...(usesReasoningTokenApi
-      ? { max_completion_tokens: vlmMaxTokens }
-      : { temperature: 0.1, max_tokens: vlmMaxTokens }),
-    ...(vlmReasoningEffort ? { reasoning_effort: vlmReasoningEffort } : {}),
-    messages: [
-      { role: "system", content: systemPrompt },
-      { role: "user", content: [{ type: "text", text: userText }, { type: "image_url", image_url: { url: `data:image/png;base64,${pngBuf.toString("base64")}`, detail: "auto" } }] },
-    ],
-  });
+    systemPrompt,
+    userText,
+    pngBuf,
+    imageDetail: "auto",
+    maxTokens: vlmMaxTokens,
+    temperature: 0.1,
+    reasoningEffort: vlmReasoningEffort,
+  }));
   for (let attempt = 0; attempt < 3; attempt += 1) {
     let reqTimeout;
     if (deadlineMs > 0) {
@@ -442,7 +487,7 @@ async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReas
       throw new Error(`VLM HTTP ${res.status}: ${raw.slice(0, 200)}`);
     }
     const parsed = JSON.parse(raw);
-    const content = parsed?.choices?.[0]?.message?.content;
+    const text = extractAssistantText(parsed);
     const pt = Number(parsed?.usage?.prompt_tokens || 0);
     const rawCt = Number(parsed?.usage?.prompt_tokens_details?.cached_tokens ?? parsed?.usage?.cached_tokens ?? 0);
     const ct = Number.isFinite(pt) && pt > 0 && Number.isFinite(rawCt) && rawCt > 0 ? Math.min(pt, rawCt) : 0;
@@ -451,8 +496,7 @@ async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReas
       cached_tokens: ct,
       completion_tokens: Number(parsed?.usage?.completion_tokens || 0),
     };
-    if (typeof content === "string") return { text: content, usage };
-    if (Array.isArray(content)) return { text: content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("\n"), usage };
+    if (text !== null) return { text, usage };
     throw new Error("VLM response missing choices[0].message.content");
   }
 }
@@ -595,49 +639,130 @@ async function executeAction(act, { grpc, adbBin, adbSerial, execAdb }) {
   }
 }
 
-async function waitForUiSettle({ grpc, beforePng, vlmWidth, vlmHeight, minWaitMs, maxWaitMs, isLaunch = false, adbBin = "", adbSerial = "", execAdb = null }) {
+const HW_ACCEL_HYPERVISOR_RE = /^(?:KVM|HVF|WHPX|HAXM|GVM|AEHD)$/i;
+
+export async function waitForUiSettle({
+  grpc,
+  beforePng,
+  vlmWidth,
+  vlmHeight,
+  minWaitMs = 0,
+  maxWaitMs = 3000,
+  settleMs = minWaitMs,
+  isLaunch = false,
+  adbBin = "",
+  adbSerial = "",
+  execAdb = null,
+  adbShell = null,
+  kvm = null,
+}) {
   const t0 = Date.now();
-  await sleep(minWaitMs);
-  let changed = false, prev = beforePng;
+  const safeMinWaitMs = Number.isFinite(Number(minWaitMs)) ? Math.max(0, Number(minWaitMs)) : 0;
+  const safeMaxWaitMs = Number.isFinite(Number(maxWaitMs)) ? Math.max(0, Number(maxWaitMs)) : 3000;
+  const safeSettleMs = Number.isFinite(Number(settleMs)) ? Math.max(0, Number(settleMs)) : safeMinWaitMs;
+  const isKvm = typeof kvm === "boolean" ? kvm : (typeof grpc?.kvm === "boolean" ? grpc.kvm : false);
+  const initialFloorMs = isKvm ? Math.min(safeMinWaitMs, isLaunch ? 120 : 40) : safeMinWaitMs;
+  if (initialFloorMs > 0) await sleep(initialFloorMs);
+
+  let changed = false;
+  let validFrames = 0;
+  let prev = beforePng;
+  let prevWasBlank = false;
+  const beforeIsBlank = Boolean(beforePng?.length && isBlankTransitionFrame(beforePng));
+  const canCheckLaunchFocus = Boolean(isLaunch && adbSerial && (adbShell || typeof execAdb === "function"));
+  let onSplash = false;
+  let launchFocusConfirmed = !canCheckLaunchFocus;
   let lastFocusCheck = 0;
-  while (Date.now() - t0 < maxWaitMs) {
+  const kvmBackoff = [50, 75, 110, 150];
+  const tcgBackoff = [50, 75, 110, 150, 180];
+  let pollIdx = 0;
+
+  const computeNoChangeLimit = () => Math.min(
+    safeMaxWaitMs,
+    isLaunch ? (isKvm ? 2500 : safeMaxWaitMs) : (isKvm ? Math.max(safeSettleMs, 650) : safeMaxWaitMs),
+  );
+  const checkLaunchFocus = async () => {
+    if (!canCheckLaunchFocus || Date.now() - lastFocusCheck < 600) return;
+    lastFocusCheck = Date.now();
+    const focusOut = adbShell
+      ? await adbShell.exec("dumpsys window displays | grep mCurrentFocus", { serial: adbSerial, timeoutMs: 4000 })
+          .then((r) => String(r?.stdout || "")).catch(() => "")
+      : await execAdb(["shell", "dumpsys window displays | grep mCurrentFocus"], {
+          adbBin, serial: adbSerial, timeoutMs: 4000,
+        }).then((r) => String(r?.stdout || "")).catch(() => "");
+    if (focusOut.trim()) {
+      launchFocusConfirmed = true;
+      onSplash = /mCurrentFocus=null|Splash Screen|Starting /i.test(focusOut);
+    }
+  };
+
+  while (Date.now() - t0 < safeMaxWaitMs) {
     try {
       const cur = await grpc.getScreenshot({ width: vlmWidth, height: vlmHeight });
       if (cur?.length) {
-        // Never settle early on a solid black/white Android Activity transition frame!
-        if (isBlankTransitionFrame(cur)) {
-          changed = true;
-          prev = cur;
-          await sleep(300);
-          continue;
-        }
-        if (!changed && Buffer.compare(cur, beforePng) !== 0) {
-          changed = true;
-          prev = cur;
-          await sleep(isLaunch ? 350 : 200);
-          continue;
-        }
-        if (changed) {
-          if (Buffer.compare(cur, prev) === 0) {
-            // On cold app launches under Android 12+, the SplashScreen window stabilizes briefly
-            // before the real Activity draws; check mCurrentFocus so we don't snap the splash screen.
-            if (isLaunch && adbSerial && typeof execAdb === "function" && Date.now() - lastFocusCheck >= 600) {
-              lastFocusCheck = Date.now();
-              const focusOut = await execAdb(["shell", "dumpsys window displays | grep mCurrentFocus"], {
-                adbBin, serial: adbSerial, timeoutMs: 4000,
-              }).then((r) => String(r?.stdout || "")).catch(() => "");
-              if (/mCurrentFocus=null|Splash Screen|Starting /i.test(focusOut)) {
-                await sleep(400);
-                continue;
+        validFrames += 1;
+        const blankRetryMs = isKvm ? 120 : 300;
+        const postChangeDebounceMs = isKvm ? (isLaunch ? 120 : 60) : (isLaunch ? 350 : 200);
+        const splashWaitMs = isKvm ? 180 : 400;
+
+        if (!changed) {
+          if (beforePng?.length && Buffer.compare(cur, beforePng) === 0) {
+            if (!beforeIsBlank && Date.now() - t0 >= computeNoChangeLimit()) {
+              if (canCheckLaunchFocus) {
+                await checkLaunchFocus();
+                if (onSplash || !launchFocusConfirmed) {
+                  await sleep(splashWaitMs);
+                  continue;
+                }
               }
+              return;
             }
-            return;
+          } else {
+            changed = true;
+            prev = cur;
+            pollIdx = 0;
+            // Never settle early on a solid black/white Android Activity transition frame!
+            prevWasBlank = isBlankTransitionFrame(cur);
+            await sleep(prevWasBlank ? blankRetryMs : postChangeDebounceMs);
+            continue;
           }
+        } else if (prev?.length && Buffer.compare(cur, prev) === 0) {
+          if (prevWasBlank) {
+            await sleep(blankRetryMs);
+            continue;
+          }
+          // On cold app launches under Android 12+, the SplashScreen window stabilizes briefly
+          // before the real Activity draws; check mCurrentFocus so we don't snap the splash screen.
+          await checkLaunchFocus();
+          if (onSplash || !launchFocusConfirmed) {
+            await sleep(splashWaitMs);
+            continue;
+          }
+          return;
+        } else {
           prev = cur;
+          pollIdx = 0;
+          if (onSplash || !launchFocusConfirmed) {
+            lastFocusCheck = 0;
+          }
+          prevWasBlank = isBlankTransitionFrame(cur);
+          if (prevWasBlank) {
+            await sleep(blankRetryMs);
+            continue;
+          }
         }
       }
     } catch {}
-    await sleep(180);
+    const table = isKvm ? kvmBackoff : tcgBackoff;
+    const delayMs = table[Math.min(pollIdx, table.length - 1)];
+    pollIdx += 1;
+    const elapsed = Date.now() - t0;
+    const rem = safeMaxWaitMs - elapsed;
+    if (rem <= 0) break;
+    const noChangeReady = !changed && validFrames > 0 && !beforeIsBlank && (!canCheckLaunchFocus || (launchFocusConfirmed && !onSplash));
+    const noChangeRem = noChangeReady ? Math.max(0, computeNoChangeLimit() - elapsed) : Number.POSITIVE_INFINITY;
+    if (noChangeReady && noChangeRem <= 0) return;
+    await sleep(Math.min(delayMs, rem, noChangeRem));
   }
 }
 
@@ -670,6 +795,7 @@ export async function runVisionTask({
   vlmHeight = Math.min(height, Number(process.env.MOBILE_SANDBOX_VLM_HEIGHT || process.env.PA_PHONE_VLM_HEIGHT || 640)),
   kvCache = kvCacheEnabled(), kvCacheMaxTurns = DEFAULT_KV_CACHE_MAX_TURNS, kvCacheState = null,
   settleMs = 500, timeoutMs = 0, deadlineMs = 0, coordinateGrid = true, installedPackages = null, fetchImpl = fetch, execAdb = runAdb, dumpHierarchy = dumpAndroidHierarchy,
+  uiDaemon = null, adbShell = null, kvm = null,
   archiveDir = String(process.env.MOBILE_SANDBOX_ARCHIVE_DIR || process.env.PA_PHONE_ARCHIVE_DIR || "").trim(),
   archiveFileName = "agent-trace.jsonl",
   systemPromptBuilder = buildSystemPrompt,
@@ -712,10 +838,52 @@ export async function runVisionTask({
   let lastTap = null;
   const effectiveSerial = String(adbSerial || grpc?.adbSerial || "").trim();
   const effectiveDeadline = deadlineMs > 0 ? deadlineMs : (timeoutMs > 0 ? taskT0 + timeoutMs : 0);
-  const discoveredApps = Array.isArray(installedPackages)
-    ? installedPackages.map((p) => String(p).trim()).filter(Boolean).slice(0, 40)
-    : ((effectiveSerial || execAdb !== runAdb) ? await listThirdPartyPackages({ adbBin, adbSerial: effectiveSerial, execAdb }) : []);
+  const canUseFastHierarchy = Boolean(
+    hybrid && fastHierarchyEnabled() && effectiveSerial
+    && dumpHierarchy === dumpAndroidHierarchy
+    && (uiDaemon || execAdb === runAdb),
+  );
+  const ownedDaemon = canUseFastHierarchy && !uiDaemon ? new UiHierarchyDaemon({ idleTimeoutMs: 20_000 }) : null;
+  const activeDumpHierarchy = canUseFastHierarchy
+    ? createFastHierarchyDumper({
+        daemon: uiDaemon || ownedDaemon,
+        adbBin,
+        serial: effectiveSerial,
+        execAdb,
+        fallback: (dOpts = {}) => dumpHierarchy === dumpAndroidHierarchy
+          ? dumpAndroidHierarchyDetailed({ adbBin, serial: effectiveSerial, execAdb, ...dOpts })
+          : dumpHierarchy({ adbBin, serial: effectiveSerial, execAdb, ...dOpts }),
+      })
+    : dumpHierarchy;
+  const detectBackendKvm = () => {
+    if (settleMs <= 0) return Promise.resolve(false);
+    if (typeof kvm === "boolean") return Promise.resolve(kvm);
+    if (typeof grpc?.kvm === "boolean") return Promise.resolve(grpc.kvm);
+    if (typeof grpc?.getStatus !== "function") return Promise.resolve(false);
+    const probeMs = effectiveDeadline > 0
+      ? Math.min(1000, Math.max(50, Math.floor((effectiveDeadline - Date.now()) / 4)))
+      : 1000;
+    let timer = null;
+    const statusPromise = Promise.resolve()
+      .then(() => grpc.getStatus(probeMs, { resetOnError: false }))
+      .then((s) => HW_ACCEL_HYPERVISOR_RE.test(String(s?.vm_config?.hypervisor || "")))
+      .catch(() => false);
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(false), probeMs);
+      timer.unref?.();
+    });
+    return Promise.race([statusPromise, timeoutPromise]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  };
+  const [discoveredApps, resolvedKvm] = await Promise.all([
+    Array.isArray(installedPackages)
+      ? Promise.resolve(installedPackages.map((p) => String(p).trim()).filter(Boolean).slice(0, 40))
+      : ((effectiveSerial || execAdb !== runAdb) ? listThirdPartyPackages({ adbBin, adbSerial: effectiveSerial, execAdb }) : Promise.resolve([])),
+    detectBackendKvm(),
+  ]);
 
+  try {
   for (let stepNum = 1; stepNum <= limit; stepNum++) {
     if (effectiveDeadline > 0 && Date.now() >= effectiveDeadline) {
       status = "max_steps";
@@ -725,11 +893,11 @@ export async function runVisionTask({
     const t0 = Date.now();
     const pendingDumps = new Set();
     const dumpTask = hierarchyEnabled
-      ? Promise.resolve().then(() => dumpHierarchy({ adbBin, serial: effectiveSerial, execAdb }))
+      ? Promise.resolve().then(() => activeDumpHierarchy({ adbBin, serial: effectiveSerial, execAdb }))
       : Promise.resolve("");
     if (hierarchyEnabled) {
       pendingDumps.add(dumpTask);
-      dumpTask.finally(() => pendingDumps.delete(dumpTask));
+      dumpTask.finally(() => pendingDumps.delete(dumpTask)).catch(() => {});
     }
     let png, hierarchy;
     try {
@@ -741,19 +909,24 @@ export async function runVisionTask({
       while (pendingDumps.size > 0) await Promise.allSettled([...pendingDumps]);
       throw err;
     }
+    let decodedPng = null;
     // If an Activity transition is still mid-render (solid blank screen), wait briefly before spending a VLM turn.
-    if (settleMs > 0 && isBlankTransitionFrame(png)) {
-      const blankLimit = Math.min(4500, effectiveDeadline > 0 ? Math.max(0, effectiveDeadline - Date.now() - 2000) : 4500);
-      const tb0 = Date.now();
-      while (Date.now() - tb0 < blankLimit) {
-        await sleep(350);
-        try {
-          const nextPng = await grpc.getScreenshot({ width: vlmWidth, height: vlmHeight });
-          if (nextPng?.length) {
-            png = nextPng;
-            if (!isBlankTransitionFrame(png)) break;
-          }
-        } catch { break; }
+    if (settleMs > 0) {
+      decodedPng = decodePngRgb(png);
+      if (isBlankTransitionFrame(decodedPng)) {
+        const blankLimit = Math.min(4500, effectiveDeadline > 0 ? Math.max(0, effectiveDeadline - Date.now() - 2000) : 4500);
+        const tb0 = Date.now();
+        while (Date.now() - tb0 < blankLimit) {
+          await sleep(350);
+          try {
+            const nextPng = await grpc.getScreenshot({ width: vlmWidth, height: vlmHeight });
+            if (nextPng?.length) {
+              png = nextPng;
+              decodedPng = decodePngRgb(png);
+              if (!isBlankTransitionFrame(decodedPng)) break;
+            }
+          } catch { break; }
+        }
       }
     }
     if (effectiveDeadline > 0 && Date.now() >= effectiveDeadline) {
@@ -789,7 +962,7 @@ export async function runVisionTask({
       ? `STALL WARNING: Screen unchanged for ${staleFrameCount} step(s)${consecutiveWaits >= 2 ? `, consecutive waits=${consecutiveWaits}` : ""}. Do NOT repeat "wait" or the same failed tap; take a different UI action or open_app with an exact installed package.`
       : "";
     const useGrid = Boolean(coordinateGrid) && (!hierarchyEnabled || elements.length === 0);
-    const vlmPng = useGrid ? annotateVisionScreenshot(png, { lastTap }) : png;
+    const vlmPng = useGrid ? annotateVisionScreenshot(png, { lastTap, decoded: decodedPng }) : png;
     const tapHint = useGrid && lastTap && staleFrameCount >= 1
       ? `Note: The red crosshair marks your last tap at (${lastTap.x},${lastTap.y}); if it missed the target, read the exact target x,y from the cyan 100px grid.`
       : "";
@@ -901,7 +1074,8 @@ export async function runVisionTask({
           grpc, beforePng: png, vlmWidth, vlmHeight,
           minWaitMs: Math.min(maxWait, isLaunch ? Math.min(settleMs * 2, 1200) : Math.min(settleMs, 320)),
           maxWaitMs: maxWait,
-          isLaunch, adbBin, adbSerial: effectiveSerial, execAdb,
+          settleMs,
+          isLaunch, adbBin, adbSerial: effectiveSerial, execAdb, adbShell, kvm: resolvedKvm,
         });
       }
     }
@@ -914,6 +1088,9 @@ export async function runVisionTask({
       capture_ms: captureMs, vlm_ms: vlmMs, exec_ms: execMs, settle_ms: waitedMs, elapsed_ms: Date.now() - t0,
     };
     steps.push(rec); onStep?.(rec);
+  }
+  } finally {
+    if (ownedDaemon) await ownedDaemon.stop().catch(() => {});
   }
 
   let finalPng = lastPng;
@@ -955,6 +1132,7 @@ export async function runVerifiedLoop({
   verifyAttempt,
   onAttempt = null,
   onStep = null,
+  uiDaemon = null,
   ...runOpts
 }) {
   const cleanGoal = String(goal || "").trim();
@@ -973,13 +1151,31 @@ export async function runVerifiedLoop({
         lastTurn: null, pendingCommit: false,
       })
     : null;
+  const hybrid = (runOpts.perception || "hybrid") !== "vision";
+  const effectiveSerial = String(runOpts.adbSerial || runOpts.grpc?.adbSerial || "").trim();
+  const loopExecAdb = runOpts.execAdb || runAdb;
+  const loopDumpHierarchy = runOpts.dumpHierarchy || dumpAndroidHierarchy;
+  const ownedLoopDaemon = !uiDaemon && hybrid && fastHierarchyEnabled() && effectiveSerial
+    && loopDumpHierarchy === dumpAndroidHierarchy && loopExecAdb === runAdb
+    ? new UiHierarchyDaemon({ idleTimeoutMs: 20_000 })
+    : null;
+  const sharedUiDaemon = uiDaemon || ownedLoopDaemon;
   const attempts = [];
   let feedback = "";
   let consecutiveNoProgress = 0;
   let lastProgressKey = "";
 
+  try {
   for (let attempt = 1; attempt <= cleanMaxAttempts; attempt += 1) {
     const tAttempt = Date.now();
+    if (sharedKvState) {
+      sharedKvState.promptTokens = 0;
+      sharedKvState.cachedTokens = 0;
+      sharedKvState.warmPromptTokens = 0;
+      sharedKvState.warmCachedTokens = 0;
+      sharedKvState.lastTurn = null;
+      sharedKvState.pendingCommit = false;
+    }
     const beforePng = await runOpts.grpc?.getScreenshot?.({
       width: runOpts.width || runOpts.grpc?.width || 540,
       height: runOpts.height || runOpts.grpc?.height || 960,
@@ -995,11 +1191,22 @@ export async function runVerifiedLoop({
         feedback,
         deadlineMs,
         onStep: attemptOnStep,
+        uiDaemon: sharedUiDaemon,
         kvCache: useKvCache,
         ...(sharedKvState ? { kvCacheState: sharedKvState } : {}),
       });
     } catch (err) {
       discardKvTurn(sharedKvState);
+      const errPromptTokens = sharedKvState ? sharedKvState.promptTokens : 0;
+      const errCachedTokens = sharedKvState ? sharedKvState.cachedTokens : 0;
+      const errWarmPrompt = sharedKvState ? sharedKvState.warmPromptTokens : 0;
+      const errWarmCached = sharedKvState ? sharedKvState.warmCachedTokens : 0;
+      if (sharedKvState) {
+        sharedKvState.history = [];
+        sharedKvState.systemContent = null;
+        sharedKvState.windowStep = 0;
+        sharedKvState.sessionId = crypto.randomUUID();
+      }
       result = {
         ok: false,
         status: "error",
@@ -1008,9 +1215,10 @@ export async function runVerifiedLoop({
         steps: [],
         timing: {
           total_ms: Date.now() - tAttempt,
-          cached_tokens: sharedKvState ? sharedKvState.cachedTokens : 0,
-          cache_hit_rate: sharedKvState && sharedKvState.promptTokens > 0 ? Number((sharedKvState.cachedTokens / sharedKvState.promptTokens).toFixed(4)) : 0,
-          warm_cache_hit_rate: sharedKvState && sharedKvState.warmPromptTokens > 0 ? Number((sharedKvState.warmCachedTokens / sharedKvState.warmPromptTokens).toFixed(4)) : 0,
+          prompt_tokens: errPromptTokens,
+          cached_tokens: errCachedTokens,
+          cache_hit_rate: errPromptTokens > 0 ? Number((errCachedTokens / errPromptTokens).toFixed(4)) : 0,
+          warm_cache_hit_rate: errWarmPrompt > 0 ? Number((errWarmCached / errWarmPrompt).toFixed(4)) : 0,
         },
         final_screenshot_b64: "",
       };
@@ -1023,7 +1231,7 @@ export async function runVerifiedLoop({
       const afterPng = result.final_screenshot_b64
         ? Buffer.from(result.final_screenshot_b64, "base64")
         : null;
-      verified = await verifyAttempt({ attempt, result, beforePng, afterPng, deadlineMs });
+      verified = await verifyAttempt({ attempt, result, beforePng, afterPng, deadlineMs, uiDaemon: sharedUiDaemon });
     }
 
     const progressKey = JSON.stringify({
@@ -1112,5 +1320,8 @@ export async function runVerifiedLoop({
       : `failed_l0=[${(verified.evidence?.failed_l0 || []).join(", ")}], resumed_package=${verified.meta?.resumed_package || "unknown"}, timezone=${verified.meta?.timezone || "unknown"}, nonce_verified=${Boolean(verified.evidence?.nonce_verified)}${settingsEntries}`;
     const stepDetail = prevSteps ? `; previous_steps=[${prevSteps}]` : "";
     feedback = `Attempt ${attempt}/${cleanMaxAttempts} did not pass independent verification (${errDetail}${stepDetail}). Do not repeat ineffective actions; fix the actual device state before returning done.`;
+  }
+  } finally {
+    if (ownedLoopDaemon) await ownedLoopDaemon.stop().catch(() => {});
   }
 }

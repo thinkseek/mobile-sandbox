@@ -482,10 +482,10 @@ export class EmulatorGrpcClient {
     });
   }
 
-  async unary(methodPath, payloadBuf = Buffer.alloc(0), timeoutMs = 8000) {
+  async unary(methodPath, payloadBuf = Buffer.alloc(0), timeoutMs = 8000, { resetOnError = true } = {}) {
     try { return await this._unaryOnce(methodPath, payloadBuf, timeoutMs); } catch (err) {
       const retryable = /HTTP2|ECONNRESET|EPIPE|GOAWAY|SESSION/i.test(`${err?.code || ""} ${err?.message || ""}`);
-      this._resetSession();
+      if (resetOnError || retryable) this._resetSession();
       if (!retryable) throw err;
       return this._unaryOnce(methodPath, payloadBuf, timeoutMs);
     }
@@ -685,8 +685,8 @@ export class EmulatorGrpcClient {
   async deleteSnapshot(name) { return decodeSnapshotPackage(await this.unary(`${SS}/DeleteSnapshot`, encodeFieldString(1, name), 15000)); }
   async listSnapshots() { return decodeSnapshotList(await this.unary(`${SS}/ListSnapshots`, encodeFieldVarint(1, 0), 8000)); }
 
-  async getStatus() {
-    return decodeEmulatorStatus(await this.unary(`${EC}/getStatus`, Buffer.alloc(0), 5000));
+  async getStatus(timeoutMs = 5000, opts = {}) {
+    return decodeEmulatorStatus(await this.unary(`${EC}/getStatus`, Buffer.alloc(0), timeoutMs, opts));
   }
 
   async getBattery() {

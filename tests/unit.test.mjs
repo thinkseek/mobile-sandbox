@@ -258,7 +258,8 @@ test("gateway enforces security guards, APK jail, SMS/hierarchy/persona, and MCP
     assert.equal((await fetch(`${base}/fleet`)).status, 401);
     assert.equal((await fetch(`${base}/fleet`, { headers: { ...auth, Origin: "https://evil.example" } })).status, 403);
     assert.equal((await fetch(`${base}/touch`, { method: "POST", headers: { ...auth, "Content-Type": "text/plain" }, body: '{"action":"tap"}' })).status, 415);
-    assert.equal((await fetch(`${base}/apk/install`, { method: "POST", headers: auth, body: JSON.stringify({ path: "../../etc/evil.apk" }) })).status, 404);
+    assert.equal((await fetch(`${base}/apk/install`, { method: "POST", headers: auth, body: JSON.stringify({ path: "../../etc/evil.apk" }) })).status, 403);
+    assert.equal((await fetch(`${base}/apk/install`, { method: "POST", headers: auth, body: JSON.stringify({ path: "does-not-exist.apk" }) })).status, 404);
 
     const h = await (await fetch(`${base}/hierarchy`, { headers: auth })).json();
     assert.equal(h.count, 2);
@@ -4107,5 +4108,1342 @@ test("R3 hardening: dirty clipboard fenced on per-slot routes, drain clear track
     })).status, 200);
   } finally {
     await gw.close();
+  }
+});
+
+test("Wave 1A: normalizeVerifyConfig strict contracts (booleans, nonce<=256, check_sms, expected_activity, expected_clipboard)", async () => {
+  const { normalizeVerifyConfig } = await import("../src/verifier.mjs");
+  const expectErr = (cfg, code, msgRe) => {
+    assert.throws(
+      () => normalizeVerifyConfig(cfg),
+      (err) => err?.status === 400 && err?.code === code && (!msgRe || msgRe.test(String(err?.message || ""))),
+      `expected ${code} for ${JSON.stringify(cfg)}`,
+    );
+  };
+
+  // Strict booleans & defaults when omitted.
+  const base = normalizeVerifyConfig({ expected_package: "com.android.settings" });
+  assert.equal(base.requireNoCrash, false);
+  assert.equal(base.requireNoAnr, false);
+  assert.equal(base.checkSms, false);
+  expectErr({ expected_package: "com.android.settings", require_no_crash: "true" }, "invalid_verify", /require_no_crash must be a boolean/);
+  expectErr({ expected_package: "com.android.settings", require_no_anr: 1 }, "invalid_verify", /require_no_anr must be a boolean/);
+  expectErr({ expected_package: "com.android.settings", check_sms: "true" }, "invalid_check_sms", /check_sms must be a boolean/);
+  assert.equal(normalizeVerifyConfig({ require_no_crash: true }).requireNoCrash, true);
+  assert.equal(normalizeVerifyConfig({ require_no_anr: true }).requireNoAnr, true);
+
+  // nonce <= 256, auto-enables checkSms, rejects check_sms: false.
+  expectErr({ nonce: "x".repeat(257) }, "invalid_verify", /256/);
+  const nonceAuto = normalizeVerifyConfig({ nonce: "n".repeat(256) });
+  assert.equal(nonceAuto.nonce.length, 256);
+  assert.equal(nonceAuto.checkSms, true);
+  expectErr({ nonce: "otp-42", check_sms: false }, "nonce_requires_sms_check");
+  assert.equal(normalizeVerifyConfig({ nonce: "otp-42", check_sms: true }).checkSms, true);
+
+  // expected_activity strict format.
+  assert.equal(normalizeVerifyConfig({ expected_activity: " com.demo/.Main$1 " }).expectedActivity, "com.demo/.Main$1");
+  assert.equal(normalizeVerifyConfig({ expected_activity: "MainActivity" }).expectedActivity, "MainActivity");
+  expectErr({ expected_activity: 123 }, "invalid_verify", /expected_activity/);
+  expectErr({ expected_activity: "   " }, "invalid_verify", /expected_activity/);
+  expectErr({ expected_activity: "a".repeat(257) }, "invalid_verify", /expected_activity/);
+  expectErr({ expected_activity: "com.demo/bad activity" }, "invalid_verify", /expected_activity/);
+  expectErr({ expected_activity: "com.demo/a/b" }, "invalid_verify", /expected_activity/);
+
+  // expected_clipboard strict length & non-empty string.
+  assert.equal(normalizeVerifyConfig({ expected_clipboard: "  hello world  " }).expectedClipboard, "hello world");
+  assert.equal(normalizeVerifyConfig({ expected_clipboard: "c".repeat(500) }).expectedClipboard.length, 500);
+  expectErr({ expected_clipboard: 42 }, "invalid_verify", /expected_clipboard/);
+  expectErr({ expected_clipboard: "   " }, "invalid_verify", /expected_clipboard/);
+  expectErr({ expected_clipboard: "c".repeat(501) }, "invalid_verify", /expected_clipboard/);
+});
+
+test("Wave 1A: buildVlmChatPayload schema, key order, message reference preservation, and createKvCacheFetch export", async () => {
+  const { buildVlmChatPayload, createKvCacheFetch, isReasoningTokenModel } = await import("../src/vision_agent.mjs");
+  assert.equal(isReasoningTokenModel("gpt-6-sol"), true);
+  assert.equal(isReasoningTokenModel("GPT-5.2"), true);
+  assert.equal(isReasoningTokenModel("o1"), true);
+  assert.equal(isReasoningTokenModel("o3-mini"), true);
+  assert.equal(isReasoningTokenModel("o4-mini"), true);
+  assert.equal(isReasoningTokenModel("claude-3-7-sonnet"), false);
+  assert.equal(isReasoningTokenModel("gemini-2.5-pro"), false);
+
+  const gptPayload = buildVlmChatPayload({
+    model: "gpt-6-sol",
+    systemPrompt: "sys",
+    userText: "hi",
+    pngBuf: TINY_PNG,
+    maxTokens: 768,
+    reasoningEffort: "medium",
+    metadata: { trace: "t1" },
+  });
+  assert.deepEqual(Object.keys(gptPayload), ["model", "max_completion_tokens", "reasoning_effort", "messages", "metadata"]);
+  assert.equal(gptPayload.max_completion_tokens, 768);
+  assert.equal("temperature" in gptPayload, false);
+  assert.equal("max_tokens" in gptPayload, false);
+  assert.equal(gptPayload.messages.length, 2);
+  assert.equal(gptPayload.messages[1].content[1].image_url.detail, "auto");
+
+  const nonGptPayload = buildVlmChatPayload({
+    model: "gemini-2.5-pro",
+    userText: "eval prompt",
+    maxTokens: 1024,
+    temperature: 0,
+  });
+  assert.deepEqual(Object.keys(nonGptPayload), ["model", "temperature", "max_tokens", "messages"]);
+  assert.equal(nonGptPayload.temperature, 0);
+  assert.equal(nonGptPayload.max_tokens, 1024);
+  assert.equal("max_completion_tokens" in nonGptPayload, false);
+  assert.deepEqual(nonGptPayload.messages, [{ role: "user", content: "eval prompt" }]);
+
+  // Preserve exact message references for KV-cache prefix stability.
+  const msg0 = { role: "system", content: "sys" };
+  const msg1 = { role: "user", content: "u1" };
+  const msgs = [msg0, msg1];
+  const refPayload = buildVlmChatPayload({ model: "gpt-6-sol", messages: msgs });
+  assert.equal(refPayload.messages, msgs);
+  assert.equal(refPayload.messages[0], msg0);
+  assert.equal(refPayload.messages[1], msg1);
+  assert.equal(typeof createKvCacheFetch, "function");
+});
+
+test("Wave 1A: decodePngRgb (filters 0..4, RGB/RGBA, multi-IDAT), single-decode parity, useGrid:false, and 8MP/bomb caps", async () => {
+  const zlib = await import("node:zlib");
+  const { annotateVisionScreenshot, decodePngRgb, isBlankTransitionFrame } = await import("../src/png_overlay.mjs");
+
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[n] = c >>> 0;
+  }
+  const makeChunk = (t, d) => {
+    const tb = Buffer.from(t, "ascii"), lb = Buffer.alloc(4), cb = Buffer.alloc(4), ci = Buffer.concat([tb, d]);
+    lb.writeUInt32BE(d.length, 0);
+    let c = 0xffffffff;
+    for (let i = 0; i < ci.length; i++) c = crcTable[(c ^ ci[i]) & 0xff] ^ (c >>> 8);
+    cb.writeUInt32BE((c ^ 0xffffffff) >>> 0, 0);
+    return Buffer.concat([lb, ci, cb]);
+  };
+  const paeth = (a, b, c) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : (pb <= pc ? b : c);
+  };
+  const encodeWithFilters = (w, h, colorType, pixels, filterForRow, splitIdat = false) => {
+    const bpp = colorType === 6 ? 4 : 3;
+    const stride = w * bpp;
+    const raw = Buffer.alloc((stride + 1) * h);
+    for (let y = 0; y < h; y++) {
+      const f = filterForRow(y);
+      raw[y * (stride + 1)] = f;
+      for (let x = 0; x < stride; x++) {
+        const cur = pixels[y * stride + x];
+        const a = x >= bpp ? pixels[y * stride + x - bpp] : 0;
+        const b = y > 0 ? pixels[(y - 1) * stride + x] : 0;
+        const c = x >= bpp && y > 0 ? pixels[(y - 1) * stride + x - bpp] : 0;
+        let pred = 0;
+        if (f === 1) pred = a;
+        else if (f === 2) pred = b;
+        else if (f === 3) pred = (a + b) >> 1;
+        else if (f === 4) pred = paeth(a, b, c);
+        raw[y * (stride + 1) + 1 + x] = (cur - pred) & 0xff;
+      }
+    }
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = colorType;
+    const comp = zlib.deflateSync(raw);
+    const idatChunks = splitIdat
+      ? [makeChunk("IDAT", comp.subarray(0, Math.floor(comp.length / 2))), makeChunk("IDAT", comp.subarray(Math.floor(comp.length / 2)))]
+      : [makeChunk("IDAT", comp)];
+    return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), makeChunk("IHDR", ihdr), ...idatChunks, makeChunk("IEND", Buffer.alloc(0))]);
+  };
+
+  for (const colorType of [2, 6]) {
+    const w = 96, h = 80, bpp = colorType === 6 ? 4 : 3;
+    const expected = Buffer.alloc(w * h * bpp);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * bpp;
+        expected[i] = (x * 7 + y * 3) & 0xff;
+        expected[i + 1] = (x * 11 + y * 5) & 0xff;
+        expected[i + 2] = (x * 13 + y * 17) & 0xff;
+        if (bpp === 4) expected[i + 3] = 255;
+      }
+    }
+    // Exercise all 5 PNG filter types (0..4) across rows including y=0.
+    for (const startFilter of [0, 1, 2, 3, 4]) {
+      const png = encodeWithFilters(w, h, colorType, expected, (y) => (y + startFilter) % 5, startFilter === 4);
+      const dec = decodePngRgb(png);
+      assert.ok(dec, `decode failed for colorType=${colorType} startFilter=${startFilter}`);
+      assert.equal(dec.width, w);
+      assert.equal(dec.height, h);
+      assert.equal(dec.bpp, bpp);
+      assert.equal(Buffer.compare(dec.pixels, expected), 0);
+    }
+
+    // Single-decode parity + read-only pngBuf guarantee + useGrid: false fast return.
+    const png = encodeWithFilters(w, h, colorType, expected, (y) => y % 5);
+    const pngCopy = Buffer.from(png);
+    assert.equal(annotateVisionScreenshot(png, { useGrid: false }), png);
+    const dec = decodePngRgb(png);
+    assert.equal(isBlankTransitionFrame(dec), isBlankTransitionFrame(png));
+    assert.equal(isBlankTransitionFrame(dec), false);
+    const annotatedDirect = annotateVisionScreenshot(png, { gridStep: 64, lastTap: { x: 40, y: 40 } });
+    const annotatedReuse = annotateVisionScreenshot(png, { gridStep: 64, lastTap: { x: 40, y: 40 }, decoded: dec });
+    assert.equal(Buffer.compare(annotatedDirect, annotatedReuse), 0);
+    assert.equal(Buffer.compare(png, pngCopy), 0, "pngBuf must remain read-only");
+  }
+
+  // 8 MP cap (> 8,388,608 pixels: 4096 x 2049 = 8,392,704) rejected cleanly.
+  const over8mpIhdr = Buffer.alloc(13);
+  over8mpIhdr.writeUInt32BE(4096, 0); over8mpIhdr.writeUInt32BE(2049, 4); over8mpIhdr[8] = 8; over8mpIhdr[9] = 2;
+  const over8mpPng = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    makeChunk("IHDR", over8mpIhdr),
+    makeChunk("IDAT", zlib.deflateSync(Buffer.alloc(16))),
+    makeChunk("IEND", Buffer.alloc(0)),
+  ]);
+  assert.equal(decodePngRgb(over8mpPng), null);
+  assert.equal(isBlankTransitionFrame(over8mpPng), false);
+  assert.equal(annotateVisionScreenshot(over8mpPng), over8mpPng);
+
+  // Decompression bomb exceeding maxOutputLength rejected cleanly.
+  const bombIhdr = Buffer.alloc(13);
+  bombIhdr.writeUInt32BE(64, 0); bombIhdr.writeUInt32BE(64, 4); bombIhdr[8] = 8; bombIhdr[9] = 2;
+  const bombPng = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    makeChunk("IHDR", bombIhdr),
+    makeChunk("IDAT", zlib.deflateSync(Buffer.alloc((64 * 3 + 1) * 64 + 1024))),
+    makeChunk("IEND", Buffer.alloc(0)),
+  ]);
+  assert.equal(decodePngRgb(bombPng), null);
+  assert.equal(annotateVisionScreenshot(bombPng), bombPng);
+});
+
+test("Wave 1A: waitForUiSettle adaptive KVM noChangeLimitMs, Buffer.compare short-circuit, and adbShell focus check", async () => {
+  const zlib = await import("node:zlib");
+  const { waitForUiSettle } = await import("../src/vision_agent.mjs");
+  const makeTestPng = (val, patterned = false) => {
+    const w = 128, h = 128, raw = Buffer.alloc((w * 3 + 1) * h, val);
+    for (let y = 0; y < h; y++) {
+      raw[y * (w * 3 + 1)] = 0;
+      if (patterned && y >= h / 2) {
+        raw.fill(220, y * (w * 3 + 1) + 1, (y + 1) * (w * 3 + 1));
+      }
+    }
+    const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+    const crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1); crcTable[n] = c >>> 0; }
+    const mk = (t, d) => {
+      const tb = Buffer.from(t, "ascii"), lb = Buffer.alloc(4), cb = Buffer.alloc(4), ci = Buffer.concat([tb, d]);
+      lb.writeUInt32BE(d.length, 0);
+      let c = 0xffffffff; for (let i = 0; i < ci.length; i++) c = crcTable[(c ^ ci[i]) & 0xff] ^ (c >>> 8);
+      cb.writeUInt32BE((c ^ 0xffffffff) >>> 0, 0);
+      return Buffer.concat([lb, ci, cb]);
+    };
+    return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), mk("IHDR", ihdr), mk("IDAT", zlib.deflateSync(raw)), mk("IEND", Buffer.alloc(0))]);
+  };
+  // 1. Unchanged non-blank frame short-circuits Buffer.compare & exits at KVM noChangeLimitMs (~650ms, NOT 4200ms).
+  const richPng = makeTestPng(20, true);
+  const t0 = Date.now();
+  await waitForUiSettle({
+    grpc: { async getScreenshot() { return richPng; } },
+    beforePng: richPng,
+    vlmWidth: 128, vlmHeight: 128,
+    minWaitMs: 320, maxWaitMs: 4200, settleMs: 500,
+    isLaunch: false, kvm: true,
+  });
+  const unchangedElapsed = Date.now() - t0;
+  assert.ok(unchangedElapsed >= 550 && unchangedElapsed < 1600, `expected KVM unchanged settle near 650ms, got ${unchangedElapsed}ms`);
+
+  // 2. Changed non-blank frame settles quickly on KVM with optional adbShell for isLaunch mCurrentFocus.
+  const frameB = Buffer.from("changed-frame-b");
+  let polls = 0;
+  const shellCmds = [];
+  const t1 = Date.now();
+  await waitForUiSettle({
+    grpc: { async getScreenshot() { polls += 1; return frameB; } },
+    beforePng: Buffer.from("frame-a"),
+    vlmWidth: 128, vlmHeight: 128,
+    minWaitMs: 800, maxWaitMs: 8000, settleMs: 500,
+    isLaunch: true, kvm: true,
+    adbSerial: "emulator-5554",
+    adbShell: {
+      async exec(cmd) {
+        shellCmds.push(cmd);
+        return { stdout: "mCurrentFocus=Window{123 u0 com.demo/.MainActivity}" };
+      },
+    },
+  });
+  const launchElapsed = Date.now() - t1;
+  assert.equal(polls, 2);
+  assert.equal(shellCmds.length, 1);
+  assert.match(shellCmds[0], /mCurrentFocus/);
+  assert.ok(launchElapsed < 1000, `expected fast KVM launch settle, got ${launchElapsed}ms`);
+});
+
+test("Wave 1A: runVerifiedLoop resets cross-attempt KV accounting and clears history/rotates sessionId on error retry", async () => {
+  // 1. Verification-fail retry: cached_tokens <= prompt_tokens on attempt 2 (no cross-attempt drift).
+  let call = 0;
+  const res = await runVerifiedLoop({
+    goal: "Complete task",
+    maxAttempts: 2,
+    maxSteps: 2,
+    perception: "vision",
+    kvCache: true,
+    settleMs: 0,
+    vlmUrl: "https://super-relay.byted.org/v1/chat/completions",
+    vlmModel: "gpt-6-sol",
+    vlmToken: "tok",
+    grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; }, async tap() {} },
+    fetchImpl: async () => {
+      call += 1;
+      const pt = call === 1 ? 100 : 120;
+      const ct = call === 1 ? 80 : 100;
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ thought: "done", label: "Done", action: "done", summary: "ok" }) } }],
+        usage: { prompt_tokens: pt, prompt_tokens_details: { cached_tokens: ct }, completion_tokens: 10 },
+      }), { status: 200 });
+    },
+    verifyAttempt: async ({ attempt }) => (attempt === 1
+      ? { verification: { verdict: "fail", score: 0 }, evidence: { failed_l0: ["pkg"], frame_changed: true, nonce_verified: true }, meta: { resumed_package: "com.wrong" } }
+      : { verification: { verdict: "pass", score: 100 }, evidence: { failed_l0: [], frame_changed: true, nonce_verified: true }, meta: { resumed_package: "com.right" } }),
+  });
+  assert.equal(res.loop.attempts_used, 2);
+  assert.equal(res.timing.prompt_tokens, 120);
+  assert.equal(res.timing.cached_tokens, 100);
+  assert.ok(res.timing.cached_tokens <= res.timing.prompt_tokens);
+  assert.ok(res.timing.cache_hit_rate <= 1);
+
+  // 2. Error retry clears KV history and rotates sessionId.
+  const seenSessions = [];
+  const seenMsgLens = [];
+  let errCall = 0;
+  const errRes = await runVerifiedLoop({
+    goal: "Recover after error",
+    maxAttempts: 2,
+    maxSteps: 3,
+    perception: "vision",
+    kvCache: true,
+    settleMs: 0,
+    vlmUrl: "https://super-relay.byted.org/v1/chat/completions",
+    vlmModel: "gpt-6-sol",
+    vlmToken: "tok",
+    grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; }, async tap() {} },
+    fetchImpl: async (_url, opts) => {
+      errCall += 1;
+      const body = JSON.parse(opts.body);
+      seenSessions.push(opts.headers["x-session-id"]);
+      seenMsgLens.push(body.messages.length);
+      if (errCall === 1) {
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ thought: "tap", label: "Tap", action: "tap", x: 10, y: 10 }) } }],
+          usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 0 }, completion_tokens: 10 },
+        }), { status: 200 });
+      }
+      if (errCall === 2) {
+        return new Response("bad gateway", { status: 500 });
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ thought: "done", label: "Done", action: "done", summary: "ok" }) } }],
+        usage: { prompt_tokens: 90, prompt_tokens_details: { cached_tokens: 50 }, completion_tokens: 10 },
+      }), { status: 200 });
+    },
+    verifyAttempt: async () => ({
+      verification: { verdict: "pass", score: 100 },
+      evidence: { failed_l0: [], frame_changed: true, nonce_verified: true },
+      meta: { resumed_package: "com.right" },
+    }),
+  });
+  assert.equal(errRes.loop.attempts_used, 2);
+  assert.equal(seenMsgLens[0], 2);
+  assert.equal(seenMsgLens[1], 4);
+  assert.equal(seenMsgLens[2], 2, "error retry must clear KV history");
+  assert.notEqual(seenSessions[2], seenSessions[0], "error retry must rotate sessionId");
+  assert.equal(errRes.timing.prompt_tokens, 90);
+  assert.equal(errRes.timing.cached_tokens, 50);
+});
+
+test("Wave 1A: createFastHierarchyDumper fast path, fallback + stop/pkill, and RlEnvironmentManager/evidence/vision wiring", async () => {
+  const { createFastHierarchyDumper } = await import("../src/fast_hierarchy.mjs");
+  const { captureAndroidEvidence } = await import("../src/evidence_collector.mjs");
+  const { RlEnvironmentManager } = await import("../src/rl_env.mjs");
+
+  // 1. Fast path succeeds without calling fallback.
+  let fbCalls = 0;
+  const okDaemon = {
+    dumpCalls: 0,
+    stopCalls: 0,
+    async dump() {
+      this.dumpCalls += 1;
+      return { xml: SAMPLE_XML, method: "daemon", latency_ms: 5, attempts: [{ method: "daemon", ok: true }] };
+    },
+    async stop() { this.stopCalls += 1; },
+  };
+  const fastDumper = createFastHierarchyDumper({
+    daemon: okDaemon,
+    adbBin: "adb",
+    serial: "emulator-5554",
+    execAdb: async () => ({ stdout: "", stderr: "" }),
+    fallback: async () => { fbCalls += 1; return { xml: "<hierarchy/>", method: "file", attempts: [] }; },
+  });
+  const rFast = await fastDumper();
+  assert.equal(rFast.method, "daemon");
+  assert.equal(okDaemon.dumpCalls, 1);
+  assert.equal(fbCalls, 0);
+
+  // 2. Fallback path stops daemon, runs pkill, and prepends failed daemon attempt.
+  const adbCmds = [];
+  const failDaemon = {
+    stopCalls: 0,
+    async dump() { throw new Error("daemon crashed"); },
+    async stop() { this.stopCalls += 1; },
+  };
+  const fbDumper = createFastHierarchyDumper({
+    daemon: failDaemon,
+    adbBin: "adb",
+    serial: "emulator-5554",
+    execAdb: async (args) => { adbCmds.push(args); return { stdout: "", stderr: "" }; },
+    fallback: async () => ({ xml: SAMPLE_XML, method: "file", attempts: [{ method: "file", ok: true }] }),
+  });
+  const rFb = await fbDumper();
+  assert.equal(rFb.method, "file");
+  assert.equal(failDaemon.stopCalls, 1);
+  assert.ok(adbCmds.some((a) => a.includes("pkill")));
+  assert.equal(rFb.attempts[0].method, "daemon");
+  assert.equal(rFb.attempts[0].ok, false);
+
+  // 3. captureAndroidEvidence reuses provided uiDaemon (and does not stop caller's daemon).
+  const ev = await captureAndroidEvidence({
+    serial: "emulator-5554",
+    uiDaemon: okDaemon,
+    expectedUiText: ["设置"],
+    execAdb: async () => ({ stdout: "", stderr: "" }),
+  });
+  assert.equal(ev.bundle.l0_ok, true);
+  assert.equal(okDaemon.dumpCalls, 2);
+  assert.equal(okDaemon.stopCalls, 0);
+
+  // 4. runVisionTask reuses provided uiDaemon (and does not stop caller's daemon).
+  const vRes = await runVisionTask({
+    goal: "Tap settings",
+    maxSteps: 1,
+    perception: "hybrid",
+    adbSerial: "emulator-5554",
+    uiDaemon: okDaemon,
+    settleMs: 0,
+    grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; } },
+    execAdb: async () => ({ stdout: "", stderr: "" }),
+    fetchImpl: async () => new Response(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify({ thought: "done", label: "Done", action: "done", summary: "ok" }) } }],
+      usage: { prompt_tokens: 50, completion_tokens: 10 },
+    }), { status: 200 }),
+  });
+  assert.equal(vRes.status, "done");
+  assert.equal(okDaemon.dumpCalls, 3);
+  assert.equal(okDaemon.stopCalls, 0);
+
+  // 5. RlEnvironmentManager default dumper prefers slot.uiDaemon and clearSlotState stops ownedUiDaemon.
+  const rl = new RlEnvironmentManager({ adbBin: "adb", execAdb: async () => ({ stdout: "", stderr: "" }) });
+  const slot = {
+    id: "rl-fast",
+    width: 540,
+    height: 960,
+    adbSerial: "emulator-5554",
+    uiDaemon: okDaemon,
+  };
+  const dOut = await rl.dumpHierarchyForSlot(slot);
+  assert.equal(dOut.method, "daemon");
+  assert.equal(okDaemon.dumpCalls, 4);
+  const ownedMock = { stopped: false, async stop() { this.stopped = true; } };
+  rl._getState(slot).ownedUiDaemon = ownedMock;
+  rl.clearSlotState(slot);
+  assert.equal(ownedMock.stopped, true);
+});
+
+test("Wave 1A R2 regressions: truncated daemon fallback, awaited daemon stop, settle guards, empty systemPrompt, custom dumper precedence, action prefix, decoded PNG bounds, and compat exports", async () => {
+  const { extractAllUiText } = await import("../src/hybrid_perception.mjs");
+  const { captureAndroidEvidence } = await import("../src/evidence_collector.mjs");
+  const { RlEnvironmentManager } = await import("../src/rl_env.mjs");
+  const { buildVlmChatPayload, enforceHumanTakeoverSafety, parseAgentAction, runVisionTask, waitForUiSettle } = await import("../src/vision_agent.mjs");
+  const { annotateVisionScreenshot } = await import("../src/png_overlay.mjs");
+  const { encodeFieldFloat } = await import("../src/grpc_client.mjs");
+
+  // 1) Daemon truncated="true" triggers extractAllUiText truncation and full dumpAndroidHierarchyDetailed fallback.
+  const truncXml = '<?xml version="1.0"?><hierarchy rotation="0" truncated="true"><node text="Visible" bounds="[0,0][100,100]" /></hierarchy>';
+  assert.equal(extractAllUiText(truncXml).truncated, true);
+  let fallbackCalls = 0;
+  const mockDaemon = {
+    async dump() { return { ok: true, xml: truncXml }; },
+    async stop() {},
+  };
+  const evFallback = await captureAndroidEvidence({
+    adbBin: "adb",
+    serial: "emulator-5590",
+    uiDaemon: mockDaemon,
+    forbiddenUiText: ["HIDDEN_SUBTREE"],
+    execAdb: async (args) => {
+      const cmd = args.join(" ");
+      if (cmd.includes("uiautomator")) {
+        fallbackCalls += 1;
+        return { stdout: '<hierarchy rotation="0"><node text="HIDDEN_SUBTREE" bounds="[0,0][100,100]" /></hierarchy>', stderr: "" };
+      }
+      if (args.includes("dumpsys")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.ok(fallbackCalls >= 1);
+  assert.equal(evFallback.bundle.l0_ok, false);
+  assert.ok(evFallback.bundle.failed_l0.includes("forbidden_ui_text_absent"));
+
+  // Still-truncated fallback fails closed.
+  const evStillTrunc = await captureAndroidEvidence({
+    adbBin: "adb",
+    serial: "emulator-5590",
+    uiDaemon: mockDaemon,
+    forbiddenUiText: ["HIDDEN_SUBTREE"],
+    execAdb: async (args) => {
+      const cmd = args.join(" ");
+      if (cmd.includes("uiautomator")) return { stdout: truncXml, stderr: "" };
+      if (args.includes("dumpsys")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(evStillTrunc.bundle.l0_ok, false);
+  assert.equal(evStillTrunc.meta.ui_capture_complete, false);
+  assert.equal(evStillTrunc.meta.ui_capture_error, "ui_hierarchy_truncated");
+
+  // 2) clearSlotState delayed daemon stop() completes BEFORE subsequent reset({ snapshot }) calls loadSnapshot.
+  const order = [];
+  const rl = new RlEnvironmentManager({ adbBin: "adb", execAdb: async () => ({ stdout: "", stderr: "" }) });
+  const rSlot = {
+    id: "rl-stop-order",
+    width: 540,
+    height: 960,
+    adbSerial: "emulator-5591",
+    vmState: 1,
+    ensureAwake: async () => {},
+    grpcClient: {
+      async loadSnapshot() { order.push("loadSnapshot"); return { success: true }; },
+      async getScreenshot() { return TINY_PNG; },
+    },
+  };
+  rl._getState(rSlot).ownedUiDaemon = {
+    async stop() {
+      order.push("stopStart");
+      await new Promise((r) => setTimeout(r, 30));
+      order.push("stopEnd");
+    },
+  };
+  const stopPromise = rl.clearSlotState(rSlot);
+  const resetPromise = rl.reset(rSlot, { snapshot: "pa_ready", wait_adb: false, obs_mode: "none" });
+  await Promise.all([stopPromise, resetPromise]);
+  assert.deepEqual(order, ["stopStart", "stopEnd", "loadSnapshot"]);
+
+  // 3a) waitForUiSettle with kvm: false and fast (<5ms) screenshots must NOT shorten unchanged wait to 650ms.
+  const tFast0 = Date.now();
+  await waitForUiSettle({
+    beforePng: TINY_PNG,
+    grpc: { async getScreenshot() { return TINY_PNG; } },
+    vlmWidth: 540,
+    vlmHeight: 960,
+    minWaitMs: 0,
+    maxWaitMs: 900,
+    settleMs: 0,
+    kvm: false,
+  });
+  assert.ok(Date.now() - tFast0 >= 850, `expected non-KVM no-change wait >= 850ms, got ${Date.now() - tFast0}ms`);
+
+  // 3b) Confirmed splash screen holds past 300ms until a subsequent focus check clears it.
+  const frameB = Buffer.concat([TINY_PNG, Buffer.from([1])]);
+  let focusCalls = 0;
+  let settleFrames = 0;
+  const tSplash0 = Date.now();
+  await waitForUiSettle({
+    beforePng: TINY_PNG,
+    grpc: { async getScreenshot() { settleFrames += 1; return frameB; } },
+    vlmWidth: 540,
+    vlmHeight: 960,
+    minWaitMs: 0,
+    maxWaitMs: 1400,
+    isLaunch: true,
+    kvm: true,
+    adbSerial: "emulator-5592",
+    execAdb: async () => {
+      focusCalls += 1;
+      return { stdout: focusCalls === 1 ? "mCurrentFocus=Window{1 u0 Splash Screen com.demo}\n" : "mCurrentFocus=Window{2 u0 com.demo/.Main}\n", stderr: "" };
+    },
+  });
+  assert.ok(focusCalls >= 2, `expected >=2 focus checks, got ${focusCalls}`);
+  assert.ok(Date.now() - tSplash0 >= 600, `expected splash wait >= 600ms, got ${Date.now() - tSplash0}ms`);
+
+  // 3c) Failed captures must NOT exit at 650ms before capture recovery.
+  const tFail0 = Date.now();
+  let failRecovered = false;
+  await waitForUiSettle({
+    beforePng: TINY_PNG,
+    grpc: {
+      async getScreenshot() {
+        if (Date.now() - tFail0 < 730) throw new Error("transient grpc error");
+        failRecovered = true;
+        return frameB;
+      },
+    },
+    vlmWidth: 540,
+    vlmHeight: 960,
+    minWaitMs: 0,
+    maxWaitMs: 1400,
+    kvm: true,
+  });
+  assert.equal(failRecovered, true);
+
+  // 4) buildVlmChatPayload distinguishes omitted systemPrompt from explicit "".
+  const explicitEmpty = buildVlmChatPayload({ model: "gpt-6-sol", systemPrompt: "", userText: "hi" });
+  assert.equal(explicitEmpty.messages.length, 2);
+  assert.equal(explicitEmpty.messages[0].role, "system");
+  assert.equal(explicitEmpty.messages[0].content, "");
+  const omittedSys = buildVlmChatPayload({ model: "gpt-6-sol", userText: "hi" });
+  assert.equal(omittedSys.messages.length, 1);
+  assert.equal(omittedSys.messages[0].role, "user");
+
+  // 5) runVisionTask with both uiDaemon and explicit dumpHierarchy prefers custom dumpHierarchy.
+  let customDumpCalls = 0;
+  let daemonDumpCalls = 0;
+  const rvt = await runVisionTask({
+    goal: "check precedence",
+    maxSteps: 1,
+    perception: "hybrid",
+    adbSerial: "emulator-5593",
+    uiDaemon: { async dump() { daemonDumpCalls += 1; return { ok: true, xml: '<hierarchy></hierarchy>' }; }, async stop() {} },
+    dumpHierarchy: async () => { customDumpCalls += 1; return '<hierarchy><node text="Hi" bounds="[0,0][100,100]" /></hierarchy>'; },
+    settleMs: 0,
+    grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; } },
+    execAdb: async () => ({ stdout: "", stderr: "" }),
+    fetchImpl: async () => new Response(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify({ thought: "done", label: "Done", action: "done", summary: "ok" }) } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+    }), { status: 200 }),
+  });
+  assert.equal(rvt.status, "done");
+  assert.ok(customDumpCalls >= 1);
+  assert.equal(daemonDumpCalls, 0);
+
+  // 6) parseAgentAction tolerates bracketed prose prefixes before action JSON.
+  assert.equal(parseAgentAction('Step [1]: {"action":"done","summary":"ok"}').action, "done");
+
+  // 7) annotateVisionScreenshot rejects oversized (>8MP) or mismatched bpp/colorType decoded image descriptors,
+  //    accepts valid decoded descriptors, and does not mutate caller pixels.
+  const hugeImg = { width: 4096, height: 2049, colorType: 2, bpp: 3, stride: 4096 * 3, pixels: Buffer.allocUnsafe(4096 * 2049 * 3) };
+  assert.equal(annotateVisionScreenshot(TINY_PNG, { decoded: hugeImg }), TINY_PNG);
+  const badBppImg = { width: 64, height: 64, colorType: 6, bpp: 3, stride: 64 * 3, pixels: Buffer.alloc(64 * 64 * 3) };
+  assert.equal(annotateVisionScreenshot(TINY_PNG, { decoded: badBppImg }), TINY_PNG);
+  const validPixels = Buffer.alloc(64 * 64 * 4, 240);
+  const validSnapshot = Buffer.from(validPixels);
+  const validAnnotated = annotateVisionScreenshot(TINY_PNG, {
+    decoded: { width: 64, height: 64, colorType: 6, bpp: 4, stride: 64 * 4, pixels: validPixels },
+  });
+  assert.notEqual(validAnnotated, TINY_PNG);
+  assert.equal(Buffer.compare(validPixels, validSnapshot), 0);
+
+  // 8) Restored public compatibility exports work.
+  assert.equal(encodeFieldFloat(1, 0).length, 0);
+  assert.equal(encodeFieldFloat(1, 1.5).length, 5);
+  assert.equal(enforceHumanTakeoverSafety({ action: "tap", text: "Pay now", label: "Confirm payment" }).action, "need_human");
+});
+
+test("Wave 1A R3 regressions: stop-before-fallback across direct/gateway/RL, missing </hierarchy> fail-closed, splash transient focus error, and omitted minWaitMs", async () => {
+  const { extractAllUiText } = await import("../src/hybrid_perception.mjs");
+  const { captureAndroidEvidence } = await import("../src/evidence_collector.mjs");
+  const { createSandboxGateway } = await import("../src/gateway.mjs");
+  const { RlEnvironmentManager } = await import("../src/rl_env.mjs");
+  const { waitForUiSettle } = await import("../src/vision_agent.mjs");
+
+  const truncXml = '<?xml version="1.0"?><hierarchy rotation="0" truncated="true"><node text="Visible" bounds="[0,0][100,100]" /></hierarchy>';
+  const fullXml = '<?xml version="1.0"?><hierarchy rotation="0"><node text="Visible" bounds="[0,0][100,100]" /><node text="RECOVERED_NODE" bounds="[0,100][100,200]" /></hierarchy>';
+  const unclosedRootXml = '<?xml version="1.0"?><hierarchy rotation="0"><node text="Visible" bounds="[0,0][100,100]" />';
+
+  // 1) Missing </hierarchy> is treated as truncated and fails forbidden_ui_text_absent closed.
+  assert.equal(extractAllUiText(unclosedRootXml).truncated, true);
+  const evUnclosed = await captureAndroidEvidence({
+    adbBin: "adb",
+    serial: "emulator-5595",
+    forbiddenUiText: ["SECRET"],
+    dumpHierarchy: async () => unclosedRootXml,
+    execAdb: async (args) => (args.includes("dumpsys")
+      ? { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" }
+      : { stdout: "", stderr: "" }),
+  });
+  assert.equal(evUnclosed.bundle.l0_ok, false);
+  assert.equal(evUnclosed.meta.ui_capture_complete, false);
+  assert.ok(evUnclosed.bundle.failed_l0.includes("forbidden_ui_text_absent"));
+
+  // 2) Direct captureAndroidEvidence stops daemon BEFORE uiautomator fallback, updates snapshot nodes, and never double-falls back.
+  const timeline = [];
+  let daemonAlive = false;
+  const orderedDaemon = {
+    async dump() { daemonAlive = true; timeline.push("daemon.dump"); return { ok: true, xml: truncXml }; },
+    async stop() { daemonAlive = false; timeline.push("daemon.stop"); },
+  };
+  let uiCalls = 0;
+  const evDirect = await captureAndroidEvidence({
+    adbBin: "adb",
+    serial: "emulator-5596",
+    uiDaemon: orderedDaemon,
+    expectedUiText: ["RECOVERED_NODE"],
+    execAdb: async (args) => {
+      const cmd = args.join(" ");
+      if (cmd.includes("uiautomator")) {
+        uiCalls += 1;
+        timeline.push(`uiautomator(alive=${daemonAlive})`);
+        return { stdout: fullXml, stderr: "" };
+      }
+      if (args.includes("dumpsys")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(evDirect.bundle.l0_ok, true);
+  assert.equal(uiCalls, 1);
+  assert.deepEqual(timeline.slice(0, 3), ["daemon.dump", "daemon.stop", "uiautomator(alive=false)"]);
+  assert.ok((evDirect.bundle.untrusted_ui_snapshot || []).some((n) => n.text === "RECOVERED_NODE"));
+
+  // Throwing daemon + oversized fallback runs uiautomator once (not twice).
+  let throwFallbackCalls = 0;
+  const hugeNode = "X".repeat(600 * 1024);
+  const throwingDaemon = {
+    async dump() { throw new Error("daemon dead"); },
+    async stop() {},
+  };
+  const evNoDup = await captureAndroidEvidence({
+    adbBin: "adb",
+    serial: "emulator-5596",
+    uiDaemon: throwingDaemon,
+    forbiddenUiText: ["SECRET"],
+    execAdb: async (args) => {
+      const cmd = args.join(" ");
+      if (cmd.includes("uiautomator")) {
+        throwFallbackCalls += 1;
+        return { stdout: `<hierarchy rotation="0"><node text="${hugeNode}" bounds="[0,0][100,100]" /></hierarchy>`, stderr: "" };
+      }
+      if (args.includes("dumpsys")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(evNoDup.bundle.l0_ok, false);
+  assert.equal(throwFallbackCalls, 1);
+
+  // 3) Gateway POST /verify with truncated daemon stops daemon and falls back once to uiautomator.
+  let gwDaemonDumps = 0, gwDaemonStops = 0, gwUiCalls = 0;
+  const gw = createSandboxGateway({
+    host: "127.0.0.1",
+    port: 0,
+    idlePauseMs: 0,
+    uiDaemonFactory: () => ({
+      async dump() { gwDaemonDumps += 1; return { ok: true, xml: truncXml }; },
+      async stop() { gwDaemonStops += 1; },
+    }),
+    execAdb: async (args) => {
+      const cmd = args.join(" ");
+      if (cmd.includes("uiautomator")) { gwUiCalls += 1; return { stdout: fullXml, stderr: "" }; }
+      if (args.includes("dumpsys")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+    fleet: [{
+      id: "v1",
+      avd: "v1",
+      adbSerial: "emulator-5597",
+      width: 540,
+      height: 960,
+      grpcClient: {
+        width: 540,
+        height: 960,
+        async getVmState() { return { state: "RUNNING" }; },
+        async setVmState() { return { state: "RUNNING" }; },
+        async getScreenshot() { return TINY_PNG; },
+        async setClipboard() {},
+        async getClipboard() { return ""; },
+        close() {},
+      },
+    }],
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const gwBase = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    const vRes = await fetch(`${gwBase}/verify?phone=v1`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        expected_ui_text: ["RECOVERED_NODE"],
+        forbidden_ui_text: ["NEVER_HERE"],
+        require_no_crash: false,
+        require_no_anr: false,
+      }),
+    });
+    assert.equal(vRes.status, 200);
+    const vBody = await vRes.json();
+    assert.equal(vBody.evidence.l0_ok, true);
+    assert.equal(gwDaemonDumps, 1);
+    assert.equal(gwDaemonStops, 1);
+    assert.equal(gwUiCalls, 1);
+  } finally {
+    await gw.close();
+  }
+
+  // 4) RL step() skips re-dumping truncated daemon (skipDaemon: true), stops daemon, falls back once, and updates snapshot nodes.
+  let rlDaemonDumps = 0, rlDaemonStops = 0, rlUiCalls = 0;
+  const rl = new RlEnvironmentManager({
+    adbBin: "adb",
+    execAdb: async (args) => {
+      const cmd = args.join(" ");
+      if (cmd.includes("uiautomator")) { rlUiCalls += 1; return { stdout: fullXml, stderr: "" }; }
+      if (args.includes("dumpsys")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  const rlSlot = {
+    id: "rl-trunc",
+    width: 540,
+    height: 960,
+    adbSerial: "emulator-5598",
+    vmState: 1,
+    uiDaemon: {
+      async dump() { rlDaemonDumps += 1; return { ok: true, xml: truncXml }; },
+      async stop() { rlDaemonStops += 1; },
+    },
+    ensureAwake: async () => {},
+    grpcClient: {
+      async getScreenshot() { return TINY_PNG; },
+      async loadSnapshot() { return { success: true }; },
+    },
+  };
+  await rl.reset(rlSlot, {
+    obs_mode: "hybrid",
+    verify: {
+      expected_ui_text: ["RECOVERED_NODE"],
+      forbidden_ui_text: ["NEVER_HERE"],
+      require_no_crash: false,
+      require_no_anr: false,
+    },
+  });
+  const dumpsAfterReset = rlDaemonDumps;
+  const doneRes = await rl.step(rlSlot, { action: "done", obs_mode: "hybrid" });
+  assert.equal(doneRes.info?.verification?.verdict, "pass");
+  assert.equal(rlDaemonDumps - dumpsAfterReset, 1, "captureAndroidEvidence must skip re-calling truncated daemon");
+  assert.equal(rlDaemonStops, 1);
+  assert.equal(rlUiCalls, 1);
+  assert.ok((doneRes.info?.evidence?.untrusted_ui_snapshot || []).some((n) => n.text === "RECOVERED_NODE"));
+
+  // 5) Transient focus error during splash preserves onSplash until a later focus check clears it.
+  const frameB = Buffer.concat([TINY_PNG, Buffer.from([2])]);
+  let splashChecks = 0;
+  const tSp0 = Date.now();
+  await waitForUiSettle({
+    beforePng: TINY_PNG,
+    grpc: { async getScreenshot() { return frameB; } },
+    vlmWidth: 540,
+    vlmHeight: 960,
+    minWaitMs: 0,
+    maxWaitMs: 1700,
+    isLaunch: true,
+    kvm: true,
+    adbSerial: "emulator-5599",
+    execAdb: async () => {
+      splashChecks += 1;
+      if (splashChecks === 1) return { stdout: "mCurrentFocus=Window{1 u0 Splash Screen com.demo}\n", stderr: "" };
+      if (splashChecks === 2) throw new Error("transient adb focus error");
+      return { stdout: "mCurrentFocus=Window{2 u0 com.demo/.Main}\n", stderr: "" };
+    },
+  });
+  assert.ok(splashChecks >= 3, `expected >=3 focus checks across transient error, got ${splashChecks}`);
+  assert.ok(Date.now() - tSp0 >= 1200, `expected splash to hold across transient error (>=1200ms), got ${Date.now() - tSp0}ms`);
+
+  // 6) Omitted minWaitMs on KVM must not NaN-collapse backoff sleep into a tight spin loop.
+  let spinCaptures = 0;
+  await waitForUiSettle({
+    beforePng: TINY_PNG,
+    grpc: { async getScreenshot() { spinCaptures += 1; return TINY_PNG; } },
+    vlmWidth: 540,
+    vlmHeight: 960,
+    maxWaitMs: 160,
+    kvm: true,
+  });
+  assert.ok(spinCaptures < 15, `expected bounded polls when minWaitMs omitted, got ${spinCaptures}`);
+});
+
+test("Wave 1A R4 regressions: declaration-only XML fail-closed, RL single fallback on oversized XML, requireComplete size parity, animated splash, backend KVM detection, bounded PNG slice, and gRPC compat methods", async () => {
+  const { extractAllUiText, dumpAndroidHierarchyDetailed } = await import("../src/hybrid_perception.mjs");
+  const { dumpFastOrFallback } = await import("../src/fast_hierarchy.mjs");
+  const { createSandboxGateway } = await import("../src/gateway.mjs");
+  const { RlEnvironmentManager } = await import("../src/rl_env.mjs");
+  const { waitForUiSettle } = await import("../src/vision_agent.mjs");
+  const { annotateVisionScreenshot } = await import("../src/png_overlay.mjs");
+
+  // 1) Declaration-only XML (`<?xml ...?>` with no `<hierarchy>`) fails forbidden_ui_text_absent closed everywhere.
+  const declOnly = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  assert.equal(extractAllUiText(declOnly).truncated, true);
+  const detailedDecl = await dumpAndroidHierarchyDetailed({
+    adbBin: "adb",
+    serial: "emulator-5601",
+    execAdb: async () => ({ stdout: declOnly, stderr: "" }),
+  });
+  assert.equal(detailedDecl.xml, "");
+  const gw = createSandboxGateway({
+    token: "t-r4",
+    adbBin: "adb",
+    adbSerial: "emulator-5601",
+    grpc: {
+      width: 540,
+      height: 960,
+      async getVmState() { return { state: "RUNNING" }; },
+      async setVmState() { return { state: "RUNNING" }; },
+      async getScreenshot() { return TINY_PNG; },
+      async setClipboard() {},
+      async getClipboard() { return ""; },
+      close() {},
+    },
+    execAdb: async (args) => {
+      if (args.includes("dumpsys")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" };
+      return { stdout: declOnly, stderr: "" };
+    },
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  try {
+    const port = gw.server.address().port;
+    const res = await fetch(`http://127.0.0.1:${port}/verify`, {
+      method: "POST",
+      headers: { Authorization: "Bearer t-r4", "Content-Type": "application/json" },
+      body: JSON.stringify({ forbidden_ui_text: ["SECRET"], require_no_crash: false, require_no_anr: false }),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.verification?.verdict, "fail");
+    assert.equal(body.evidence?.l0_ok, false);
+    assert.ok((body.evidence?.failed_l0 || []).includes("forbidden_ui_text_absent"));
+  } finally {
+    await gw.close();
+  }
+
+  // 2) requireComplete agrees with extractAllUiText size limit: oversized structurally closed daemon XML triggers fallback.
+  const hugeClosedXml = `<?xml version="1.0"?><hierarchy rotation="0"><node text="${"X".repeat(535_000)}" bounds="[0,0][100,100]" /></hierarchy>`;
+  const cleanSmallXml = '<?xml version="1.0"?><hierarchy rotation="0"><node text="CLEAN" bounds="[0,0][100,100]" /></hierarchy>';
+  let oversizeStops = 0;
+  let oversizeFallbacks = 0;
+  const recoveredOversize = await dumpFastOrFallback({
+    daemon: {
+      async dump() { return { ok: true, xml: hugeClosedXml }; },
+      async stop() { oversizeStops += 1; },
+    },
+    adbBin: "adb",
+    serial: "emulator-5602",
+    execAdb: async () => ({ stdout: "", stderr: "" }),
+    requireComplete: true,
+    fallback: async () => { oversizeFallbacks += 1; return { xml: cleanSmallXml, attempts: [] }; },
+  });
+  assert.equal(oversizeStops, 1);
+  assert.equal(oversizeFallbacks, 1);
+  assert.equal(recoveredOversize.usedFallback, true);
+  assert.equal(recoveredOversize.xml, cleanSmallXml);
+
+  // 3) RL preserves fallback provenance: throwing daemon + oversized fallback XML runs fallback ONCE (never twice) in step().
+  let rlStops = 0;
+  let rlFallbacks = 0;
+  const rl = new RlEnvironmentManager({
+    adbBin: "adb",
+    execAdb: async (args) => {
+      const cmd = args.join(" ");
+      if (cmd.includes("uiautomator")) { rlFallbacks += 1; return { stdout: hugeClosedXml, stderr: "" }; }
+      if (args.includes("dumpsys")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  const rlSlot = {
+    id: "slot-r4-oversize",
+    adbSerial: "emulator-5603",
+    width: 540,
+    height: 960,
+    uiDaemon: {
+      async dump() { throw new Error("daemon boom"); },
+      async stop() { rlStops += 1; },
+    },
+    ensureAwake: async () => {},
+    grpcClient: {
+      async getScreenshot() { return TINY_PNG; },
+      async loadSnapshot() { return { success: true }; },
+    },
+  };
+  await rl.reset(rlSlot, {
+    obs_mode: "hybrid",
+    verify: { forbidden_ui_text: ["SECRET"], require_no_crash: false, require_no_anr: false },
+  });
+  const stopsBeforeStep = rlStops;
+  const fallbacksBeforeStep = rlFallbacks;
+  const stepOut = await rl.step(rlSlot, { action: "done", obs_mode: "hybrid" });
+  assert.equal(stepOut.info?.verification?.verdict, "fail");
+  assert.equal(rlStops - stopsBeforeStep, 1, "must stop daemon at most once in a single RL step");
+  assert.equal(rlFallbacks - fallbacksBeforeStep, 1, "must run fallback at most once in a single RL step");
+
+  // 4) Animated splash (frame changes to a second splash frame + transient focus error) does not settle prematurely.
+  const splashF1 = Buffer.concat([TINY_PNG, Buffer.from([10])]);
+  const splashF2 = Buffer.concat([TINY_PNG, Buffer.from([20])]);
+  let animCalls = 0;
+  let animFocusCalls = 0;
+  const tAnim = Date.now();
+  await waitForUiSettle({
+    beforePng: TINY_PNG,
+    grpc: {
+      async getScreenshot() {
+        animCalls += 1;
+        return animCalls <= 2 ? splashF1 : splashF2;
+      },
+    },
+    vlmWidth: 540,
+    vlmHeight: 960,
+    minWaitMs: 0,
+    maxWaitMs: 1400,
+    isLaunch: true,
+    kvm: true,
+    adbSerial: "emulator-5604",
+    execAdb: async () => {
+      animFocusCalls += 1;
+      if (animFocusCalls === 1) return { stdout: "mCurrentFocus=Window{1 u0 Splash Screen com.demo}\n", stderr: "" };
+      if (animFocusCalls === 2) throw new Error("transient focus fail");
+      return { stdout: "mCurrentFocus=Window{2 u0 com.demo/.Main}\n", stderr: "" };
+    },
+  });
+  assert.ok(animFocusCalls >= 3, `expected animated splash to wait for confirmed non-splash focus, got ${animFocusCalls} checks`);
+  assert.ok(Date.now() - tAnim >= 800, `animated splash settled prematurely in ${Date.now() - tAnim}ms`);
+
+  // 5) Unknown backend without kvm flag uses conservative timing and does not cut off a 900ms software frame at 650ms.
+  const softStart = Date.now();
+  const softFrame = Buffer.concat([TINY_PNG, Buffer.from([33])]);
+  let sawSoftFrame = false;
+  await waitForUiSettle({
+    beforePng: TINY_PNG,
+    grpc: {
+      async getScreenshot() {
+        if (Date.now() - softStart >= 850) { sawSoftFrame = true; return softFrame; }
+        return TINY_PNG;
+      },
+    },
+    vlmWidth: 540,
+    vlmHeight: 960,
+    minWaitMs: 50,
+    maxWaitMs: 1600,
+    settleMs: 500,
+  });
+  assert.equal(sawSoftFrame, true, "unknown/software backend must not cut off before delayed frame arrives");
+
+  // 6) Oversized reusable pixel buffer (1 MiB for 64x64 RGB) slices cleanly without mutating caller buffer.
+  const backing = Buffer.alloc(1024 * 1024, 230);
+  const backingCopy = Buffer.from(backing);
+  const outPng = annotateVisionScreenshot(TINY_PNG, {
+    decoded: { width: 64, height: 64, colorType: 2, bpp: 3, stride: 64 * 3, pixels: backing },
+  });
+  assert.notEqual(outPng, TINY_PNG);
+  assert.equal(Buffer.compare(backing, backingCopy), 0);
+
+  // 7) All 7 public EmulatorGrpcClient compatibility methods are preserved on the prototype.
+  for (const fn of ["sendMouse", "setPhoneNumber", "getSensor", "getPhysicalModel", "getBrightness", "getDisplayConfigurations", "getDisplayMode"]) {
+    assert.equal(typeof EmulatorGrpcClient.prototype[fn], "function", `missing EmulatorGrpcClient.prototype.${fn}`);
+  }
+
+  // 8) String-returning fallback preserves usedFallback provenance (no double fallback).
+  const strFb = await dumpFastOrFallback({
+    daemon: { async dump() { throw new Error("boom"); }, async stop() {} },
+    adbBin: "adb",
+    serial: "emulator-5605",
+    execAdb: async () => ({ stdout: "", stderr: "" }),
+    fallback: async () => cleanSmallXml,
+  });
+  assert.equal(strFb.usedFallback, true);
+  assert.equal(strFb.xml, cleanSmallXml);
+
+  // 9) First launch-focus probe failure does not settle prematurely; retries until confirmed.
+  let firstFailFocus = 0;
+  const tFirstFocus = Date.now();
+  await waitForUiSettle({
+    beforePng: TINY_PNG,
+    grpc: { async getScreenshot() { return splashF1; } },
+    vlmWidth: 540,
+    vlmHeight: 960,
+    minWaitMs: 0,
+    maxWaitMs: 1400,
+    isLaunch: true,
+    kvm: true,
+    adbSerial: "emulator-5606",
+    execAdb: async () => {
+      firstFailFocus += 1;
+      if (firstFailFocus === 1) throw new Error("first probe transient failure");
+      return { stdout: "mCurrentFocus=Window{2 u0 com.demo/.Main}\n", stderr: "" };
+    },
+  });
+  assert.ok(firstFailFocus >= 2, `expected retry after first focus probe failure, got ${firstFailFocus}`);
+  assert.ok(Date.now() - tFirstFocus >= 550, `settled prematurely on unconfirmed first focus in ${Date.now() - tFirstFocus}ms`);
+
+  // 10) Unchanged blank transition frame does not exit early at 650ms KVM noChangeLimit; waits for delayed real frame.
+  const zlibMod = await import("node:zlib");
+  const makeSolidWhite = () => {
+    const w = 128, h = 128, raw = Buffer.alloc((w * 3 + 1) * h, 255);
+    for (let y = 0; y < h; y++) raw[y * (w * 3 + 1)] = 0;
+    const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+    const crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1); crcTable[n] = c >>> 0; }
+    const mk = (t, d) => {
+      const tb = Buffer.from(t, "ascii"), lb = Buffer.alloc(4), cb = Buffer.alloc(4), ci = Buffer.concat([tb, d]);
+      lb.writeUInt32BE(d.length, 0);
+      let c = 0xffffffff; for (let i = 0; i < ci.length; i++) c = crcTable[(c ^ ci[i]) & 0xff] ^ (c >>> 8);
+      cb.writeUInt32BE((c ^ 0xffffffff) >>> 0, 0);
+      return Buffer.concat([lb, ci, cb]);
+    };
+    return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), mk("IHDR", ihdr), mk("IDAT", zlibMod.deflateSync(raw)), mk("IEND", Buffer.alloc(0))]);
+  };
+  const whiteBlank = makeSolidWhite();
+  const realAfterBlank = Buffer.concat([TINY_PNG, Buffer.from([77])]);
+  const blankStart = Date.now();
+  let sawRealAfterBlank = false;
+  await waitForUiSettle({
+    beforePng: whiteBlank,
+    grpc: {
+      async getScreenshot() {
+        if (Date.now() - blankStart >= 850) { sawRealAfterBlank = true; return realAfterBlank; }
+        return whiteBlank;
+      },
+    },
+    vlmWidth: 128,
+    vlmHeight: 128,
+    minWaitMs: 40,
+    maxWaitMs: 1700,
+    settleMs: 500,
+    isLaunch: false,
+    kvm: true,
+  });
+  assert.equal(sawRealAfterBlank, true, "unchanged solid-white blank frame must not exit at 650ms before real frame arrives");
+
+  // 11) Synchronous throw from grpc.getStatus() falls back cleanly to conservative timing instead of aborting runVisionTask.
+  let syncStatusCalled = 0;
+  const syncThrowRes = await runVisionTask({
+    goal: "check sync getStatus throw",
+    maxSteps: 1,
+    perception: "vision",
+    settleMs: 100,
+    grpc: {
+      width: 540,
+      height: 960,
+      getStatus() { syncStatusCalled += 1; throw new Error("status unsupported"); },
+      async getScreenshot() { return TINY_PNG; },
+    },
+    execAdb: async () => ({ stdout: "", stderr: "" }),
+    fetchImpl: async () => new Response(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify({ thought: "done", label: "Done", action: "done", summary: "ok" }) } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+    }), { status: 200 }),
+  });
+  assert.equal(syncThrowRes.status, "done");
+  assert.equal(syncStatusCalled, 1);
+
+  // 12) settleMs === 0 skips slow grpc.getStatus() completely so tight task budgets run without stalling.
+  let slowStatusCalls = 0;
+  const zeroSettleRes = await runVisionTask({
+    goal: "skip status probe when settle disabled",
+    maxSteps: 1,
+    perception: "vision",
+    settleMs: 0,
+    timeoutMs: 120,
+    grpc: {
+      width: 540,
+      height: 960,
+      async getStatus() { slowStatusCalls += 1; await new Promise((r) => setTimeout(r, 400)); return { vm_config: { hypervisor: "KVM" } }; },
+      async getScreenshot() { return TINY_PNG; },
+    },
+    execAdb: async () => ({ stdout: "", stderr: "" }),
+    fetchImpl: async () => new Response(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify({ thought: "done", label: "Done", action: "done", summary: "ok" }) } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+    }), { status: 200 }),
+  });
+  assert.equal(zeroSettleRes.status, "done");
+  assert.equal(slowStatusCalls, 0);
+
+  // 13) Rejected uiDaemon dump (adb_serial_unavailable) propagates cleanly to caller with zero unhandledRejection.
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    await assert.rejects(
+      () => runVisionTask({
+        goal: "reject cleanly on lost serial",
+        maxSteps: 1,
+        perception: "hybrid",
+        adbSerial: "emulator-5607",
+        settleMs: 0,
+        installedPackages: [],
+        uiDaemon: {
+          async dump() { throw Object.assign(new Error("serial gone"), { code: "adb_serial_unavailable" }); },
+          async stop() {},
+        },
+        grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; } },
+        execAdb: async () => ({ stdout: "", stderr: "" }),
+        fetchImpl: async () => { throw new Error("should not call VLM"); },
+      }),
+      (err) => err?.code === "adb_serial_unavailable",
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(unhandled.length, 0, `unexpected unhandledRejection: ${unhandled.join(", ")}`);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+
+  // 14) Unchanged cold-launch frame checks focus before exiting at KVM 2500ms limit and honors splash focus.
+  let unchangedLaunchFocusCalls = 0;
+  const tUnchLaunch = Date.now();
+  await waitForUiSettle({
+    beforePng: TINY_PNG,
+    grpc: { async getScreenshot() { return TINY_PNG; } },
+    vlmWidth: 540,
+    vlmHeight: 960,
+    minWaitMs: 0,
+    maxWaitMs: 2800,
+    isLaunch: true,
+    kvm: true,
+    adbSerial: "emulator-5608",
+    execAdb: async () => {
+      unchangedLaunchFocusCalls += 1;
+      return { stdout: "mCurrentFocus=Window{1 u0 Splash Screen com.demo}\n", stderr: "" };
+    },
+  });
+  assert.ok(unchangedLaunchFocusCalls >= 1, "unchanged cold-launch must query focus before returning early");
+  assert.ok(Date.now() - tUnchLaunch >= 2700, `unchanged cold-launch on splash returned prematurely in ${Date.now() - tUnchLaunch}ms`);
+
+  // 15) No-daemon RL path marks legacy dump provenance so oversized fallback XML runs only ONCE in step().
+  const prevFastEnv = process.env.MOBILE_SANDBOX_FAST_HIERARCHY;
+  process.env.MOBILE_SANDBOX_FAST_HIERARCHY = "0";
+  try {
+    let legacyCalls = 0;
+    const rlNoDaemon = new RlEnvironmentManager({
+      adbBin: "adb",
+      execAdb: async (args) => {
+        const cmd = args.join(" ");
+        if (cmd.includes("uiautomator")) { legacyCalls += 1; return { stdout: hugeClosedXml, stderr: "" }; }
+        if (args.includes("dumpsys")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+    });
+    const noDaemonSlot = {
+      id: "slot-r5-nodaemon",
+      adbSerial: "emulator-5609",
+      width: 540,
+      height: 960,
+      ensureAwake: async () => {},
+      grpcClient: {
+        async getScreenshot() { return TINY_PNG; },
+        async loadSnapshot() { return { success: true }; },
+      },
+    };
+    await rlNoDaemon.reset(noDaemonSlot, {
+      obs_mode: "hybrid",
+      verify: { forbidden_ui_text: ["SECRET"], require_no_crash: false, require_no_anr: false },
+    });
+    const beforeLegacy = legacyCalls;
+    const stepNoDaemon = await rlNoDaemon.step(noDaemonSlot, { action: "done", obs_mode: "hybrid" });
+    assert.equal(stepNoDaemon.info?.verification?.verdict, "fail");
+    assert.equal(legacyCalls - beforeLegacy, 1, "no-daemon RL step must not run legacy uiautomator dump twice");
+
+    // 16) Gateway HTTP /env/step with fast hierarchy disabled also runs legacy uiautomator ONCE (not twice).
+    let gwLegacyCalls = 0;
+    const gwNoDaemon = createSandboxGateway({
+      token: "t-r7-gw",
+      adbBin: "adb",
+      adbSerial: "emulator-5610",
+      grpc: {
+        width: 540,
+        height: 960,
+        async getVmState() { return { state: "RUNNING" }; },
+        async setVmState() { return { state: "RUNNING" }; },
+        async getScreenshot() { return TINY_PNG; },
+        async loadSnapshot() { return { success: true }; },
+        async setClipboard() {},
+        async getClipboard() { return ""; },
+        close() {},
+      },
+      execAdb: async (args) => {
+        const cmd = args.join(" ");
+        if (cmd.includes("uiautomator")) { gwLegacyCalls += 1; return { stdout: hugeClosedXml, stderr: "" }; }
+        if (args.includes("dumpsys")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+    });
+    await new Promise((r) => gwNoDaemon.server.listen(0, "127.0.0.1", r));
+    try {
+      const gwPort = gwNoDaemon.server.address().port;
+      const hdrs = { Authorization: "Bearer t-r7-gw", "Content-Type": "application/json" };
+      const resetResp = await fetch(`http://127.0.0.1:${gwPort}/env/reset`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          obs_mode: "hybrid",
+          verify: { forbidden_ui_text: ["SECRET"], require_no_crash: false, require_no_anr: false },
+        }),
+      });
+      assert.equal(resetResp.status, 200);
+      const beforeGwStep = gwLegacyCalls;
+      const stepResp = await fetch(`http://127.0.0.1:${gwPort}/env/step`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({ action: "done", obs_mode: "hybrid" }),
+      });
+      assert.equal(stepResp.status, 200);
+      const stepBody = await stepResp.json();
+      assert.equal(stepBody.info?.verification?.verdict, "fail");
+      assert.equal(gwLegacyCalls - beforeGwStep, 1, "gateway /env/step must run legacy uiautomator at most once");
+    } finally {
+      await gwNoDaemon.close();
+    }
+  } finally {
+    if (prevFastEnv === undefined) delete process.env.MOBILE_SANDBOX_FAST_HIERARCHY;
+    else process.env.MOBILE_SANDBOX_FAST_HIERARCHY = prevFastEnv;
+  }
+
+  // 17) Timed-out optional getStatus probe cancels its own HTTP/2 stream without resetting the shared session for getScreenshot.
+  const http2 = await import("node:http2");
+  const h2Srv = http2.createServer();
+  let getStatusCancelled = false;
+  h2Srv.on("stream", (stream, headers) => {
+    const p = headers[":path"];
+    stream.on("data", () => {});
+    if (p.endsWith("/getStatus")) {
+      stream.on("close", () => { getStatusCancelled = true; });
+      // Intentionally withhold reply to trigger client probeMs timeout.
+      return;
+    }
+    if (p.endsWith("/getScreenshot")) {
+      setTimeout(() => {
+        if (stream.destroyed || stream.closed) return;
+        const msg = encodeFieldBytes(4, TINY_PNG);
+        stream.respond({ ":status": 200, "content-type": "application/grpc", "grpc-status": "0" });
+        stream.end(frameGrpcMessage(msg));
+      }, 250);
+    }
+  });
+  await new Promise((r) => h2Srv.listen(0, "127.0.0.1", r));
+  const realClient = new EmulatorGrpcClient({ grpcUrl: `http://127.0.0.1:${h2Srv.address().port}`, width: 540, height: 960 });
+  try {
+    const res = await runVisionTask({
+      goal: "withheld status must not abort screenshot",
+      maxSteps: 1,
+      perception: "vision",
+      settleMs: 100,
+      timeoutMs: 600,
+      installedPackages: [],
+      grpc: realClient,
+      execAdb: async () => ({ stdout: "", stderr: "" }),
+      fetchImpl: async () => new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ thought: "done", label: "Done", action: "done", summary: "ok" }) } }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+      }), { status: 200 }),
+    });
+    assert.equal(res.status, "done");
+    assert.equal(getStatusCancelled, true, "optional getStatus stream should be cleanly cancelled on probeMs timeout");
+  } finally {
+    realClient.close();
+    await new Promise((r) => h2Srv.close(r));
   }
 });

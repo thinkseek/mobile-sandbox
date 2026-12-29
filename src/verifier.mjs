@@ -7,12 +7,16 @@
 // 3. Mandatory `escalate_l2` when AB/BA order-swap disagrees or rollouts conflict.
 // 4. Mandatory `calibration_locked` when a honeypot calibration failure trips.
 
+import { validateRemotePath } from "./driver_android.mjs";
 import {
   MobileSandboxRlStepOutcome,
   MobileSandboxVerifyVerdict,
   mobile_sandbox_decide_verification,
   mobile_sandbox_rl_episode_step,
 } from "./generated/cairn_verified.ts";
+
+const PKG_NAME_RE = /^[a-zA-Z0-9._]{1,128}$/;
+const ACTIVITY_NAME_RE = /^[A-Za-z0-9._$]+(?:\/[A-Za-z0-9._$]+)?$/;
 
 export const VERDICT_NAMES = Object.freeze({
   pass: "pass",
@@ -199,6 +203,51 @@ function parseBoolMap(obj, items) {
   return { map: out, confident };
 }
 
+function findMatchingDelimiter(text, startIdx, openCh, closeCh) {
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = startIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === "\"") inStr = false;
+      continue;
+    }
+    if (ch === "\"") inStr = true;
+    else if (ch === openCh) depth += 1;
+    else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+export function extractJsonObjectSlice(text, { rejectArrayPrefix = true } = {}) {
+  const start = text.indexOf("{");
+  if (start < 0) return { found: false, slice: "", reason: "missing" };
+  if (rejectArrayPrefix) {
+    let pos = 0;
+    while (pos < start) {
+      const arrStart = text.indexOf("[", pos);
+      if (arrStart < 0 || arrStart >= start) break;
+      const closeIdx = findMatchingDelimiter(text, arrStart, "[", "]");
+      if (closeIdx < 0 || closeIdx > start) return { found: false, slice: "", reason: "array_prefix" };
+      try {
+        if (Array.isArray(JSON.parse(text.slice(arrStart, closeIdx + 1)))) {
+          return { found: false, slice: "", reason: "array_prefix" };
+        }
+      } catch {}
+      pos = closeIdx + 1;
+    }
+  }
+  const end = findMatchingDelimiter(text, start, "{", "}");
+  if (end < 0) return { found: false, slice: "", reason: "unterminated" };
+  return { found: true, slice: text.slice(start, end + 1), reason: "ok" };
+}
+
 function parseJudgeJson(raw) {
   const parseTagged = (s) => {
     try {
@@ -227,59 +276,8 @@ function parseJudgeJson(raw) {
     const inner = parseTagged(fenced[1].trim());
     if (inner.parsed) return inner.obj;
   }
-  const start = text.indexOf("{");
-  if (start < 0) return null;
-  let pos = 0;
-  while (pos < start) {
-    const arrStart = text.indexOf("[", pos);
-    if (arrStart < 0 || arrStart >= start) break;
-    let arrDepth = 0;
-    let arrInStr = false;
-    let arrEsc = false;
-    let closeIdx = -1;
-    for (let i = arrStart; i < text.length; i += 1) {
-      const ch = text[i];
-      if (arrInStr) {
-        if (arrEsc) arrEsc = false;
-        else if (ch === "\\") arrEsc = true;
-        else if (ch === "\"") arrInStr = false;
-        continue;
-      }
-      if (ch === "\"") arrInStr = true;
-      else if (ch === "[") arrDepth += 1;
-      else if (ch === "]") {
-        arrDepth -= 1;
-        if (arrDepth === 0) {
-          closeIdx = i;
-          break;
-        }
-      }
-    }
-    if (closeIdx < 0 || closeIdx > start) return null;
-    try {
-      if (Array.isArray(JSON.parse(text.slice(arrStart, closeIdx + 1)))) return null;
-    } catch {}
-    pos = closeIdx + 1;
-  }
-  let depth = 0;
-  let inStr = false;
-  let esc = false;
-  for (let i = start; i < text.length; i += 1) {
-    const ch = text[i];
-    if (inStr) {
-      if (esc) esc = false;
-      else if (ch === "\\") esc = true;
-      else if (ch === "\"") inStr = false;
-      continue;
-    }
-    if (ch === "\"") inStr = true;
-    else if (ch === "{") depth += 1;
-    else if (ch === "}") {
-      depth -= 1;
-      if (depth === 0) return parseTagged(text.slice(start, i + 1)).obj;
-    }
-  }
-  return null;
+  const extracted = extractJsonObjectSlice(text, { rejectArrayPrefix: true });
+  return extracted.found ? parseTagged(extracted.slice).obj : null;
 }
 
 function countChecks(map, items, wantTrue) {
@@ -414,6 +412,225 @@ export function normalizeRubric(rubric) {
     out[key] = val;
   }
   return out;
+}
+
+export function normalizeVerifyConfig(values = {}) {
+  if (!values || typeof values !== "object" || Array.isArray(values)) {
+    throw Object.assign(new Error("verify config must be a JSON object"), { status: 400, code: "invalid_verify" });
+  }
+  if (values.bundle !== undefined) {
+    throw Object.assign(new Error("caller-supplied bundle is not accepted on /verify; evidence must be captured from the device"), { status: 400, code: "untrusted_bundle_rejected" });
+  }
+  if (values.l0_checks !== undefined) {
+    throw Object.assign(new Error("caller-supplied l0_checks are not accepted on /verify"), { status: 400, code: "untrusted_l0_rejected" });
+  }
+  const rubric = normalizeRubric(values.rubric);
+  const hasRubricItems = ["essential", "important", "optional", "pitfall"].some((k) => rubric[k].length > 0);
+  if (hasRubricItems) {
+    throw Object.assign(new Error("rubric criteria require an external judge; gateway /verify runs deterministic L0 Android checks only"), { status: 400, code: "judge_required" });
+  }
+  const nonce = String(values.nonce || "").trim();
+  if (nonce.length > 256) {
+    throw Object.assign(new Error("nonce must be at most 256 characters"), { status: 400, code: "invalid_verify" });
+  }
+  const expectedPackage = String(values.expected_package || "").trim();
+  const expectedTimezone = String(values.expected_timezone || "").trim();
+  const expectedSender = String(values.expected_sender || "").trim();
+  let expectedActivity = "";
+  if (values.expected_activity !== undefined) {
+    if (typeof values.expected_activity !== "string") {
+      throw Object.assign(new Error("expected_activity must be a string"), { status: 400, code: "invalid_verify" });
+    }
+    expectedActivity = values.expected_activity.trim();
+    if (!expectedActivity || expectedActivity.length > 256 || !ACTIVITY_NAME_RE.test(expectedActivity)) {
+      throw Object.assign(new Error("invalid expected_activity"), { status: 400, code: "invalid_verify" });
+    }
+  }
+  let expectedClipboard = "";
+  if (values.expected_clipboard !== undefined) {
+    if (typeof values.expected_clipboard !== "string" || !values.expected_clipboard.trim() || values.expected_clipboard.length > 500) {
+      throw Object.assign(new Error("invalid expected_clipboard"), { status: 400, code: "invalid_verify" });
+    }
+    expectedClipboard = values.expected_clipboard.trim();
+  }
+  const validateStringList = (raw, field) => {
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw) || raw.length > 16) {
+      throw Object.assign(new Error(`${field} must be an array with at most 16 items`), { status: 400, code: "invalid_verify" });
+    }
+    const out = [];
+    for (const item of raw) {
+      if (typeof item !== "string" || !item.trim() || item.length > 200) {
+        throw Object.assign(new Error(`invalid ${field} entry`), { status: 400, code: "invalid_verify" });
+      }
+      out.push(item.trim());
+    }
+    return out;
+  };
+  const expectedUiText = validateStringList(values.expected_ui_text, "expected_ui_text");
+  const forbiddenUiText = validateStringList(values.forbidden_ui_text, "forbidden_ui_text");
+  const expectedNotifications = [];
+  if (values.expected_notifications !== undefined) {
+    if (!Array.isArray(values.expected_notifications) || values.expected_notifications.length > 16) {
+      throw Object.assign(new Error("expected_notifications must be an array with at most 16 items"), { status: 400, code: "invalid_verify" });
+    }
+    for (const entry of values.expected_notifications) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.contains !== "string" || !entry.contains.trim() || entry.contains.length > 200) {
+        throw Object.assign(new Error("invalid expected_notifications entry"), { status: 400, code: "invalid_verify" });
+      }
+      if (entry.package !== undefined && (typeof entry.package !== "string" || !PKG_NAME_RE.test(entry.package.trim()))) {
+        throw Object.assign(new Error("invalid expected_notifications package"), { status: 400, code: "invalid_verify" });
+      }
+      const pkg = entry.package === undefined ? "" : entry.package.trim();
+      expectedNotifications.push({ ...(pkg ? { package: pkg } : {}), contains: entry.contains.trim() });
+    }
+  }
+  const fileChecks = [];
+  if (values.file_checks !== undefined) {
+    if (!Array.isArray(values.file_checks) || values.file_checks.length > 16) {
+      throw Object.assign(new Error("file_checks must be an array with at most 16 items"), { status: 400, code: "invalid_verify" });
+    }
+    for (const fc of values.file_checks) {
+      if (!fc || typeof fc !== "object" || Array.isArray(fc)) {
+        throw Object.assign(new Error("invalid file_checks entry"), { status: 400, code: "invalid_verify" });
+      }
+      const remote = validateRemotePath(fc.path);
+      if (!remote) {
+        throw Object.assign(new Error("invalid file_checks path"), { status: 400, code: "invalid_verify" });
+      }
+      if (fc.exists !== undefined && typeof fc.exists !== "boolean") {
+        throw Object.assign(new Error("file_checks.exists must be a boolean"), { status: 400, code: "invalid_verify" });
+      }
+      if (fc.sha256 !== undefined && (typeof fc.sha256 !== "string" || !/^[a-fA-F0-9]{64}$/.test(fc.sha256.trim()))) {
+        throw Object.assign(new Error("invalid file_checks.sha256"), { status: 400, code: "invalid_verify" });
+      }
+      if (fc.contains !== undefined && (typeof fc.contains !== "string" || !fc.contains.length || fc.contains.length > 200)) {
+        throw Object.assign(new Error("invalid file_checks.contains"), { status: 400, code: "invalid_verify" });
+      }
+      fileChecks.push({
+        path: remote,
+        ...(fc.exists !== undefined ? { exists: fc.exists } : {}),
+        ...(fc.sha256 !== undefined ? { sha256: fc.sha256.trim().toLowerCase() } : {}),
+        ...(fc.contains !== undefined ? { contains: fc.contains } : {}),
+      });
+    }
+  }
+  const contentQueries = [];
+  if (values.content_queries !== undefined) {
+    if (!Array.isArray(values.content_queries) || values.content_queries.length > 8) {
+      throw Object.assign(new Error("content_queries must be an array with at most 8 items"), { status: 400, code: "invalid_verify" });
+    }
+    for (const cq of values.content_queries) {
+      if (!cq || typeof cq !== "object" || Array.isArray(cq)) {
+        throw Object.assign(new Error("invalid content_queries entry"), { status: 400, code: "invalid_verify" });
+      }
+      const uri = typeof cq.uri === "string" ? cq.uri.trim() : "";
+      if (!/^content:\/\/[a-zA-Z0-9._/-]+$/.test(uri)) {
+        throw Object.assign(new Error("invalid content_queries.uri"), { status: 400, code: "invalid_verify" });
+      }
+      let projection = [];
+      if (cq.projection !== undefined) {
+        if (!Array.isArray(cq.projection) || cq.projection.length > 16 || cq.projection.some((p) => typeof p !== "string" || !/^[A-Za-z0-9_]+$/.test(p.trim()))) {
+          throw Object.assign(new Error("invalid content_queries.projection"), { status: 400, code: "invalid_verify" });
+        }
+        projection = cq.projection.map((p) => p.trim());
+      }
+      if (cq.where !== undefined && (typeof cq.where !== "string" || cq.where.length > 200 || /[\x00-\x1f\x7f]/.test(cq.where))) {
+        throw Object.assign(new Error("invalid content_queries.where"), { status: 400, code: "invalid_verify" });
+      }
+      if (cq.limit !== undefined && (!Number.isInteger(cq.limit) || cq.limit < 1 || cq.limit > 200)) {
+        throw Object.assign(new Error("invalid content_queries.limit"), { status: 400, code: "invalid_verify" });
+      }
+      if (cq.min_rows !== undefined && (!Number.isInteger(cq.min_rows) || cq.min_rows < 0 || cq.min_rows > 200)) {
+        throw Object.assign(new Error("invalid content_queries.min_rows"), { status: 400, code: "invalid_verify" });
+      }
+      if (cq.contains !== undefined && (typeof cq.contains !== "string" || !cq.contains.length || cq.contains.length > 200)) {
+        throw Object.assign(new Error("invalid content_queries.contains"), { status: 400, code: "invalid_verify" });
+      }
+      contentQueries.push({
+        uri,
+        projection,
+        where: cq.where || "",
+        limit: cq.limit ?? 50,
+        min_rows: cq.min_rows ?? 1,
+        ...(cq.contains !== undefined ? { contains: cq.contains } : {}),
+      });
+    }
+  }
+  if (values.require_no_crash !== undefined && typeof values.require_no_crash !== "boolean") {
+    throw Object.assign(new Error("require_no_crash must be a boolean"), { status: 400, code: "invalid_verify" });
+  }
+  if (values.require_no_anr !== undefined && typeof values.require_no_anr !== "boolean") {
+    throw Object.assign(new Error("require_no_anr must be a boolean"), { status: 400, code: "invalid_verify" });
+  }
+  const requireNoCrash = values.require_no_crash === true;
+  const requireNoAnr = values.require_no_anr === true;
+  if (values.check_sms !== undefined && typeof values.check_sms !== "boolean") {
+    throw Object.assign(new Error("check_sms must be a boolean"), { status: 400, code: "invalid_check_sms" });
+  }
+  if (nonce && values.check_sms === false) {
+    throw Object.assign(new Error("nonce verification on Android gateway requires check_sms: true"), { status: 400, code: "nonce_requires_sms_check" });
+  }
+  if (values.settings_keys !== undefined && !Array.isArray(values.settings_keys)) {
+    throw Object.assign(new Error("settings_keys must be an array"), { status: 400, code: "invalid_settings_keys" });
+  }
+  if ((values.settings_keys || []).length > 16) {
+    throw Object.assign(new Error("settings_keys exceeds maximum of 16 entries"), { status: 400, code: "too_many_settings_keys" });
+  }
+  const settingsKeys = [];
+  const seenSettings = new Set();
+  let effectiveSettingAssertions = 0;
+  for (const entry of values.settings_keys || []) {
+    const ns = String(entry?.namespace || "").trim();
+    const key = String(entry?.key || "").trim();
+    if (!/^(system|secure|global)$/.test(ns) || !/^[A-Za-z0-9._-]{1,80}$/.test(key)) {
+      throw Object.assign(new Error("invalid settings_keys entry: expected { namespace: system|secure|global, key }"), { status: 400, code: "invalid_settings_keys" });
+    }
+    const dedupKey = `${ns}:${key}`;
+    if (seenSettings.has(dedupKey)) continue;
+    seenSettings.add(dedupKey);
+    const norm = { namespace: ns, key };
+    if (entry.expected !== undefined) {
+      norm.expected = String(entry.expected);
+      effectiveSettingAssertions += 1;
+    }
+    settingsKeys.push(norm);
+  }
+  if (values.expected_package !== undefined && (typeof values.expected_package !== "string" || !PKG_NAME_RE.test(expectedPackage))) {
+    throw Object.assign(new Error("invalid expected_package"), { status: 400, code: "invalid_package" });
+  }
+  if (values.expected_timezone !== undefined && (typeof values.expected_timezone !== "string" || !expectedTimezone)) {
+    throw Object.assign(new Error("expected_timezone must be non-empty"), { status: 400, code: "invalid_timezone" });
+  }
+  const hasEffectiveAssertion = Boolean(
+    nonce || expectedPackage || expectedActivity || expectedTimezone || expectedClipboard
+    || expectedUiText.length || forbiddenUiText.length || expectedNotifications.length
+    || fileChecks.length || contentQueries.length || requireNoCrash || requireNoAnr
+    || effectiveSettingAssertions > 0,
+  );
+  if (!hasEffectiveAssertion) {
+    throw Object.assign(new Error("at least one effective verification assertion is required"), { status: 400, code: "missing_verification_assertion" });
+  }
+  return {
+    nonce,
+    expectedPackage,
+    expectedActivity,
+    expectedTimezone,
+    expectedSender,
+    expectedClipboard,
+    expectedUiText,
+    forbiddenUiText,
+    expectedNotifications,
+    fileChecks,
+    contentQueries,
+    requireNoCrash,
+    requireNoAnr,
+    checkSms: values.check_sms === true || Boolean(nonce),
+    smsLimit: Math.max(1, Math.min(20, Math.trunc(Number(values.sms_limit)) || 5)),
+    minSmsDateMs: Number(values.min_sms_date_ms) || 0,
+    settingsKeys,
+    rubric,
+  };
 }
 
 export async function verifyTask({

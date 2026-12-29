@@ -21,12 +21,14 @@ import {
   injectSms,
   listNotifications,
   listPackages,
+  posixSingleQuote,
   probeAndroidHost,
   probeDeviceCapabilities,
   pullFile,
   pushFile,
   readLogcat,
   readSmsInbox,
+  resolveJailedHostPath,
   revokePermissions,
   scanCrashAndAnr,
   setAnimationScales,
@@ -35,16 +37,15 @@ import {
   startIntent,
   statRemoteFile,
   uninstallApp,
-  validateRemotePath,
   waitForAdbReady,
 } from "./driver_android.mjs";
 import { dumpAndroidHierarchy, dumpAndroidHierarchyDetailed, frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
-import { UiHierarchyDaemon, dumpFastOrFallback, fastHierarchyEnabled } from "./fast_hierarchy.mjs";
+import { UiHierarchyDaemon, createFastHierarchyDumper, fastHierarchyEnabled } from "./fast_hierarchy.mjs";
 import { PersistentAdbShell } from "./adb_shell.mjs";
 import { RlEnvironmentManager } from "./rl_env.mjs";
-import { launchAndroidPackage, posixSingleQuote, runVerifiedLoop, runVisionTask, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
+import { launchAndroidPackage, runVerifiedLoop, runVisionTask, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
 import { captureAndroidEvidence } from "./evidence_collector.mjs";
-import { normalizeRubric, verifyTask } from "./verifier.mjs";
+import { normalizeVerifyConfig, verifyTask } from "./verifier.mjs";
 import {
   MobileSandboxVmState,
   MobileSandboxVmEvent,
@@ -304,15 +305,6 @@ function safeEqualToken(provided, expected) {
   return a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b);
 }
 
-function resolveJailedApkPath(rawPath, apkDir) {
-  const root = fs.realpathSync(apkDir);
-  const candidate = path.isAbsolute(rawPath) ? rawPath : path.join(root, rawPath);
-  let real;
-  try { real = fs.realpathSync(candidate); } catch { return { ok: false, status: 404, error: "apk_not_found", message: "APK file not found inside apkDir" }; }
-  if (!real.startsWith(root + path.sep)) return { ok: false, status: 403, error: "apk_path_forbidden", message: "APK path escapes configured apkDir" };
-  return { ok: true, path: real };
-}
-
 export function normalizeGrpcOrigin(rawUrl) {
   let u;
   try { u = new URL(String(rawUrl || "").trim()); } catch { return null; }
@@ -527,13 +519,16 @@ export function createSandboxGateway({
   const defaultSlot = slots.values().next().value;
 
   const dumpHierarchyForSlot = async (slot, dOpts = {}) => {
-    const fallback = () => dumpHierarchy === dumpAndroidHierarchy
-      ? dumpAndroidHierarchyDetailed({ adbBin, serial: slot.adbSerial, execAdb, ...dOpts })
-      : dumpHierarchy({ adbBin, serial: slot.adbSerial, execAdb, ...dOpts });
-    if (slot.uiDaemon && fastHierarchyEnabled() && slot.adbSerial) {
-      return dumpFastOrFallback({ daemon: slot.uiDaemon, adbBin, serial: slot.adbSerial, execAdb, fallback });
-    }
-    return fallback();
+    const dumper = createFastHierarchyDumper({
+      daemon: slot.uiDaemon,
+      adbBin,
+      serial: slot.adbSerial,
+      execAdb,
+      fallback: (opts = {}) => dumpHierarchy === dumpAndroidHierarchy
+        ? dumpAndroidHierarchyDetailed({ adbBin, serial: slot.adbSerial, execAdb, ...opts })
+        : dumpHierarchy({ adbBin, serial: slot.adbSerial, execAdb, ...opts }),
+    });
+    return dumper(dOpts);
   };
 
   const requestedSlotId = (urlObj, req) => String(
@@ -547,188 +542,6 @@ export function createSandboxGateway({
   const pickSlot = (urlObj, req) => {
     const requested = requestedSlotId(urlObj, req);
     return requested ? slots.get(requested) || null : defaultSlot;
-  };
-
-  const validateVerifyConfig = (values = {}) => {
-    if (!values || typeof values !== "object" || Array.isArray(values)) {
-      throw Object.assign(new Error("verify config must be a JSON object"), { status: 400, code: "invalid_verify" });
-    }
-    if (values.bundle !== undefined) {
-      throw Object.assign(new Error("caller-supplied bundle is not accepted on /verify; evidence must be captured from the device"), { status: 400, code: "untrusted_bundle_rejected" });
-    }
-    if (values.l0_checks !== undefined) {
-      throw Object.assign(new Error("caller-supplied l0_checks are not accepted on /verify"), { status: 400, code: "untrusted_l0_rejected" });
-    }
-    const rubric = normalizeRubric(values.rubric);
-    const hasRubricItems = ["essential", "important", "optional", "pitfall"].some((k) => rubric[k].length > 0);
-    if (hasRubricItems) {
-      throw Object.assign(new Error("rubric criteria require an external judge; gateway /verify runs deterministic L0 Android checks only"), { status: 400, code: "judge_required" });
-    }
-    const nonce = String(values.nonce || "").trim();
-    if (nonce.length > 256) {
-      throw Object.assign(new Error("nonce must be at most 256 characters"), { status: 400, code: "invalid_verify" });
-    }
-    const expectedPackage = String(values.expected_package || "").trim();
-    const expectedActivity = String(values.expected_activity || "").trim();
-    const expectedTimezone = String(values.expected_timezone || "").trim();
-    const expectedSender = String(values.expected_sender || "").trim();
-    const expectedClipboard = String(values.expected_clipboard || "").trim();
-    const validateStringList = (raw, field) => {
-      if (raw === undefined) return [];
-      if (!Array.isArray(raw) || raw.length > 16) {
-        throw Object.assign(new Error(`${field} must be an array with at most 16 items`), { status: 400, code: "invalid_verify" });
-      }
-      const out = [];
-      for (const item of raw) {
-        if (typeof item !== "string" || !item.trim() || item.length > 200) {
-          throw Object.assign(new Error(`invalid ${field} entry`), { status: 400, code: "invalid_verify" });
-        }
-        out.push(item.trim());
-      }
-      return out;
-    };
-    const expectedUiText = validateStringList(values.expected_ui_text, "expected_ui_text");
-    const forbiddenUiText = validateStringList(values.forbidden_ui_text, "forbidden_ui_text");
-    const expectedNotifications = [];
-    if (values.expected_notifications !== undefined) {
-      if (!Array.isArray(values.expected_notifications) || values.expected_notifications.length > 16) {
-        throw Object.assign(new Error("expected_notifications must be an array with at most 16 items"), { status: 400, code: "invalid_verify" });
-      }
-      for (const entry of values.expected_notifications) {
-        if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.contains !== "string" || !entry.contains.trim() || entry.contains.length > 200) {
-          throw Object.assign(new Error("invalid expected_notifications entry"), { status: 400, code: "invalid_verify" });
-        }
-        if (entry.package !== undefined && (typeof entry.package !== "string" || !validatePackageName(entry.package.trim()))) {
-          throw Object.assign(new Error("invalid expected_notifications package"), { status: 400, code: "invalid_verify" });
-        }
-        const pkg = entry.package === undefined ? "" : entry.package.trim();
-        expectedNotifications.push({ ...(pkg ? { package: pkg } : {}), contains: entry.contains.trim() });
-      }
-    }
-    const fileChecks = [];
-    if (values.file_checks !== undefined) {
-      if (!Array.isArray(values.file_checks) || values.file_checks.length > 16) {
-        throw Object.assign(new Error("file_checks must be an array with at most 16 items"), { status: 400, code: "invalid_verify" });
-      }
-      for (const fc of values.file_checks) {
-        if (!fc || typeof fc !== "object" || Array.isArray(fc)) {
-          throw Object.assign(new Error("invalid file_checks entry"), { status: 400, code: "invalid_verify" });
-        }
-        const remote = validateRemotePath(fc.path);
-        if (!remote) {
-          throw Object.assign(new Error("invalid file_checks path"), { status: 400, code: "invalid_verify" });
-        }
-        if (fc.exists !== undefined && typeof fc.exists !== "boolean") {
-          throw Object.assign(new Error("file_checks.exists must be a boolean"), { status: 400, code: "invalid_verify" });
-        }
-        if (fc.sha256 !== undefined && (typeof fc.sha256 !== "string" || !/^[a-fA-F0-9]{64}$/.test(fc.sha256.trim()))) {
-          throw Object.assign(new Error("invalid file_checks.sha256"), { status: 400, code: "invalid_verify" });
-        }
-        if (fc.contains !== undefined && (typeof fc.contains !== "string" || !fc.contains.length || fc.contains.length > 200)) {
-          throw Object.assign(new Error("invalid file_checks.contains"), { status: 400, code: "invalid_verify" });
-        }
-        fileChecks.push({
-          path: remote,
-          ...(fc.exists !== undefined ? { exists: fc.exists } : {}),
-          ...(fc.sha256 !== undefined ? { sha256: fc.sha256.trim().toLowerCase() } : {}),
-          ...(fc.contains !== undefined ? { contains: fc.contains } : {}),
-        });
-      }
-    }
-    const contentQueries = [];
-    if (values.content_queries !== undefined) {
-      if (!Array.isArray(values.content_queries) || values.content_queries.length > 8) {
-        throw Object.assign(new Error("content_queries must be an array with at most 8 items"), { status: 400, code: "invalid_verify" });
-      }
-      for (const cq of values.content_queries) {
-        if (!cq || typeof cq !== "object" || Array.isArray(cq)) {
-          throw Object.assign(new Error("invalid content_queries entry"), { status: 400, code: "invalid_verify" });
-        }
-        const uri = typeof cq.uri === "string" ? cq.uri.trim() : "";
-        if (!/^content:\/\/[a-zA-Z0-9._/-]+$/.test(uri)) {
-          throw Object.assign(new Error("invalid content_queries.uri"), { status: 400, code: "invalid_verify" });
-        }
-        let projection = [];
-        if (cq.projection !== undefined) {
-          if (!Array.isArray(cq.projection) || cq.projection.length > 16 || cq.projection.some((p) => typeof p !== "string" || !/^[A-Za-z0-9_]+$/.test(p.trim()))) {
-            throw Object.assign(new Error("invalid content_queries.projection"), { status: 400, code: "invalid_verify" });
-          }
-          projection = cq.projection.map((p) => p.trim());
-        }
-        if (cq.where !== undefined && (typeof cq.where !== "string" || cq.where.length > 200 || /[\x00-\x1f\x7f]/.test(cq.where))) {
-          throw Object.assign(new Error("invalid content_queries.where"), { status: 400, code: "invalid_verify" });
-        }
-        if (cq.limit !== undefined && (!Number.isInteger(cq.limit) || cq.limit < 1 || cq.limit > 200)) {
-          throw Object.assign(new Error("invalid content_queries.limit"), { status: 400, code: "invalid_verify" });
-        }
-        if (cq.min_rows !== undefined && (!Number.isInteger(cq.min_rows) || cq.min_rows < 0 || cq.min_rows > 200)) {
-          throw Object.assign(new Error("invalid content_queries.min_rows"), { status: 400, code: "invalid_verify" });
-        }
-        if (cq.contains !== undefined && (typeof cq.contains !== "string" || !cq.contains.length || cq.contains.length > 200)) {
-          throw Object.assign(new Error("invalid content_queries.contains"), { status: 400, code: "invalid_verify" });
-        }
-        contentQueries.push({
-          uri,
-          projection,
-          where: cq.where || "",
-          limit: cq.limit ?? 50,
-          min_rows: cq.min_rows ?? 1,
-          ...(cq.contains !== undefined ? { contains: cq.contains } : {}),
-        });
-      }
-    }
-    const requireNoCrash = Boolean(values.require_no_crash);
-    const requireNoAnr = Boolean(values.require_no_anr);
-    if (values.settings_keys !== undefined && !Array.isArray(values.settings_keys)) {
-      throw Object.assign(new Error("settings_keys must be an array"), { status: 400, code: "invalid_settings_keys" });
-    }
-    if ((values.settings_keys || []).length > 16) {
-      throw Object.assign(new Error("settings_keys exceeds maximum of 16 entries"), { status: 400, code: "too_many_settings_keys" });
-    }
-    const settingsKeys = [];
-    const seenSettings = new Set();
-    let effectiveSettingAssertions = 0;
-    for (const entry of values.settings_keys || []) {
-      const ns = String(entry?.namespace || "").trim();
-      const key = String(entry?.key || "").trim();
-      if (!/^(system|secure|global)$/.test(ns) || !/^[A-Za-z0-9._-]{1,80}$/.test(key)) {
-        throw Object.assign(new Error("invalid settings_keys entry: expected { namespace: system|secure|global, key }"), { status: 400, code: "invalid_settings_keys" });
-      }
-      const dedupKey = `${ns}:${key}`;
-      if (seenSettings.has(dedupKey)) continue;
-      seenSettings.add(dedupKey);
-      const norm = { namespace: ns, key };
-      if (entry.expected !== undefined) {
-        norm.expected = String(entry.expected);
-        effectiveSettingAssertions += 1;
-      }
-      settingsKeys.push(norm);
-    }
-    if (values.expected_package !== undefined && !validatePackageName(expectedPackage)) {
-      throw Object.assign(new Error("invalid expected_package"), { status: 400, code: "invalid_package" });
-    }
-    if (values.expected_timezone !== undefined && !expectedTimezone) {
-      throw Object.assign(new Error("expected_timezone must be non-empty"), { status: 400, code: "invalid_timezone" });
-    }
-    const hasEffectiveAssertion = Boolean(
-      nonce || expectedPackage || expectedActivity || expectedTimezone || expectedClipboard
-      || expectedUiText.length || forbiddenUiText.length || expectedNotifications.length
-      || fileChecks.length || contentQueries.length || requireNoCrash || requireNoAnr
-      || effectiveSettingAssertions > 0,
-    );
-    if (!hasEffectiveAssertion) {
-      throw Object.assign(new Error("at least one effective verification assertion is required"), { status: 400, code: "missing_verification_assertion" });
-    }
-    return {
-      nonce, expectedPackage, expectedActivity, expectedTimezone, expectedSender,
-      expectedClipboard, expectedUiText, forbiddenUiText, expectedNotifications,
-      fileChecks, contentQueries, requireNoCrash, requireNoAnr,
-      checkSms: Boolean(values.check_sms),
-      smsLimit: Math.max(1, Math.min(20, Math.trunc(Number(values.sms_limit)) || 5)),
-      minSmsDateMs: Number(values.min_sms_date_ms) || 0,
-      settingsKeys,
-      rubric,
-    };
   };
 
   const verifyAndroid = async (slot, { goal, cfg, beforePng = null, afterPng = null, beforeSms = null, beforeSmsFailed = false }) => {
@@ -767,7 +580,7 @@ export function createSandboxGateway({
   };
 
   const rlEnv = new RlEnvironmentManager({
-    adbBin, execAdb, dumpHierarchyForSlot, verifyConfigValidator: validateVerifyConfig,
+    adbBin, execAdb, dumpHierarchyForSlot, verifyConfigValidator: normalizeVerifyConfig,
   });
 
   const clearLeaseTimer = (slot) => {
@@ -802,7 +615,7 @@ export function createSandboxGateway({
     clearSlotClipboard(slot)
       .catch(() => {})
       .finally(() => {
-        releaseAssignWriteGuard(slot);
+        releaseWriteGuard(slot, { clearClipboard: false });
       });
   };
 
@@ -816,12 +629,27 @@ export function createSandboxGateway({
     if (clearClipboard) scheduleTrackedClipboardClear(slot);
   };
 
-  const releaseAssignWriteGuard = (slot) => {
+  const releaseWriteGuard = (slot, { clearClipboard = true } = {}) => {
     slot.inFlightWrites = Math.max(0, slot.inFlightWrites - 1);
-    if (slot.inFlightWrites === 0 && !slot.agentRunning && slot.clearOnDrain) {
-      slot.clearOnDrain = false;
-      clearSlotTenantState(slot, { clearClipboard: false });
+    if (slot.inFlightWrites === 0) {
+      slot.activeWriteOwner = null;
+      if (!slot.agentRunning && slot.clearOnDrain) {
+        slot.clearOnDrain = false;
+        clearSlotTenantState(slot, { clearClipboard });
+      }
     }
+  };
+
+  const runGuardedClipboardClear = async (slot) => {
+    const startEpoch = slot.leaseEpoch;
+    slot.inFlightWrites += 1;
+    let clipRes = { ok: false };
+    try {
+      clipRes = await clearSlotClipboard(slot);
+    } finally {
+      releaseWriteGuard(slot, { clearClipboard: false });
+    }
+    return { ok: clipRes.ok, leaseChanged: slot.leaseEpoch !== startEpoch || slot.clearOnDrain };
   };
 
   const expireSlotLease = (slot, { clearClipboard = true } = {}) => {
@@ -1036,18 +864,11 @@ export function createSandboxGateway({
               }
               clearSlotTenantState(target, { clearClipboard: false });
             }
-            const assignEpoch = target.leaseEpoch;
-            target.inFlightWrites += 1;
-            let clipRes = { ok: false };
-            try {
-              clipRes = await clearSlotClipboard(target);
-            } finally {
-              releaseAssignWriteGuard(target);
-            }
-            if (!clipRes.ok) {
+            const clip = await runGuardedClipboardClear(target);
+            if (!clip.ok) {
               return sendJson(res, 503, { ok: false, error: "clipboard_cleanup_failed", phone_id: target.id });
             }
-            if (target.leaseEpoch !== assignEpoch || target.clearOnDrain) {
+            if (clip.leaseChanged) {
               return sendJson(res, 409, { ok: false, error: "lease_changed", phone_id: target.id });
             }
           }
@@ -1067,18 +888,11 @@ export function createSandboxGateway({
               return sendJson(res, 409, { ok: false, error: "slot_busy", phone_id: ex.id, in_flight_writes: ex.inFlightWrites });
             }
             if (ex.clipboardDirty) {
-              const assignEpoch = ex.leaseEpoch;
-              ex.inFlightWrites += 1;
-              let clipRes = { ok: false };
-              try {
-                clipRes = await clearSlotClipboard(ex);
-              } finally {
-                releaseAssignWriteGuard(ex);
-              }
-              if (!clipRes.ok) {
+              const clip = await runGuardedClipboardClear(ex);
+              if (!clip.ok) {
                 return sendJson(res, 503, { ok: false, error: "clipboard_cleanup_failed", phone_id: ex.id });
               }
-              if (ex.leaseEpoch !== assignEpoch || ex.clearOnDrain) {
+              if (clip.leaseChanged) {
                 return sendJson(res, 409, { ok: false, error: "lease_changed", phone_id: ex.id });
               }
             }
@@ -1097,18 +911,11 @@ export function createSandboxGateway({
           if (v === chosen.id && k !== uid) userBindings.delete(k);
         }
         clearSlotTenantState(chosen, { clearClipboard: false });
-        const assignEpoch = chosen.leaseEpoch;
-        chosen.inFlightWrites += 1;
-        let clipRes = { ok: false };
-        try {
-          clipRes = await clearSlotClipboard(chosen);
-        } finally {
-          releaseAssignWriteGuard(chosen);
-        }
-        if (!clipRes.ok) {
+        const clip = await runGuardedClipboardClear(chosen);
+        if (!clip.ok) {
           return sendJson(res, 503, { ok: false, error: "clipboard_cleanup_failed", phone_id: chosen.id });
         }
-        if (chosen.leaseEpoch !== assignEpoch || chosen.clearOnDrain) {
+        if (clip.leaseChanged) {
           return sendJson(res, 409, { ok: false, error: "lease_changed", phone_id: chosen.id });
         }
         userBindings.set(uid, chosen.id);
@@ -1128,14 +935,8 @@ export function createSandboxGateway({
         if (target.clearOnDrain) {
           return sendJson(res, 200, { ok: true, phone_id: target.id, released: true, clipboard_cleared: false });
         }
-        target.inFlightWrites += 1;
-        let clipRes = { ok: false };
-        try {
-          clipRes = await clearSlotClipboard(target);
-        } finally {
-          releaseAssignWriteGuard(target);
-        }
-        return sendJson(res, 200, { ok: true, phone_id: target.id, released: true, clipboard_cleared: clipRes.ok });
+        const clip = await runGuardedClipboardClear(target);
+        return sendJson(res, 200, { ok: true, phone_id: target.id, released: true, clipboard_cleared: clip.ok });
       }
       if (method === "GET" && pathname === "/host/probe") {
         return sendJson(res, 200, { ok: true, host: await probeAndroidHost() });
@@ -1169,14 +970,7 @@ export function createSandboxGateway({
           target.inFlightWrites += 1;
           target.activeWriteOwner = owner || null;
           try { return await fn(target); } finally {
-            target.inFlightWrites = Math.max(0, target.inFlightWrites - 1);
-            if (target.inFlightWrites === 0) {
-              target.activeWriteOwner = null;
-              if (!target.agentRunning && target.clearOnDrain) {
-                target.clearOnDrain = false;
-                clearSlotTenantState(target);
-              }
-            }
+            releaseWriteGuard(target);
           }
         });
         return sendJson(res, out.ok ? 200 : 207, out);
@@ -1231,14 +1025,7 @@ export function createSandboxGateway({
           if (invalidateFrame) slot.invalidateFrameCache();
           return out;
         } finally {
-          slot.inFlightWrites = Math.max(0, slot.inFlightWrites - 1);
-          if (slot.inFlightWrites === 0) {
-            slot.activeWriteOwner = null;
-            if (!slot.agentRunning && slot.clearOnDrain) {
-              slot.clearOnDrain = false;
-              clearSlotTenantState(slot);
-            }
-          }
+          releaseWriteGuard(slot);
         }
       };
 
@@ -1378,8 +1165,13 @@ export function createSandboxGateway({
         return await withWriteGuard(async () => {
           const raw = String(reqBody.path || "").trim();
           if (!raw || raw.includes("\0") || !raw.toLowerCase().endsWith(".apk")) return sendJson(res, 400, { ok: false, error: "invalid_apk_path" });
-          const check = resolveJailedApkPath(raw, apkDir);
-          if (!check.ok) return sendJson(res, check.status, { ok: false, error: check.error, message: check.message });
+          const check = resolveJailedHostPath(raw, apkDir, { allowMissing: false });
+          if (!check.ok) {
+            const apkErr = check.error === "file_not_found" ? "apk_not_found"
+              : check.error === "invalid_file_path" ? "invalid_apk_path"
+                : "apk_path_forbidden";
+            return sendJson(res, check.status, { ok: false, error: apkErr, message: check.message });
+          }
           await slot.ensureAwake();
           const { stdout, stderr } = await execAdb(["install", "-r", check.path], { adbBin, serial: slot.adbSerial, timeoutMs: 90_000 });
           return sendJson(res, 200, { ok: true, path: check.path, output: (stdout || stderr).trim() });
@@ -1628,7 +1420,7 @@ export function createSandboxGateway({
         const maxNoProgress = b.max_no_progress !== undefined ? Number(b.max_no_progress) : 2;
         if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 5) return sendJson(res, 400, { ok: false, error: "invalid_max_attempts" });
         if (!Number.isInteger(maxNoProgress) || maxNoProgress < 1 || maxNoProgress > 5) return sendJson(res, 400, { ok: false, error: "invalid_max_no_progress" });
-        const verifyCfg = b.verify !== undefined && b.verify !== null ? validateVerifyConfig(b.verify) : null;
+        const verifyCfg = b.verify !== undefined && b.verify !== null ? normalizeVerifyConfig(b.verify) : null;
         if (maxAttempts > 1 && !verifyCfg) {
           return sendJson(res, 400, { ok: false, error: "verify_required_for_loop", message: "verify config is required when max_attempts > 1" });
         }
@@ -1657,14 +1449,14 @@ export function createSandboxGateway({
                 goal: b.goal, maxAttempts, maxNoProgress, maxSteps: b.max_steps || 8,
                 perception: b.perception || "hybrid", grpc: grpcClient, adbBin, adbSerial: slot.adbSerial,
                 width: slot.width, height: slot.height, settleMs: b.settle_ms ?? 500,
-                kvCache: b.kv_cache, fetchImpl, execAdb, dumpHierarchy: slotDump,
+                kvCache: b.kv_cache, fetchImpl, execAdb, dumpHierarchy: slotDump, adbShell: slot.adbShell,
                 ...(vlmUrl ? { vlmUrl } : {}), ...(vlmModel ? { vlmModel } : {}),
                 verifyAttempt: ({ beforePng, afterPng }) => verifyAndroid(slot, { goal: b.goal, cfg: verifyCfg, beforePng, afterPng, beforeSms, beforeSmsFailed }),
               })
             : await runVisionTask({
                 goal: b.goal, maxSteps: b.max_steps || 8, perception: b.perception || "hybrid",
                 grpc: grpcClient, adbBin, adbSerial: slot.adbSerial, width: slot.width, height: slot.height,
-                settleMs: b.settle_ms ?? 500, kvCache: b.kv_cache, fetchImpl, execAdb, dumpHierarchy: slotDump,
+                settleMs: b.settle_ms ?? 500, kvCache: b.kv_cache, fetchImpl, execAdb, dumpHierarchy: slotDump, adbShell: slot.adbShell,
                 ...(vlmUrl ? { vlmUrl } : {}), ...(vlmModel ? { vlmModel } : {}),
               });
           slot.lastTask = result;
@@ -1672,20 +1464,13 @@ export function createSandboxGateway({
           return sendJson(res, 200, result);
         } finally {
           slot.agentRunning = false;
-          slot.inFlightWrites = Math.max(0, slot.inFlightWrites - 1);
-          if (slot.inFlightWrites === 0) {
-            slot.activeWriteOwner = null;
-            if (slot.clearOnDrain) {
-              slot.clearOnDrain = false;
-              clearSlotTenantState(slot);
-            }
-          }
+          releaseWriteGuard(slot);
           slot.transitionVm(MobileSandboxVmEvent.AgentFinish);
         }
       }
       if (method === "POST" && pathname === "/verify") {
         return await withWriteGuard(async () => {
-          const cfg = validateVerifyConfig(reqBody);
+          const cfg = normalizeVerifyConfig(reqBody);
           await slot.ensureAwake();
           const verified = await verifyAndroid(slot, { goal: reqBody.goal, cfg });
           return sendJson(res, 200, { ok: true, phone_id: slot.id, ...verified });
