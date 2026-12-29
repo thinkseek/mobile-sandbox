@@ -240,10 +240,10 @@ export function mobile_sandbox_guard_action(req: MobileSandboxActionGuardReq): M
     if (req.sensitive_detected) {
         return { verdict: MobileSandboxActionGuardVerdict.ForceNeedHuman };
     }
-    if (req.action === MobileSandboxAgentActionKind.Tap && req.has_coords === false && req.has_element_id === false) {
+    if (req.action === MobileSandboxAgentActionKind.Tap && !req.has_coords && !req.has_element_id) {
         return { verdict: MobileSandboxActionGuardVerdict.DenyInvalid };
     }
-    if ((req.action === MobileSandboxAgentActionKind.OpenApp || req.action === MobileSandboxAgentActionKind.OpenUrl || req.action === MobileSandboxAgentActionKind.Key) && req.has_valid_target === false) {
+    if ((req.action === MobileSandboxAgentActionKind.OpenApp || req.action === MobileSandboxAgentActionKind.OpenUrl || req.action === MobileSandboxAgentActionKind.Key) && !req.has_valid_target) {
         return { verdict: MobileSandboxActionGuardVerdict.DenyInvalid };
     }
     return { verdict: MobileSandboxActionGuardVerdict.Allow };
@@ -253,7 +253,7 @@ export function mobile_sandbox_decide_verification(v: MobileSandboxVerifyInput):
     if (v.honeypot_tripped) {
         return { verdict: MobileSandboxVerifyVerdict.CalibrationLocked, score: 0 };
     }
-    if (v.l0_ok === false || v.evidence_grounded === false || v.persistence_ok === false || v.pitfall_hit) {
+    if (!v.l0_ok || !v.evidence_grounded || !v.persistence_ok || v.pitfall_hit) {
         return { verdict: MobileSandboxVerifyVerdict.Fail, score: 0 };
     }
     if (v.essential_missing < 0 || v.important_hits < 0 || v.important_total < 0 || v.optional_hits < 0 || v.optional_total < 0 || v.bonus_pct < 0 || v.bonus_pct > 100) {
@@ -274,7 +274,7 @@ export function mobile_sandbox_decide_verification(v: MobileSandboxVerifyInput):
     if (score > 100) {
         score = 100;
     }
-    if (v.judge_confident === false || v.rollouts_agree === false) {
+    if (!v.judge_confident || !v.rollouts_agree) {
         return { verdict: MobileSandboxVerifyVerdict.EscalateL2, score: score };
     }
     return { verdict: MobileSandboxVerifyVerdict.Pass, score: score };

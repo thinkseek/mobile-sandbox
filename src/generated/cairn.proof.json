@@ -1,18 +1,20 @@
 {
   "schema": "cairn.proof.v1",
-  "backend": "zig-cc-llvm",
-  "compiler": "0.14.1",
+  "backend": "clang-llvm",
+  "compiler": "clang version 18.1.8",
   "sources": [
-    {"path": "sandbox_kernel.ca", "sha256": "598bba71ae8610c8c02c3200edffa3b8066f6a44d8de831c53a265a885ed30d7"}
+    {"path": "sandbox_kernel.ca", "sha256": "607ae7663457bb441c52b345e27610b67da1582121802e4c7e2cf4ff622fad62"}
   ],
-  "canonical_ir_sha256": "b216794ab6d325b53d666ec765fd5e6d8e2afea52105457b743eb3bac03a5af6",
-  "verify_llvm_ir_sha256": "eec8c1f39d7fd9ffa085361406935807c74f8ca8db5aea95e3aa11ecaac59a7f",
-  "release_llvm_ir_sha256": "6716376b609ccc7081b26e0cfcd3e3206bcc3c3ccda985e8bc5e4e0c2937a037",
+  "canonical_ir_sha256": "9a2732d3f5bcdce6cff73913c6f61a5e101cd32ec380b8e23a8fa2b9e6bd0293",
+  "verify_llvm_ir_sha256": "09d8f5e40bb34969e7f8f1c622c9b75de2d9f538c2f21ef7aef36f1feb770848",
+  "release_llvm_ir_sha256": "eb6d3529133e67885c1998764c83456f41d1bd76466b9839743016634284ea78",
   "header_sha256": "39018739211a215c1b2efb6fa0117f5e900d8e9f146b7410f9964f7107af7d65",
-  "ts_sha256": "1d6bf4dc2cc08a20d7560fa0ab70c9ccbe957d07b272a12f4b6655243efc185d",
-  "native_archive_sha256": "b5c008db54563de30b424b1602f9ffb024c572b38428c5d17587d8a69e167f01",
+  "emitted_targets": ["ts"],
+  "ts_sha256": "081a118981d6c76f229e867190cb68882d9a37efa48fc30331b6f52775d64158",
+  "native_archive_sha256": "b0785e6e7b3e73bbe9c55aff588b0390ed48606e5c852fc03c25801e506f53ef",
   "verified_cases": 75744,
   "extern_policy": "require_real",
   "extern_stubbed": [],
+  "extern_inputs": [],
   "extern_bindings": []
 }
