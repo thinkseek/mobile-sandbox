@@ -42,7 +42,8 @@ import {
 import { dumpAndroidHierarchy, frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
 import { UiHierarchyDaemon, fastHierarchyEnabled, resolveHierarchyDumper } from "./fast_hierarchy.mjs";
 import { PersistentAdbShell } from "./adb_shell.mjs";
-import { RlEnvironmentManager } from "./rl_env.mjs";
+import { RlEnvironmentManager, decodeBinaryRlPayload, encodeBinaryRlPayload } from "./rl_env.mjs";
+export { decodeBinaryRlPayload, encodeBinaryRlPayload };
 import { launchAndroidPackage, runVerifiedLoop, runVisionTask, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
 import { captureAndroidEvidence } from "./evidence_collector.mjs";
 import { normalizeVerifyConfig, verifyTask } from "./verifier.mjs";
@@ -61,7 +62,7 @@ const BOUNDARY = "msframe";
 const JPEG_SOI = Buffer.from([0xff, 0xd8]);
 const JPEG_EOI = Buffer.from([0xff, 0xd9]);
 
-function findFfmpegBin() {
+export function findFfmpegBin() {
   for (const c of [process.env.MOBILE_SANDBOX_FFMPEG_BIN, process.env.PA_FFMPEG_BIN, "/opt/tiger/ss_bin/ffmpeg", "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"].filter(Boolean)) {
     try { if (fs.existsSync(c)) return c; } catch {}
   }
@@ -273,13 +274,31 @@ export class FrameBroadcaster {
   }
 }
 
-function sendJson(res, status, payload) {
+export function sendJson(res, status, payload) {
   const body = Buffer.from(JSON.stringify(payload), "utf8");
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": body.length, "Cache-Control": "no-store" });
   res.end(body);
 }
 
-function isLoopbackHost(hostHeader) {
+function wantsBinaryRlResponse(req, body) {
+  if (String(req.headers.accept || "").toLowerCase().includes("application/octet-stream")) return true;
+  return body?.binary === true
+    || body?.binaryFrame === true
+    || body?.binary_frame === true
+    || String(body?.obs_encoding ?? body?.obsEncoding ?? "").trim().toLowerCase() === "binary";
+}
+
+function sendBinaryRl(res, status, payload) {
+  const body = encodeBinaryRlPayload(payload);
+  res.writeHead(status, { "Content-Type": "application/octet-stream", "Content-Length": body.length, "Cache-Control": "no-store" });
+  res.end(body);
+}
+
+function sendRlResponse(req, reqBody, res, status, payload) {
+  return wantsBinaryRlResponse(req, reqBody) ? sendBinaryRl(res, status, payload) : sendJson(res, status, payload);
+}
+
+export function isLoopbackHost(hostHeader) {
   const raw = String(hostHeader || "").trim().toLowerCase();
   if (!raw) return false;
   const host = raw.startsWith("[")
@@ -288,7 +307,7 @@ function isLoopbackHost(hostHeader) {
   return host === "127.0.0.1" || host === "localhost" || host === "::1";
 }
 
-function readJsonBody(req) {
+export function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let bytes = 0;
@@ -502,7 +521,9 @@ export function createSandboxGateway({
       async ensurePanelSize() {
         if (slot.panelSynced || !slot.adbSerial) return;
         try {
-          const { stdout } = await execAdb(["shell", "wm", "size"], { adbBin, serial: slot.adbSerial, timeoutMs: 3000 });
+          const { stdout } = slot.adbShell
+            ? await slot.adbShell.exec("wm size", { serial: slot.adbSerial, timeoutMs: 3000 })
+            : await execAdb(["shell", "wm", "size"], { adbBin, serial: slot.adbSerial, timeoutMs: 3000 });
           const m = String(stdout || "").match(/Override size:\s*(\d+)x(\d+)/) || String(stdout || "").match(/Physical size:\s*(\d+)x(\d+)/);
           if (m) {
             client.touchWidth = Number(m[1]);
@@ -1017,6 +1038,7 @@ export function createSandboxGateway({
           batchSlots.add(target.id);
         }
         const headerOwner = getRequestOwner(req, b);
+        const binaryOut = wantsBinaryRlResponse(req, b);
         const out = await rlEnv.batch(b.ops, async (item, fn) => {
           const id = String(item?.phone_id || item?.phone || "").trim();
           const target = id ? slots.get(id) : defaultSlot;
@@ -1031,8 +1053,8 @@ export function createSandboxGateway({
           try { return await fn(target); } finally {
             releaseWriteGuard(target);
           }
-        });
-        return sendJson(res, out.ok ? 200 : 207, out);
+        }, { binaryFrame: binaryOut });
+        return binaryOut ? sendBinaryRl(res, out.ok ? 200 : 207, out) : sendJson(res, out.ok ? 200 : 207, out);
       }
 
       const requestedPhone = requestedSlotId(urlObj, req);
@@ -1248,7 +1270,7 @@ export function createSandboxGateway({
         }, { invalidateFrame: true });
       }
       if (method === "GET" && pathname === "/sms/inbox") {
-        return await withReadGuard(async () => ({ ok: true, messages: await readSmsInbox({ limit: Number(urlObj.searchParams.get("limit") || 10), adbBin, serial: slot.adbSerial, execAdb }) }));
+        return await withReadGuard(async () => ({ ok: true, messages: await readSmsInbox({ limit: Number(urlObj.searchParams.get("limit") || 10), adbBin, serial: slot.adbSerial, execAdb, adbShell: slot.adbShell }) }));
       }
       if (method === "POST" && pathname === "/persona") {
         return await withWriteGuard(async () => {
@@ -1276,7 +1298,7 @@ export function createSandboxGateway({
         }, { invalidateFrame: Boolean(route.invalidateFrame) });
       }
       if (method === "GET" && pathname === "/notifications") {
-        return await withReadGuard(async () => ({ phone_id: slot.id, ...(await listNotifications({ limit: Number(urlObj.searchParams.get("limit") || 20), adbBin, serial: slot.adbSerial, execAdb })) }));
+        return await withReadGuard(async () => ({ phone_id: slot.id, ...(await listNotifications({ limit: Number(urlObj.searchParams.get("limit") || 20), adbBin, serial: slot.adbSerial, execAdb, adbShell: slot.adbShell })) }));
       }
       if (method === "POST" && pathname === "/notifications/clear") {
         return await withWriteGuard(async () => {
@@ -1325,7 +1347,7 @@ export function createSandboxGateway({
           remotePath: urlObj.searchParams.get("path") || "",
           sha256: urlObj.searchParams.get("sha256") === "1",
           readTextMaxBytes: Number(urlObj.searchParams.get("read_bytes") || 0),
-          adbBin, serial: slot.adbSerial, execAdb,
+          adbBin, serial: slot.adbSerial, execAdb, adbShell: slot.adbShell,
         }));
       }
       if (method === "POST" && pathname === "/snapshot") {
@@ -1391,13 +1413,16 @@ export function createSandboxGateway({
         }, { invalidateFrame: true });
       }
       if (method === "POST" && pathname === "/env/reset") {
-        return await withWriteGuard(async () => sendJson(res, 200, await rlEnv.reset(slot, reqBody)), { invalidateFrame: true });
+        const binaryOut = wantsBinaryRlResponse(req, reqBody);
+        return await withWriteGuard(async () => sendRlResponse(req, reqBody, res, 200, await rlEnv.reset(slot, binaryOut ? { ...reqBody, binaryFrame: true } : reqBody)), { invalidateFrame: true });
       }
       if (method === "POST" && pathname === "/env/step") {
-        return await withWriteGuard(async () => sendJson(res, 200, await rlEnv.step(slot, reqBody)), { invalidateFrame: true });
+        const binaryOut = wantsBinaryRlResponse(req, reqBody);
+        return await withWriteGuard(async () => sendRlResponse(req, reqBody, res, 200, await rlEnv.step(slot, binaryOut ? { ...reqBody, binaryFrame: true } : reqBody)), { invalidateFrame: true });
       }
       if (method === "POST" && pathname === "/env/observe") {
-        return await withWriteGuard(async () => sendJson(res, 200, await rlEnv.observe(slot, reqBody)));
+        const binaryOut = wantsBinaryRlResponse(req, reqBody);
+        return await withWriteGuard(async () => sendRlResponse(req, reqBody, res, 200, await rlEnv.observe(slot, binaryOut ? { ...reqBody, binaryFrame: true } : reqBody)));
       }
       if (method === "GET" && pathname === "/env/trajectory") {
         return sendJson(res, 200, rlEnv.getTrajectory(slot));
@@ -1463,7 +1488,7 @@ export function createSandboxGateway({
           let beforeSmsFailed = false;
           if (verifyCfg?.checkSms) {
             try {
-              beforeSms = await readSmsInbox({ limit: verifyCfg.smsLimit, adbBin, serial: slot.adbSerial, execAdb });
+              beforeSms = await readSmsInbox({ limit: verifyCfg.smsLimit, adbBin, serial: slot.adbSerial, execAdb, adbShell: slot.adbShell });
             } catch {
               beforeSms = null;
               beforeSmsFailed = true;

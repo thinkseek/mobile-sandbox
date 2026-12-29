@@ -18,6 +18,19 @@ public class MsUiDaemon {
     private static final int MAX_DEPTH = 64;
     private static final int MAX_NODES = 2500;
     private static final int MAX_ROOT_RETRIES = 5;
+    private static final byte[] XML_HDR_OK = "<?xml version='1.0' encoding='UTF-8' standalone='yes'?><hierarchy rotation=\"0\">".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] XML_HDR_TRUNC = "<?xml version='1.0' encoding='UTF-8' standalone='yes'?><hierarchy rotation=\"0\" truncated=\"true\">".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] XML_FTR = "</hierarchy>".getBytes(StandardCharsets.UTF_8);
+
+    private static void safeRecycle(AccessibilityNodeInfo node) {
+        if (node == null) return;
+        try { node.recycle(); } catch (Throwable ignored) {}
+    }
+
+    private static void safeRecycle(AccessibilityWindowInfo win) {
+        if (win == null) return;
+        try { win.recycle(); } catch (Throwable ignored) {}
+    }
 
     private static void esc(StringBuilder sb, CharSequence cs) {
         if (cs == null) return;
@@ -73,12 +86,16 @@ public class MsUiDaemon {
                 truncated[0] = true;
                 continue;
             }
-            if (child.isVisibleToUser()) {
-                if (counter[0] >= MAX_NODES || depth + 1 > MAX_DEPTH) {
-                    truncated[0] = true;
-                    break;
+            try {
+                if (child.isVisibleToUser()) {
+                    if (counter[0] >= MAX_NODES || depth + 1 > MAX_DEPTH) {
+                        truncated[0] = true;
+                        break;
+                    }
+                    dumpNode(child, sb, rect, depth + 1, counter, truncated);
                 }
-                dumpNode(child, sb, rect, depth + 1, counter, truncated);
+            } finally {
+                safeRecycle(child);
             }
         }
         sb.append("</node>");
@@ -96,28 +113,36 @@ public class MsUiDaemon {
         List<AccessibilityWindowInfo> windows = null;
         try { windows = ui.getWindows(); } catch (Throwable ignored) {}
         if (windows != null && !windows.isEmpty()) {
-            List<AccessibilityWindowInfo> appWindows = new ArrayList<AccessibilityWindowInfo>();
-            for (int i = 0; i < windows.size(); i++) {
-                AccessibilityWindowInfo w = windows.get(i);
-                if (w == null) continue;
-                if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
-                appWindows.add(w);
-            }
-            Collections.sort(appWindows, new Comparator<AccessibilityWindowInfo>() {
-                @Override
-                public int compare(AccessibilityWindowInfo a, AccessibilityWindowInfo b) {
-                    if (a.isActive() != b.isActive()) return a.isActive() ? -1 : 1;
-                    return Integer.compare(b.getLayer(), a.getLayer());
+            try {
+                List<AccessibilityWindowInfo> appWindows = new ArrayList<AccessibilityWindowInfo>();
+                for (int i = 0; i < windows.size(); i++) {
+                    AccessibilityWindowInfo w = windows.get(i);
+                    if (w == null) continue;
+                    if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                    appWindows.add(w);
                 }
-            });
-            for (int i = 0; i < appWindows.size(); i++) {
-                AccessibilityWindowInfo w = appWindows.get(i);
-                if (seenWindowIds.contains(w.getId())) continue;
-                AccessibilityNodeInfo r = null;
-                try { r = w.getRoot(); } catch (Throwable ignored) {}
-                if (r != null && r.isVisibleToUser() && !roots.contains(r)) {
-                    roots.add(r);
-                    seenWindowIds.add(w.getId());
+                Collections.sort(appWindows, new Comparator<AccessibilityWindowInfo>() {
+                    @Override
+                    public int compare(AccessibilityWindowInfo a, AccessibilityWindowInfo b) {
+                        if (a.isActive() != b.isActive()) return a.isActive() ? -1 : 1;
+                        return Integer.compare(b.getLayer(), a.getLayer());
+                    }
+                });
+                for (int i = 0; i < appWindows.size(); i++) {
+                    AccessibilityWindowInfo w = appWindows.get(i);
+                    if (seenWindowIds.contains(w.getId())) continue;
+                    AccessibilityNodeInfo r = null;
+                    try { r = w.getRoot(); } catch (Throwable ignored) {}
+                    if (r != null && r.isVisibleToUser() && !roots.contains(r)) {
+                        roots.add(r);
+                        seenWindowIds.add(w.getId());
+                    } else {
+                        safeRecycle(r);
+                    }
+                }
+            } finally {
+                for (int i = 0; i < windows.size(); i++) {
+                    safeRecycle(windows.get(i));
                 }
             }
         }
@@ -168,22 +193,26 @@ public class MsUiDaemon {
                 StringBuilder body = new StringBuilder(8192);
                 int[] counter = new int[]{0};
                 boolean[] truncated = new boolean[]{false};
-                for (int i = 0; i < roots.size(); i++) {
-                    if (counter[0] >= MAX_NODES) {
-                        truncated[0] = true;
-                        break;
+                try {
+                    for (int i = 0; i < roots.size(); i++) {
+                        if (counter[0] >= MAX_NODES) {
+                            truncated[0] = true;
+                            break;
+                        }
+                        dumpNode(roots.get(i), body, rect, 0, counter, truncated);
                     }
-                    dumpNode(roots.get(i), body, rect, 0, counter, truncated);
+                } finally {
+                    for (int i = 0; i < roots.size(); i++) {
+                        safeRecycle(roots.get(i));
+                    }
                 }
-                StringBuilder sb = new StringBuilder(body.length() + 128);
-                sb.append(truncated[0]
-                    ? "<?xml version='1.0' encoding='UTF-8' standalone='yes'?><hierarchy rotation=\"0\" truncated=\"true\">"
-                    : "<?xml version='1.0' encoding='UTF-8' standalone='yes'?><hierarchy rotation=\"0\">");
-                sb.append(body);
-                sb.append("</hierarchy>");
-                byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
-                out.write(("OK " + bytes.length + "\n").getBytes(StandardCharsets.UTF_8));
-                out.write(bytes);
+                byte[] hdrBytes = truncated[0] ? XML_HDR_TRUNC : XML_HDR_OK;
+                byte[] bodyBytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                int totalLen = hdrBytes.length + bodyBytes.length + XML_FTR.length;
+                out.write(("OK " + totalLen + "\n").getBytes(StandardCharsets.UTF_8));
+                out.write(hdrBytes);
+                out.write(bodyBytes);
+                out.write(XML_FTR);
                 out.write('\n');
                 out.flush();
             }

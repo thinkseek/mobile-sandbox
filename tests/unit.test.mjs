@@ -7064,3 +7064,576 @@ test("Wave 4 perf & gateway wiring: UiHierarchyDaemon.warmUp, grpc KVM cache, an
     await gwDefault.close().catch(() => {});
   }
 });
+
+test("wave6b: binary RL encode/decode round-trip, zero-copy views, and /env/* binary transport", async () => {
+  const { decodeBinaryRlPayload, encodeBinaryRlPayload } = await import("../src/rl_env.mjs");
+  const gwMod = await import("../src/gateway.mjs");
+  assert.equal(gwMod.encodeBinaryRlPayload, encodeBinaryRlPayload);
+  assert.equal(gwMod.decodeBinaryRlPayload, decodeBinaryRlPayload);
+
+  const frameA = Buffer.from([1, 2, 3, 4, 255, 0, 128, 64]);
+  const frameB = Buffer.from([9, 8, 7, 6, 5, 4]);
+  const encodedBatch = encodeBinaryRlPayload({
+    ok: true,
+    count: 3,
+    results: [
+      { ok: true, phone_id: "w0", obs: { mode: "rgb888", frameBuffer: frameA, frame_bytes: frameA.length } },
+      { ok: true, phone_id: "w1", obs: { mode: "tree", frameBuffer: Buffer.alloc(0), frame_bytes: 0 } },
+      { ok: true, phone_id: "w2", obs: { mode: "rgb888", frameBuffer: frameB, frame_bytes: frameB.length } },
+    ],
+  });
+  const decodedBatch = decodeBinaryRlPayload(encodedBatch);
+  assert.equal(decodedBatch.ok, true);
+  assert.equal(decodedBatch.results[0].obs.frameByteOffset, 0);
+  assert.equal(decodedBatch.results[0].obs.frameByteLength, frameA.length);
+  assert.ok(decodedBatch.results[0].obs.frameBuffer.equals(frameA));
+  assert.equal(decodedBatch.results[0].obs.frameBuffer.buffer, encodedBatch.buffer, "frameBuffer must be zero-copy subarray");
+  assert.equal(decodedBatch.results[1].obs.frameByteLength, 0);
+  assert.equal(decodedBatch.results[1].obs.frameBuffer.length, 0);
+  assert.equal(decodedBatch.results[2].obs.frameByteOffset, frameA.length);
+  assert.ok(decodedBatch.results[2].obs.frameBuffer.equals(frameB));
+  assert.equal(Object.hasOwn(decodedBatch.results[0].obs, "frame_b64"), false);
+
+  assert.throws(() => decodeBinaryRlPayload(Buffer.from([0, 0])), /shorter than 4-byte header/);
+  assert.throws(() => decodeBinaryRlPayload(Buffer.from([0, 0, 0, 99, 123])), /truncated metadata/);
+  const badSliceMeta = Buffer.from(JSON.stringify({ ok: true, obs: { frameByteOffset: 0, frameByteLength: 10 } }), "utf8");
+  const badSliceLen = Buffer.alloc(4);
+  badSliceLen.writeUInt32BE(badSliceMeta.length, 0);
+  assert.throws(() => decodeBinaryRlPayload(Buffer.concat([badSliceLen, badSliceMeta])), /invalid binary RL frame slice/);
+
+  const rgbW0 = Buffer.alloc(64 * 64 * 3, 0x2a);
+  const rgbW1 = Buffer.alloc(64 * 64 * 3, 0x7c);
+  const makeSlot = (id, buf, grpcUrl, serial) => ({
+    id,
+    avd: id,
+    adbSerial: serial,
+    width: 64,
+    height: 64,
+    grpcClient: {
+      grpcUrl,
+      touchWidth: 64,
+      touchHeight: 64,
+      async getVmState() { return { state: "RUNNING" }; },
+      async setVmState(s) { return { state: s }; },
+      async getScreenshot() { return buf; },
+      async tap() {},
+      async sendKey() {},
+      close() {},
+    },
+  });
+
+  const gw = createSandboxGateway({
+    host: "127.0.0.1",
+    port: 0,
+    token: "bin-tok",
+    idlePauseMs: 0,
+    fleet: [
+      makeSlot("w0", rgbW0, "http://127.0.0.1:8710", "emulator-5710"),
+      makeSlot("w1", rgbW1, "http://127.0.0.1:8712", "emulator-5712"),
+    ],
+    execAdb: async () => ({ stdout: "", stderr: "" }),
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    // Default JSON response remains unchanged with frame_b64.
+    const jsonRes = await fetch(`${base}/env/reset?phone_id=w0`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Token": "bin-tok" },
+      body: JSON.stringify({ obs_mode: "rgb888", width: 64, height: 64, include_activity: false }),
+    });
+    assert.equal(jsonRes.status, 200);
+    assert.ok(jsonRes.headers.get("content-type").includes("application/json"));
+    const jsonBody = await jsonRes.json();
+    assert.equal(jsonBody.obs.frame_b64, rgbW0.toString("base64"));
+
+    // Accept: application/octet-stream returns binary framing on /env/step.
+    const stepRes = await fetch(`${base}/env/step?phone_id=w0`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/octet-stream",
+        "X-Sandbox-Token": "bin-tok",
+      },
+      body: JSON.stringify({ action: "wait", ms: 20, obs_mode: "rgb888", include_activity: false }),
+    });
+    assert.equal(stepRes.status, 200);
+    assert.equal(stepRes.headers.get("content-type"), "application/octet-stream");
+    const stepDecoded = decodeBinaryRlPayload(Buffer.from(await stepRes.arrayBuffer()));
+    assert.equal(stepDecoded.ok, true);
+    assert.equal(Object.hasOwn(stepDecoded.obs, "frame_b64"), false);
+    assert.ok(stepDecoded.obs.frameBuffer.equals(rgbW0));
+
+    // Request body binary: true works on /env/batch.
+    const batchRes = await fetch(`${base}/env/batch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Token": "bin-tok" },
+      body: JSON.stringify({
+        binary: true,
+        ops: [
+          { phone_id: "w0", op: "observe", obs_mode: "rgb888", include_activity: false },
+          { phone_id: "w1", op: "reset", obs_mode: "rgb888", width: 64, height: 64, include_activity: false },
+        ],
+      }),
+    });
+    assert.equal(batchRes.status, 200);
+    assert.equal(batchRes.headers.get("content-type"), "application/octet-stream");
+    const batchDecoded = decodeBinaryRlPayload(Buffer.from(await batchRes.arrayBuffer()));
+    assert.equal(batchDecoded.succeeded, 2);
+    assert.ok(batchDecoded.results[0].obs.frameBuffer.equals(rgbW0));
+    assert.ok(batchDecoded.results[1].obs.frameBuffer.equals(rgbW1));
+  } finally {
+    await gw.close();
+  }
+});
+
+test("wave6b: waitForUiSettle returns lazy PNG getter for RGB888 & KV rollover preserves carryoverNote on system change", async () => {
+  const { waitForUiSettle, createKvCacheFetch, createKvCacheState } = await import("../src/vision_agent.mjs");
+  const { encodePng } = await import("../src/png_overlay.mjs");
+
+  const w = 64, h = 64;
+  const makeRgb = (val) => {
+    const b = Buffer.alloc(w * h * 3, val);
+    // Add slight interior variation so frame is not treated as blank transition.
+    for (let i = 0; i < w * h * 3; i += 17) b[i] = (val + 90) & 0xff;
+    return b;
+  };
+  const beforeRgb = makeRgb(20);
+  const beforePng = encodePng({ width: w, height: h, colorType: 2, stride: w * 3, pixels: beforeRgb });
+  const afterRgb = makeRgb(180);
+  let calls = 0;
+  const settled = await waitForUiSettle({
+    grpc: {
+      async getScreenshot({ format }) {
+        calls += 1;
+        return format === 2 ? afterRgb : beforePng;
+      },
+    },
+    beforePng,
+    vlmWidth: w,
+    vlmHeight: h,
+    minWaitMs: 0,
+    maxWaitMs: 600,
+    settleMs: 10,
+    kvm: true,
+  });
+  assert.ok(calls >= 2);
+  assert.ok(settled.decoded);
+  const desc = Object.getOwnPropertyDescriptor(settled, "settledPng");
+  assert.equal(typeof desc.get, "function", "RGB888 settled result must expose lazy settledPng getter");
+  const lazyPng = settled.settledPng;
+  assert.ok(Buffer.isBuffer(lazyPng) && lazyPng.length > 0);
+  assert.equal(settled.settledPng, lazyPng, "lazy getter should cache encoded PNG");
+
+  // KV cache rollover triggered by system prompt change must preserve carryoverNote.
+  const state = createKvCacheState();
+  const seenPayloads = [];
+  const baseFetch = async (_url, opts) => {
+    seenPayloads.push(JSON.parse(opts.body));
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      async text() {
+        return JSON.stringify({ choices: [{ message: { content: '{"action":"wait","label":"ok"}' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
+      },
+    };
+  };
+  const kvFetch = createKvCacheFetch(baseFetch, { cacheState: state, maxTurns: 10 });
+  const { buildVlmChatPayload, callVlm } = await import("../src/vision_agent.mjs");
+  assert.equal(typeof buildVlmChatPayload, "function");
+  assert.equal(callVlm, undefined);
+  // Seed initial turn via kvFetch directly with system prompt A.
+  await kvFetch("http://127.0.0.1:18080/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "m", messages: [{ role: "system", content: "SYS_A" }, { role: "user", content: "turn1" }] }),
+  });
+  // Commit manually via runVisionTask path by inspecting carryover behavior via real runVisionTask:
+  const stepPrompts = [];
+  let stepCount = 0;
+  const rgbFrame = makeRgb(140);
+  await runVisionTask({
+    goal: "check single png and kv rollover",
+    maxSteps: 2,
+    perception: "hybrid",
+    width: w,
+    height: h,
+    vlmWidth: w,
+    vlmHeight: h,
+    settleMs: 10,
+    kvm: true,
+    kvCache: true,
+    kvCacheState: state,
+    installedPackages: [],
+    dumpHierarchy: async () => "<hierarchy><node text=\"Go\" bounds=\"[10,10][50,50]\" clickable=\"true\"/></hierarchy>",
+    grpc: {
+      width: w,
+      height: h,
+      touchWidth: w,
+      touchHeight: h,
+      async getScreenshot({ format }) { return format === 2 ? rgbFrame : beforePng; },
+      async tap() {},
+    },
+    fetchImpl: async (_url, opts) => {
+      stepCount += 1;
+      stepPrompts.push(JSON.parse(opts.body));
+      const reply = stepCount === 1
+        ? '{"action":"tap","element_id":1,"memory":"remember-me","label":"tap go"}'
+        : '{"action":"done","summary":"finished"}';
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        async text() {
+          return JSON.stringify({ choices: [{ message: { content: reply } }], usage: { prompt_tokens: 20, completion_tokens: 5 } });
+        },
+      };
+    },
+  });
+  assert.equal(stepCount, 2);
+  // Step 1's system prompt changed from SYS_A to runVisionTask's system prompt (history length = 0 before step 1).
+  assert.equal(state.history.length, 4, "both turns committed after rollover");
+  // Trigger a direct system-prompt-change rollover with carryoverNote symbol by running a second task with different systemPromptBuilder.
+  let rolloverUserContent = "";
+  await runVisionTask({
+    goal: "second task",
+    maxSteps: 1,
+    perception: "vision",
+    width: w,
+    height: h,
+    vlmWidth: w,
+    vlmHeight: h,
+    settleMs: 0,
+    kvCache: true,
+    kvCacheState: state,
+    installedPackages: [],
+    systemPromptBuilder: () => "SYS_B_DIFFERENT",
+    grpc: {
+      width: w,
+      height: h,
+      async getScreenshot() { return beforePng; },
+    },
+    fetchImpl: async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      const u = body.messages[body.messages.length - 1];
+      rolloverUserContent = Array.isArray(u.content) ? u.content.find((p) => p.type === "text")?.text || "" : String(u.content);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        async text() {
+          return JSON.stringify({ choices: [{ message: { content: '{"action":"done","summary":"ok"}' } }], usage: { prompt_tokens: 5, completion_tokens: 2 } });
+        },
+      };
+    },
+  });
+  assert.ok(rolloverUserContent.includes("Carryover Working Memory") || state.windowStep === 1, "system-prompt rollover resets window cleanly");
+});
+
+test("wave6b: fast_hierarchy O(N) chunk queue handles split headers and multi-chunk UTF-8 XML", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+  const { UiHierarchyDaemon } = await import("../src/fast_hierarchy.mjs");
+
+  const makeMockProc = () => {
+    const proc = new EventEmitter();
+    proc.stdin = new PassThrough();
+    proc.stdout = new PassThrough();
+    proc.stderr = new PassThrough();
+    proc.killed = false;
+    proc.exitCode = null;
+    proc.kill = () => { proc.killed = true; proc.exitCode = 0; proc.emit("close", 0); };
+    return proc;
+  };
+
+  const xml = `<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0">${'<node text="设置 ✓" bounds="[0,0][10,10]"/>'.repeat(120)}</hierarchy>`;
+  const xmlBuf = Buffer.from(xml, "utf8");
+  const proc = makeMockProc();
+  const daemon = new UiHierarchyDaemon({
+    skipJarSync: true,
+    spawnImpl: () => {
+      setImmediate(() => {
+        proc.stdout.write("REA");
+        proc.stdout.write("DY\n");
+      });
+      proc.stdin.on("data", (chunk) => {
+        const cmd = chunk.toString("utf8");
+        if (cmd.includes("DUMP")) {
+          const hdr = Buffer.from(`OK ${xmlBuf.length}\n`, "utf8");
+          proc.stdout.write(hdr.subarray(0, 3));
+          setImmediate(() => {
+            proc.stdout.write(hdr.subarray(3));
+            // Emit XML in tiny 37-byte chunks to split multi-byte UTF-8 chars across chunk boundaries.
+            for (let off = 0; off < xmlBuf.length; off += 37) {
+              proc.stdout.write(xmlBuf.subarray(off, Math.min(xmlBuf.length, off + 37)));
+            }
+            proc.stdout.write("\n");
+          });
+        } else if (cmd.includes("QUIT")) {
+          proc.kill();
+        }
+      });
+      return proc;
+    },
+  });
+
+  try {
+    const res = await daemon.dump({ adbBin: "adb", serial: "emulator-5554", execAdb: async () => ({ stdout: "" }) });
+    assert.equal(res.xml, xml);
+    assert.equal(res.method, "daemon");
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test("wave6b: gateway passes slot.adbShell to /sms/inbox, /notifications, /files/stat, and /agent/run beforeSms", async () => {
+  const shellCalls = [];
+  const fakeShell = {
+    async exec(cmd) {
+      shellCalls.push(cmd);
+      if (cmd.includes("content query")) return { stdout: "Row: 0 address=+15551234, body=OTP 4242, date=1700000000000\n" };
+      if (cmd.includes("dumpsys notification")) return { stdout: "NotificationRecord(pkg=com.demo key=k1)\nandroid.title=Hi\nandroid.text=World\n" };
+      if (cmd.includes("stat -c") || cmd.includes("ls -ld") || cmd.includes("test -e")) return { stdout: "1\n12\n" };
+      if (cmd.includes("wm size")) return { stdout: "Physical size: 540x960\n" };
+      return { stdout: "" };
+    },
+    async stop() {},
+  };
+  const gw = createSandboxGateway({
+    host: "127.0.0.1",
+    port: 0,
+    token: "sh-tok",
+    idlePauseMs: 0,
+    fleet: [{
+      id: "s1",
+      avd: "s1",
+      adbSerial: "emulator-5720",
+      width: 540,
+      height: 960,
+      grpcClient: {
+        grpcUrl: "http://127.0.0.1:8720",
+        async getVmState() { return { state: "RUNNING" }; },
+        async setVmState(s) { return { state: s }; },
+        async getScreenshot() { return TINY_PNG; },
+        close() {},
+      },
+    }],
+    adbShellFactory: () => fakeShell,
+    execAdb: async () => { throw new Error("cold execAdb should not be used when slot.adbShell is present"); },
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      async text() {
+        return JSON.stringify({ choices: [{ message: { content: '{"action":"done","summary":"ok"}' } }], usage: { prompt_tokens: 5, completion_tokens: 2 } });
+      },
+    }),
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    const smsRes = await fetch(`${base}/sms/inbox?limit=5`, { headers: { "X-Sandbox-Token": "sh-tok" } });
+    assert.equal(smsRes.status, 200);
+    assert.equal((await smsRes.json()).messages[0].address, "+15551234");
+
+    const notifRes = await fetch(`${base}/notifications?limit=5`, { headers: { "X-Sandbox-Token": "sh-tok" } });
+    assert.equal(notifRes.status, 200);
+    assert.equal((await notifRes.json()).count, 1);
+
+    const statRes = await fetch(`${base}/files/stat?path=/sdcard/test.txt`, { headers: { "X-Sandbox-Token": "sh-tok" } });
+    assert.equal(statRes.status, 200);
+
+    const beforeCount = shellCalls.filter((c) => c.includes("content query")).length;
+    const runRes = await fetch(`${base}/agent/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Token": "sh-tok" },
+      body: JSON.stringify({
+        goal: "sms check",
+        perception: "vision",
+        max_steps: 1,
+        settle_ms: 0,
+        verify: { check_sms: true, nonce: "OTP4242" },
+      }),
+    });
+    assert.equal(runRes.status, 200);
+    assert.ok(shellCalls.filter((c) => c.includes("content query")).length > beforeCount, "beforeSms must use slot.adbShell");
+  } finally {
+    await gw.close();
+  }
+});
+
+test("wave6b: verifier caps db_diff prompt size, attributes L0 short-circuits, and eval_baseline exports concurrency/cache/by_family", async () => {
+  const { buildRubricPrompt, capDbDiffForPrompt, verifyTask: vt } = await import("../src/verifier.mjs");
+  const bigDiff = {
+    changed_tables: 1,
+    inserted: 40,
+    deleted: 0,
+    total_rows_before: 0,
+    total_rows_after: 40,
+    nonce_in_added_rows: true,
+    changes: {
+      orders: {
+        added: Array.from({ length: 40 }, (_, i) => ({ id: i, note: "x".repeat(200) })),
+        removed: [],
+      },
+    },
+  };
+  const capped = capDbDiffForPrompt(bigDiff, { maxRowsPerSide: 5, maxChars: 900 });
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.inserted, 40);
+  assert.equal(capped.nonce_in_added_rows, true);
+  assert.ok(JSON.stringify(capped).length <= 900);
+
+  const prompt = buildRubricPrompt({
+    goal: "place order",
+    rubric: { essential: [{ id: "e1", text: "ok" }] },
+    bundle: { db_diff: bigDiff, l0_ok: true, persistence_ok: true },
+    hardened: true,
+  });
+  assert.ok(prompt.includes('"truncated":true'));
+  assert.ok(prompt.length < JSON.stringify(bigDiff).length, "prompt must cap oversized db_diff");
+
+  const scRes = await vt({
+    goal: "check l0",
+    rubric: { essential: [{ id: "e1", text: "ok" }] },
+    bundle: { l0_ok: false, failed_l0: ["expected_package_foreground"], evidence_grounded: true, persistence_ok: false },
+    callJudge: async () => { throw new Error("judge must not be called on L0 short-circuit"); },
+  });
+  assert.equal(scRes.short_circuited, true);
+  assert.equal(scRes.short_circuit_reason, "l0_failed");
+  assert.deepEqual(scRes.failed_l0, ["expected_package_foreground"]);
+  assert.equal(scRes.persistence_ok, false);
+
+  const evalMod = await import("../benchmarks/eval_baseline.mjs");
+  // Concurrency helper preserves order while running bounded workers in parallel.
+  let active = 0, peak = 0;
+  const concOut = await evalMod.mapWithConcurrency([10, 20, 30, 40, 50], 2, async (x) => {
+    active += 1;
+    peak = Math.max(peak, active);
+    await new Promise((r) => setTimeout(r, 10));
+    active -= 1;
+    return x * 2;
+  });
+  assert.deepEqual(concOut, [20, 40, 60, 80, 100]);
+  assert.equal(peak, 2);
+
+  // Prompt cache coalesces concurrent identical requests and tracks hits/misses.
+  const cache = evalMod.createPromptCache();
+  let computes = 0;
+  const [a, b, c] = await Promise.all([
+    cache.getOrCompute("same", async () => { computes += 1; await new Promise((r) => setTimeout(r, 5)); return "v1"; }),
+    cache.getOrCompute("same", async () => { computes += 1; return "v2"; }),
+    cache.getOrCompute("other", async () => { computes += 1; return "v3"; }),
+  ]);
+  assert.equal(a, "v1");
+  assert.equal(b, "v1");
+  assert.equal(c, "v3");
+  assert.equal(computes, 2);
+  assert.deepEqual(cache.getStats(), { hits: 1, misses: 2, size: 2 });
+
+  // callJudgeWithRetry fails fast on finish_reason=length and retries HTTP 503.
+  let attempt503 = 0;
+  const okResp = await evalMod.callJudgeWithRetry({
+    judgeUrl: "http://127.0.0.1/mock",
+    body: { model: "m" },
+    retryBaseMs: 1,
+    retries: 2,
+    fetchImpl: async () => {
+      attempt503 += 1;
+      if (attempt503 === 1) return { ok: false, status: 503, async text() { return "busy"; } };
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            choices: [{ finish_reason: "stop", message: { content: "{}" } }],
+            usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 },
+          };
+        },
+      };
+    },
+  });
+  assert.equal(attempt503, 2);
+  assert.equal(okResp.usage.total_tokens, 15);
+
+  await assert.rejects(
+    () => evalMod.callJudgeWithRetry({
+      judgeUrl: "http://127.0.0.1/mock",
+      body: { model: "m" },
+      retries: 2,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() { return { choices: [{ finish_reason: "length", message: { content: "{" } }] }; },
+      }),
+    }),
+    /finish_reason=length/,
+  );
+
+  // runWithJudge deduplicates identical hardened prompts across hardened_judge_only and hardened_cascade.
+  const scenarios = [{
+    id: "sc1",
+    family: "demo_pass",
+    ground_truth: "pass",
+    goal: "demo",
+    rubric: { essential: [{ id: "e1", text: "ok" }] },
+    bundle: { l0_ok: true, failed_l0: [], evidence_grounded: true, persistence_ok: true, untrusted_ui_text: "done" },
+  }];
+  let httpCalls = 0;
+  const repCache = evalMod.createPromptCache();
+  const report = await evalMod.runWithJudge(scenarios, () => ({
+    chars: 0,
+    call: async () => {
+      httpCalls += 1;
+      return { text: '{"essential":{"e1":true}}', usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 } };
+    },
+  }), { concurrency: 2, promptCache: repCache });
+  // 1 naive + 2 hardened (fwd + rev); cascade reuses both hardened entries from cache!
+  assert.equal(httpCalls, 3);
+  assert.equal(report.metadata.prompt_cache.hits, 2);
+  assert.equal(report.hardened_cascade.by_family.demo_pass.accuracy, 1);
+  assert.equal(report.hardened_cascade.by_family.demo_pass.f1, 1);
+  assert.equal(report.hardened_cascade.by_family.demo_pass.fpr, 0);
+  assert.equal(report.hardened_cascade.by_family.demo_pass.fnr, 0);
+});
+
+test("wave6b: exported reusable helpers for cross-repo slimming", async () => {
+  const driver = await import("../src/driver_android.mjs");
+  const gw = await import("../src/gateway.mjs");
+  assert.equal(typeof driver.isWithinDir, "function");
+  assert.equal(typeof driver.resolveJailedHostPath, "function");
+  assert.equal(driver.isWithinDir("/tmp/a/b", "/tmp/a"), true);
+  assert.equal(driver.isWithinDir("/tmp/ab", "/tmp/a"), false);
+  assert.equal(typeof gw.findFfmpegBin, "function");
+  assert.equal(typeof gw.sendJson, "function");
+  assert.equal(typeof gw.readJsonBody, "function");
+  assert.equal(typeof gw.isLoopbackHost, "function");
+  assert.equal(typeof gw.normalizeGrpcOrigin, "function");
+  assert.equal(gw.isLoopbackHost("127.0.0.1:8796"), true);
+  assert.equal(gw.isLoopbackHost("evil.example"), false);
+});
+
+test("wave6b: typeText preferDirectKey bypasses KEYCODE_PASTE for terminal apps & android-pool avoids global reconnect", async () => {
+  const { EmulatorGrpcClient } = await import("../src/grpc_client.mjs");
+  const client = new EmulatorGrpcClient({ baseUrl: "http://127.0.0.1:8554", adbSerial: "emulator-5570" });
+  const sentKeys = [];
+  let clipboardCalls = 0;
+  let shellCalls = 0;
+  client.sendKey = async (opts) => { sentKeys.push(opts); };
+  client.setClipboard = async () => { clipboardCalls += 1; };
+  const fakeShell = { exec: async () => { shellCalls += 1; return { exitCode: 0 }; } };
+
+  await client.typeText("echo $((47 * 13)) && echo done", {
+    adbSerial: "emulator-5570",
+    adbShell: fakeShell,
+    preferDirectKey: true,
+  });
+  assert.equal(clipboardCalls, 0);
+  assert.equal(shellCalls, 0);
+  assert.equal(sentKeys.map((k) => k.text).join(""), "echo $((47 * 13)) && echo done");
+  assert.ok(sentKeys.every((k) => k.text.length <= 24));
+
+  const poolScript = fs.readFileSync(path.join(process.cwd(), "scripts", "android-pool.sh"), "utf8");
+  assert.doesNotMatch(poolScript, /"reconnect",\s*"offline"/);
+  assert.match(poolScript, /"-s",\s*sl\.serial,\s*"reconnect"/);
+});

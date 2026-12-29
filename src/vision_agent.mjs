@@ -178,14 +178,13 @@ export function createKvCacheFetch(baseFetch, { cacheState, maxTurns = DEFAULT_K
     const sysContent = parsed.messages[0].content;
     const needsRollover = cacheState.systemContent !== null
       && (sysContent !== cacheState.systemContent || cacheState.history.length >= maxTurns * 2);
-    const rolledOver = needsRollover && cacheState.history.length >= maxTurns * 2;
     const activeHistory = needsRollover ? [] : cacheState.history;
     const activeWindowStep = needsRollover ? 0 : cacheState.windowStep;
     const activeSessionId = needsRollover
       ? (cacheState.pendingSessionId || (cacheState.pendingSessionId = crypto.randomUUID()))
       : cacheState.sessionId;
     let nextUserMsg = parsed.messages[1];
-    if (rolledOver && typeof opts?.[KV_CARRYOVER_SYM] === "string" && opts[KV_CARRYOVER_SYM]) {
+    if (needsRollover && typeof opts?.[KV_CARRYOVER_SYM] === "string" && opts[KV_CARRYOVER_SYM]) {
       nextUserMsg = prependUserNote(nextUserMsg, opts[KV_CARRYOVER_SYM]);
     }
     parsed.messages = [
@@ -694,7 +693,14 @@ async function listThirdPartyPackages({ adbBin, adbSerial, execAdb, adbShell = n
   }
 }
 
-async function executeAction(act, { grpc, adbBin, adbSerial, execAdb, adbShell = null }) {
+const TERMINAL_APP_PACKAGES = new Set([
+  "com.termux",
+  "jackpal.androidterm",
+  "com.sonelli.juicessh",
+  "com.server.auditor.ssh.client",
+]);
+
+async function executeAction(act, { grpc, adbBin, adbSerial, execAdb, adbShell = null, preferDirectKey = false }) {
   if (act.action === "tap") return grpc.tap(act.x, act.y);
   if (act.action === "long_press") {
     if (typeof grpc.longPress === "function") return grpc.longPress(act.x, act.y, act.ms);
@@ -716,7 +722,7 @@ async function executeAction(act, { grpc, adbBin, adbSerial, execAdb, adbShell =
   if (act.action === "type") {
     let clipboardPreloaded = false;
     if (act.focus_target && typeof grpc.tap === "function") {
-      if (!act.replace && act.text && typeof grpc.setClipboard === "function") {
+      if (!preferDirectKey && !act.replace && act.text && typeof grpc.setClipboard === "function") {
         [, clipboardPreloaded] = await Promise.all([
           grpc.tap(act.x, act.y),
           grpc.setClipboard(act.text).then(() => true).catch(() => false),
@@ -727,7 +733,7 @@ async function executeAction(act, { grpc, adbBin, adbSerial, execAdb, adbShell =
       await sleep(140);
     }
     if (act.replace) await clearFocusedText({ adbBin, serial: adbSerial, execAdb, adbShell, knownLength: act.matched_text_len });
-    await grpc.typeText(act.text, { adbSerial, adbShell, clipboardPreloaded });
+    await grpc.typeText(act.text, { adbSerial, adbShell, clipboardPreloaded, preferDirectKey });
     if (act.submit && typeof grpc.sendKey === "function") await grpc.sendKey({ key: "Enter" });
     return;
   }
@@ -822,7 +828,15 @@ export async function waitForUiSettle({
   const finish = () => {
     if (!lastValid?.buf?.length) return { settledPng: null, decoded: null };
     if (lastValid.isRgb) {
-      return { settledPng: encodePng(lastValid.decoded), decoded: lastValid.decoded };
+      const decoded = lastValid.decoded;
+      let lazyPng = null;
+      return {
+        decoded,
+        get settledPng() {
+          if (!lazyPng) lazyPng = encodePng(decoded);
+          return lazyPng;
+        },
+      };
     }
     if (lastValid.buf.length >= 8 && lastValid.buf.subarray(0, 8).equals(PNG_MAGIC)) {
       return { settledPng: lastValid.buf, decoded: lastValid.decoded };
@@ -1028,7 +1042,7 @@ export async function runVisionTask({
   const taskT0 = Date.now();
   let totalCaptureMs = 0, totalVlmMs = 0, totalExecMs = 0, totalSettleMs = 0;
   let totalPromptTokens = 0, totalCachedTokens = 0, totalCompletionTokens = 0, callWarmPromptTokens = 0, callWarmCachedTokens = 0;
-  let status = "max_steps", summary = maxStepsSummary, needsHumanReason = "", lastPng = Buffer.alloc(0);
+  let status = "max_steps", summary = maxStepsSummary, needsHumanReason = "", lastPng = Buffer.alloc(0), lastDecoded = null;
   let hierarchyEnabled = hybrid;
   let effectivePerception = hybrid ? "hybrid" : "vision";
   const effectiveMaxParseRetries = Number.isInteger(maxParseRetries)
@@ -1201,7 +1215,12 @@ export async function runVisionTask({
     const xml = typeof hierarchy === "string" ? hierarchy : (hierarchy?.xml || "");
     const captureMs = Date.now() - t0;
     totalCaptureMs += captureMs;
-    lastPng = png;
+    const ensurePng = () => {
+      if (!png?.length && decodedPng) png = encodePng(decodedPng);
+      return png || Buffer.alloc(0);
+    };
+    lastPng = png?.length ? png : null;
+    lastDecoded = decodedPng || null;
 
     // R3: Hash interior pixels (excluding top 8% status bar) and detect oscillation / repeated actions.
     const curHash = interiorFrameDigest(decodedPng || png);
@@ -1282,9 +1301,10 @@ export async function runVisionTask({
 
     const useGrid = Boolean(coordinateGrid) && (!hierarchyEnabled || elements.length === 0);
     const useSom = Boolean(coordinateGrid) && hierarchyEnabled && elements.length > 0;
-    const vlmPng = useGrid
+    let vlmPng = useGrid
       ? annotateVisionScreenshot(png, { lastTap, decoded: decodedPng })
-      : (useSom ? annotateSomScreenshot(png, { elements, lastTap: staleFrameCount >= 1 ? lastTap : null, decoded: decodedPng }) : png);
+      : (useSom ? annotateSomScreenshot(png, { elements, lastTap: staleFrameCount >= 1 ? lastTap : null, decoded: decodedPng }) : null);
+    if (!vlmPng?.length) vlmPng = ensurePng();
     const tapHint = (useGrid || useSom) && lastTap && staleFrameCount >= 1
       ? `Note: The red crosshair marks your last tap at (${lastTap.x},${lastTap.y}); ${useGrid ? "if it missed the target, read the exact target x,y from the cyan 100px grid." : "if it missed the target, choose a different element_id or explicit coordinates."}`
       : "";
@@ -1361,7 +1381,7 @@ export async function runVisionTask({
       x2: clampCoord(Math.round(rawAct.x2 * scaleX), width),
       y2: clampCoord(Math.round(rawAct.y2 * scaleY), height),
     };
-    appendArchiveRecord(archiveDir, png, {
+    appendArchiveRecord(archiveDir, archiveDir ? ensurePng() : null, {
       goal: cleanGoal, step: stepNum, max_steps: limit, model: vlmModel,
       perception: effectivePerception, node_count: elements.length,
       system_prompt: systemPrompt, user_text: userText, raw_vlm_reply: vlmResp.text,
@@ -1398,7 +1418,8 @@ export async function runVisionTask({
     if (recentActionTargets.length > 6) recentActionTargets.shift();
     try {
       const execAct = act.action === "wait" && consecutiveWaits >= 3 ? { ...act, ms: Math.min(act.ms, 250) } : act;
-      await executeAction(execAct, { grpc, adbBin, adbSerial: effectiveSerial, execAdb, adbShell });
+      const preferDirectKey = Array.isArray(elements) && elements.some((e) => TERMINAL_APP_PACKAGES.has(e?.package));
+      await executeAction(execAct, { grpc, adbBin, adbSerial: effectiveSerial, execAdb, adbShell, preferDirectKey });
       consecutiveActionErrors = 0;
       lastStepFeedback = "";
       if (act.action === "open_app") lastFailedOpenPkg = "";
@@ -1429,8 +1450,11 @@ export async function runVisionTask({
           settleMs,
           isLaunch, adbBin, adbSerial: effectiveSerial, execAdb, adbShell, kvm: resolvedKvm,
         });
-        if (settled?.settledPng?.length) {
-          carryFrame = { png: settled.settledPng, decoded: settled.decoded || null };
+        if (settled?.decoded) {
+          const hasEagerPng = Object.getOwnPropertyDescriptor(settled, "settledPng")?.value?.length > 0;
+          carryFrame = { png: hasEagerPng ? settled.settledPng : null, decoded: settled.decoded };
+        } else if (settled?.settledPng?.length) {
+          carryFrame = { png: settled.settledPng, decoded: null };
         }
       }
     }
@@ -1449,12 +1473,14 @@ export async function runVisionTask({
     await resolvedDumper.stop();
   }
 
-  let finalPng = lastPng;
+  let finalPng = lastPng?.length ? lastPng : null;
   const skipFinalCapture = (status === "done" || status === "need_human")
-    && vlmWidth === width && vlmHeight === height && lastPng.length > 0;
+    && vlmWidth === width && vlmHeight === height && Boolean(finalPng || lastDecoded);
   if (!skipFinalCapture) {
     try { finalPng = await grpc.getScreenshot({ width, height }); } catch {}
   }
+  if (!finalPng?.length && lastDecoded) finalPng = encodePng(lastDecoded);
+  if (!finalPng) finalPng = Buffer.alloc(0);
   return {
     ok: true, status, summary, needs_human_reason: needsHumanReason, steps, model: vlmModel,
     perception: hybrid ? "hybrid" : "vision",

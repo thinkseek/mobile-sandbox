@@ -121,6 +121,121 @@ export function normalizeRlAction(raw = {}, { width = 540, height = 960, element
   };
 }
 
+function wantsBinaryFrame(opts = {}) {
+  return opts?.binaryFrame === true
+    || opts?.binary_frame === true
+    || opts?.binary === true
+    || String(opts?.obsEncoding ?? opts?.obs_encoding ?? "").trim().toLowerCase() === "binary";
+}
+
+function createDefaultEpisodeFields(slot) {
+  return {
+    episodeId: "",
+    step: 0,
+    done: false,
+    maxSteps: 50,
+    maxStaleSteps: 0,
+    staleSteps: 0,
+    obsMode: "hybrid",
+    width: slot.width,
+    height: slot.height,
+    task: "",
+    verifyCfg: null,
+    subgoals: [],
+    completedSubgoals: new Set(),
+    detectCrashes: false,
+    lastFrameHash: "",
+    lastElements: [],
+    lastUiXml: "",
+    lastUiXmlFromFallback: false,
+    trajectory: [],
+    rewardConfig: { stepPenalty: -0.01, stalePenalty: -0.05, crashPenalty: -1.0, terminalReward: 1.0, subgoalScale: 0.25 },
+  };
+}
+
+/**
+ * Encodes a single RL step/reset/observe response or batch response into zero-base64 binary framing:
+ *   [4-byte uint32BE metaLen][UTF-8 JSON metadata with frameByteOffset & frameByteLength][raw Buffers]
+ */
+export function encodeBinaryRlPayload(payload) {
+  const frameChunks = [];
+  let offset = 0;
+
+  const stripObsFrame = (obs) => {
+    if (!obs || typeof obs !== "object") return obs;
+    const rawBuf = Buffer.isBuffer(obs.frameBuffer) && obs.frameBuffer.length > 0
+      ? obs.frameBuffer
+      : (typeof obs.frame_b64 === "string" && obs.frame_b64.length > 0 ? Buffer.from(obs.frame_b64, "base64") : null);
+    const { frameBuffer: _fb, frame_b64: _b64, frameBase64: _b64c, ...rest } = obs;
+    if (rawBuf && rawBuf.length > 0) {
+      const byteOffset = offset;
+      const byteLength = rawBuf.length;
+      frameChunks.push(rawBuf);
+      offset += byteLength;
+      return { ...rest, frameByteOffset: byteOffset, frameByteLength: byteLength };
+    }
+    return { ...rest, frameByteOffset: 0, frameByteLength: 0 };
+  };
+
+  let meta;
+  if (payload && Array.isArray(payload.results)) {
+    meta = {
+      ...payload,
+      results: payload.results.map((item) => (
+        item && typeof item === "object" && item.obs
+          ? { ...item, obs: stripObsFrame(item.obs) }
+          : item
+      )),
+    };
+  } else if (payload && typeof payload === "object" && payload.obs) {
+    meta = { ...payload, obs: stripObsFrame(payload.obs) };
+  } else {
+    meta = payload ?? {};
+  }
+
+  const metaBuf = Buffer.from(JSON.stringify(meta), "utf8");
+  const lenBuf = Buffer.allocUnsafe(4);
+  lenBuf.writeUInt32BE(metaBuf.length, 0);
+  return Buffer.concat([lenBuf, metaBuf, ...frameChunks]);
+}
+
+/**
+ * Decodes a zero-base64 binary RL payload produced by `encodeBinaryRlPayload`.
+ * Attaches zero-copy `Buffer.subarray` views on `obs.frameBuffer`.
+ */
+export function decodeBinaryRlPayload(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) {
+    throw new Error("invalid binary RL payload: shorter than 4-byte header");
+  }
+  const metaLen = buf.readUInt32BE(0);
+  const dataStart = 4 + metaLen;
+  if (dataStart > buf.length) {
+    throw new Error("invalid binary RL payload: truncated metadata header");
+  }
+  const meta = JSON.parse(buf.subarray(4, dataStart).toString("utf8"));
+  const dataLen = buf.length - dataStart;
+
+  const attachObsFrame = (obs) => {
+    if (!obs || typeof obs !== "object") return obs;
+    const off = Number(obs.frameByteOffset ?? 0);
+    const len = Number(obs.frameByteLength ?? 0);
+    if (!Number.isInteger(off) || !Number.isInteger(len) || off < 0 || len < 0 || off + len > dataLen) {
+      throw new Error(`invalid binary RL frame slice: offset=${off} length=${len} available=${dataLen}`);
+    }
+    obs.frameBuffer = len > 0 ? buf.subarray(dataStart + off, dataStart + off + len) : Buffer.alloc(0);
+    return obs;
+  };
+
+  if (meta && Array.isArray(meta.results)) {
+    for (const item of meta.results) {
+      if (item && typeof item === "object" && item.obs) attachObsFrame(item.obs);
+    }
+  } else if (meta && typeof meta === "object" && meta.obs) {
+    attachObsFrame(meta.obs);
+  }
+  return meta;
+}
+
 function summarizeLatencies(samples = []) {
   if (!samples.length) return { count: 0, mean_ms: 0, p50_ms: 0, p95_ms: 0 };
   const sorted = [...samples].sort((a, b) => a - b);
@@ -170,29 +285,10 @@ export class RlEnvironmentManager {
     let st = this.states.get(slot.id);
     if (!st) {
       st = {
-        episodeId: "",
-        step: 0,
-        done: false,
+        ...createDefaultEpisodeFields(slot),
         opChain: Promise.resolve(),
         ownedUiDaemon: null,
         pendingDaemonStop: null,
-        maxSteps: 50,
-        maxStaleSteps: 0,
-        staleSteps: 0,
-        obsMode: "hybrid",
-        width: slot.width,
-        height: slot.height,
-        task: "",
-        verifyCfg: null,
-        subgoals: [],
-        completedSubgoals: new Set(),
-        detectCrashes: false,
-        lastFrameHash: "",
-        lastElements: [],
-        lastUiXml: "",
-        lastUiXmlFromFallback: false,
-        trajectory: [],
-        rewardConfig: { stepPenalty: -0.01, stalePenalty: -0.05, crashPenalty: -1.0, terminalReward: 1.0, subgoalScale: 0.25 },
         totalResets: 0,
         totalSteps: 0,
         totalCrashes: 0,
@@ -219,36 +315,14 @@ export class RlEnvironmentManager {
         if (st.pendingDaemonStop === stopP) st.pendingDaemonStop = null;
       });
     }
-    Object.assign(st, {
-      episodeId: "",
-      step: 0,
-      done: false,
-      maxSteps: 50,
-      maxStaleSteps: 0,
-      staleSteps: 0,
-      obsMode: "hybrid",
-      width: slot.width,
-      height: slot.height,
-      task: "",
-      verifyCfg: null,
-      subgoals: [],
-      completedSubgoals: new Set(),
-      detectCrashes: false,
-      lastFrameHash: "",
-      lastElements: [],
-      lastUiXml: "",
-      lastUiXmlFromFallback: false,
-      trajectory: [],
-      rewardConfig: { stepPenalty: -0.01, stalePenalty: -0.05, crashPenalty: -1.0, terminalReward: 1.0, subgoalScale: 0.25 },
-      ...(resetStats ? {
-        totalResets: 0,
-        totalSteps: 0,
-        totalCrashes: 0,
-        resetMsSamples: [],
-        stepMsSamples: [],
-        obsMsSamples: [],
-      } : {}),
-    });
+    Object.assign(st, createDefaultEpisodeFields(slot), resetStats ? {
+      totalResets: 0,
+      totalSteps: 0,
+      totalCrashes: 0,
+      resetMsSamples: [],
+      stepMsSamples: [],
+      obsMsSamples: [],
+    } : {});
     return st.pendingDaemonStop || Promise.resolve();
   }
 
@@ -259,7 +333,7 @@ export class RlEnvironmentManager {
     return next;
   }
 
-  async _captureObs(slot, st, { obsMode = st.obsMode, width = st.width, height = st.height, includeActivity = true, includeFrame = true } = {}) {
+  async _captureObs(slot, st, { obsMode = st.obsMode, width = st.width, height = st.height, includeActivity = true, includeFrame = true, binaryFrame = false } = {}) {
     const mode = OBS_MODES.has(obsMode) ? obsMode : "hybrid";
     const t0 = Date.now();
     const wantFrame = includeFrame && mode !== "tree";
@@ -341,7 +415,9 @@ export class RlEnvironmentManager {
         width,
         height,
         format: wantFrame ? actualFormat : "none",
-        frame_b64: frameBuf.length ? frameBuf.toString("base64") : "",
+        ...(binaryFrame
+          ? { frameBuffer: frameBuf.length ? frameBuf : Buffer.alloc(0) }
+          : { frame_b64: frameBuf.length ? frameBuf.toString("base64") : "" }),
         frame_bytes: frameBuf.length,
         frame_hash: frameHash,
         elements,
@@ -522,6 +598,7 @@ export class RlEnvironmentManager {
 
     const { obs, frameHash } = await this._captureObs(slot, st, {
       obsMode, width, height, includeActivity: opts.include_activity !== false, includeFrame: opts.include_frame !== false,
+      binaryFrame: wantsBinaryFrame(opts),
     });
     st.lastFrameHash = frameHash;
     st.totalResets += 1;
@@ -564,6 +641,7 @@ export class RlEnvironmentManager {
       height: opts.height ? Math.max(64, Math.min(2160, Math.trunc(Number(opts.height)))) : st.height,
       includeActivity: opts.include_activity !== false,
       includeFrame: opts.include_frame !== false,
+      binaryFrame: wantsBinaryFrame(opts),
     });
     return { ok: true, phone_id: slot.id, episode_id: st.episodeId, step: st.step, obs };
   }
@@ -634,6 +712,7 @@ export class RlEnvironmentManager {
         height: st.height,
         includeActivity,
         includeFrame: opts.include_frame !== false,
+        binaryFrame: wantsBinaryFrame(opts),
       }),
       checkCrash
         ? scanCrashAndAnr({ adbBin: this.adbBin, serial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb, adbShell: slot.adbShell || null }).catch(() => defaultCrash)
@@ -804,16 +883,17 @@ export class RlEnvironmentManager {
     };
   }
 
-  async batch(ops = [], runWithSlot) {
+  async batch(ops = [], runWithSlot, { binaryFrame = false } = {}) {
     if (!Array.isArray(ops) || !ops.length) {
       throw Object.assign(new Error("ops must be a non-empty array"), { status: 400, code: "invalid_batch" });
     }
     const t0 = Date.now();
     const settled = await Promise.allSettled(ops.map((item) => runWithSlot(item, (slot) => {
       const op = String(item?.op || "step").toLowerCase();
-      if (op === "reset") return this.reset(slot, item);
-      if (op === "observe") return this.observe(slot, item);
-      return this.step(slot, item);
+      const opOpts = binaryFrame ? { ...item, binaryFrame: true } : item;
+      if (op === "reset") return this.reset(slot, opOpts);
+      if (op === "observe") return this.observe(slot, opOpts);
+      return this.step(slot, opOpts);
     })));
     const wallMs = Date.now() - t0;
     const results = settled.map((r, i) => r.status === "fulfilled"
