@@ -239,10 +239,19 @@ export class FrameBroadcaster {
               frames = 0; winStart = now;
             }
           }
-        } catch {}
+        } catch (err) {
+          if (this.useRgbaJpeg && /status 9|not posted|unsupported|invalid/i.test(String(err?.message || ""))) {
+            this.useRgbaJpeg = false;
+            this.encoder?.close?.();
+            this.encoder = null;
+            this.clearCache();
+            backoffMs = 0;
+            continue;
+          }
+        }
         if (this.clients.size === 0 || ctrl.signal.aborted) break;
-        await sleep(backoffMs);
-        backoffMs = Math.min(2000, backoffMs * 2);
+        if (backoffMs > 0) await sleep(backoffMs);
+        backoffMs = backoffMs > 0 ? Math.min(2000, backoffMs * 2) : 250;
       }
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
@@ -460,8 +469,8 @@ export function createSandboxGateway({
       id: cfg.id, avd: cfg.avd || cfg.id, width, height, adbSerial: cfg.adbSerial || "",
       grpcClient: client, uiDaemon, adbShell, execAdb,
       broadcaster: new FrameBroadcaster({ grpc: client, width, height }),
-      lastPngFrame: null, lastPngAt: 0, lastActivityAt: Date.now(), autoPaused: false, knownRunning: false, panelSynced: false, lastResumeMs: 0,
-      agentRunning: false, inFlightWrites: 0, activeWriteOwner: null, exclusiveOwner: null, exclusiveExpiresAt: 0, leaseTimer: null, clearOnDrain: false, clipboardDirty: false,
+      lastPngFrame: null, lastPngAt: 0, lastActivityAt: Date.now(), autoPaused: false, knownRunning: false, panelSynced: false,
+      agentRunning: false, inFlightWrites: 0, exclusiveOwner: null, exclusiveExpiresAt: 0, leaseTimer: null, clearOnDrain: false, clipboardDirty: false,
       lastTask: null, vmState: MobileSandboxVmState.Paused, vmEpoch: 0, frameEpoch: 0, leaseEpoch: 0,
       invalidateFrameCache() {
         slot.frameEpoch += 1;
@@ -504,9 +513,7 @@ export function createSandboxGateway({
             throw Object.assign(new Error("emulator is faulted; recover before waking"), { status: 503, code: "vm_faulted" });
           }
           if (vm.state !== "RUNNING") {
-            const t0 = Date.now();
             await client.setVmState("RUNNING");
-            slot.lastResumeMs = Date.now() - t0;
           }
           slot.autoPaused = false;
           slot.knownRunning = true;
@@ -627,7 +634,6 @@ export function createSandboxGateway({
   const releaseWriteGuard = (slot, { clearClipboard = true } = {}) => {
     slot.inFlightWrites = Math.max(0, slot.inFlightWrites - 1);
     if (slot.inFlightWrites === 0) {
-      slot.activeWriteOwner = null;
       if (!slot.agentRunning && slot.clearOnDrain) {
         slot.clearOnDrain = false;
         clearSlotTenantState(slot, { clearClipboard });
@@ -985,7 +991,6 @@ export function createSandboxGateway({
             throw Object.assign(new Error("slot_busy"), { status: 409, code: "slot_busy" });
           }
           target.inFlightWrites += 1;
-          target.activeWriteOwner = owner || null;
           try { return await fn(target); } finally {
             releaseWriteGuard(target);
           }
@@ -1036,7 +1041,6 @@ export function createSandboxGateway({
           return sendJson(res, 409, { ok: false, error: "slot_busy", phone_id: slot.id, in_flight_writes: slot.inFlightWrites });
         }
         slot.inFlightWrites += 1;
-        slot.activeWriteOwner = reqOwner || null;
         try {
           const out = await fn();
           if (invalidateFrame) slot.invalidateFrameCache();
@@ -1380,7 +1384,6 @@ export function createSandboxGateway({
         if (start.status === MobileSandboxVmTransitionStatus.Rejected) return sendJson(res, 503, { ok: false, error: "vm_faulted" });
         slot.agentRunning = true;
         slot.inFlightWrites += 1;
-        slot.activeWriteOwner = reqOwner || null;
         try {
           await slot.ensureAwake();
           let beforeSms = null;

@@ -425,11 +425,11 @@ export class EmulatorGrpcClient {
     });
   }
 
-  async unary(methodPath, payloadBuf = Buffer.alloc(0), timeoutMs = 8000, { resetOnError = true } = {}) {
+  async unary(methodPath, payloadBuf = Buffer.alloc(0), timeoutMs = 8000, { resetOnError = true, retryable = true } = {}) {
     try { return await this._unaryOnce(methodPath, payloadBuf, timeoutMs); } catch (err) {
-      const retryable = /HTTP2|ECONNRESET|EPIPE|GOAWAY|SESSION/i.test(`${err?.code || ""} ${err?.message || ""}`);
-      if (resetOnError || retryable) this._resetSession();
-      if (!retryable) throw err;
+      const transient = /HTTP2|ECONNRESET|EPIPE|GOAWAY|SESSION/i.test(`${err?.code || ""} ${err?.message || ""}`);
+      if (resetOnError || transient) this._resetSession();
+      if (!retryable || !transient) throw err;
       return this._unaryOnce(methodPath, payloadBuf, timeoutMs);
     }
   }
@@ -483,7 +483,7 @@ export class EmulatorGrpcClient {
       identifier: Math.max(0, Math.min(9, Math.trunc(Number(t.identifier) || 0))),
       pressure: Math.max(0, Math.min(1024, Math.trunc(Number(t.pressure) || 0))),
     }));
-    await this.unary(`${EC}/sendTouch`, encodeTouchEvent(clamped, display), 5000);
+    await this.unary(`${EC}/sendTouch`, encodeTouchEvent(clamped, display), 5000, { retryable: false });
   }
 
   touchDown(x, y, id = 0) { return this.sendTouch([{ x, y, identifier: id, pressure: 512 }]); }
@@ -560,8 +560,8 @@ export class EmulatorGrpcClient {
     await this.touchUp(x2, y2);
   }
 
-  async sendKey(opts = {}) { await this.unary(`${EC}/sendKey`, encodeKeyboardEvent(opts), 5000); }
-  async setClipboard(text) { await this.unary(`${EC}/setClipboard`, encodeFieldString(1, String(text ?? "")), 5000); }
+  async sendKey(opts = {}) { await this.unary(`${EC}/sendKey`, encodeKeyboardEvent(opts), 5000, { retryable: false }); }
+  async setClipboard(text) { await this.unary(`${EC}/setClipboard`, encodeFieldString(1, String(text ?? "")), 5000, { retryable: false }); }
   async getClipboard() {
     const f = parseProtoFields(await this.unary(`${EC}/getClipboard`, Buffer.alloc(0), 5000)).find((x) => x.field === 1 && x.wireType === 2);
     return f ? f.value.toString("utf8") : "";
@@ -624,13 +624,13 @@ export class EmulatorGrpcClient {
 
   async setVmState(state) {
     const code = typeof state === "number" ? state : /^paus/i.test(String(state)) ? 3 : 1;
-    await this.unary(`${EC}/setVmState`, encodeFieldVarint(1, code, true), 6000);
+    await this.unary(`${EC}/setVmState`, encodeFieldVarint(1, code, true), 6000, { retryable: false });
     return { code, state: VM_STATE_NAMES[code] || "UNKNOWN" };
   }
 
-  async saveSnapshot(name) { return decodeSnapshotPackage(await this.unary(`${SS}/SaveSnapshot`, encodeFieldString(1, name), 25000)); }
-  async loadSnapshot(name) { return decodeSnapshotPackage(await this.unary(`${SS}/LoadSnapshot`, encodeFieldString(1, name), 25000)); }
-  async deleteSnapshot(name) { return decodeSnapshotPackage(await this.unary(`${SS}/DeleteSnapshot`, encodeFieldString(1, name), 15000)); }
+  async saveSnapshot(name) { return decodeSnapshotPackage(await this.unary(`${SS}/SaveSnapshot`, encodeFieldString(1, name), 25000, { retryable: false })); }
+  async loadSnapshot(name) { return decodeSnapshotPackage(await this.unary(`${SS}/LoadSnapshot`, encodeFieldString(1, name), 25000, { retryable: false })); }
+  async deleteSnapshot(name) { return decodeSnapshotPackage(await this.unary(`${SS}/DeleteSnapshot`, encodeFieldString(1, name), 15000, { retryable: false })); }
   async listSnapshots() { return decodeSnapshotList(await this.unary(`${SS}/ListSnapshots`, encodeFieldVarint(1, 0), 8000)); }
 
   async getStatus(timeoutMs = 5000, opts = {}) {
@@ -684,7 +684,7 @@ export class EmulatorGrpcClient {
   async sendFingerprint({ touchId = 1, isTouching = true } = {}) {
     const tid = Math.max(1, Math.trunc(Number(touchId) || 1));
     const payload = Buffer.concat([encodeFieldBool(1, isTouching), encodeFieldVarint(2, tid)]);
-    await this.unary(`${EC}/sendFingerprint`, payload, 4000);
+    await this.unary(`${EC}/sendFingerprint`, payload, 4000, { retryable: false });
     return { ok: true, touch_id: tid, is_touching: Boolean(isTouching) };
   }
 
@@ -699,12 +699,12 @@ export class EmulatorGrpcClient {
     const op = resolveEnum(PHONE_OPS, operation, -1);
     if (op < 0 || op > 6) throw new Error(`invalid phone operation: ${operation}`);
     const payload = Buffer.concat([encodeFieldVarint(1, op, true), encodeFieldString(2, String(number || ""))]);
-    return decodePhoneResponse(await this.unary(`${EC}/sendPhone`, payload, 5000));
+    return decodePhoneResponse(await this.unary(`${EC}/sendPhone`, payload, 5000, { retryable: false }));
   }
 
   async sendSmsGrpc({ srcAddress, text } = {}) {
     const payload = Buffer.concat([encodeFieldString(1, String(srcAddress || "")), encodeFieldString(2, String(text || ""))]);
-    return decodePhoneResponse(await this.unary(`${EC}/sendSms`, payload, 5000));
+    return decodePhoneResponse(await this.unary(`${EC}/sendSms`, payload, 5000, { retryable: false }));
   }
 
   async setSensor(target, values = []) {
