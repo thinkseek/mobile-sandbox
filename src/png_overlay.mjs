@@ -20,29 +20,13 @@ const DIGITS_5X7 = {
   "9": [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
 };
 
-const CRC_TABLE = (() => {
-  const t = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    t[n] = c >>> 0;
-  }
-  return t;
-})();
-
-function crc32(buf) {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-
 function makeChunk(type, data) {
   const tBuf = Buffer.from(type, "ascii");
   const len = Buffer.allocUnsafe(4);
   len.writeUInt32BE(data.length, 0);
   const crcInput = Buffer.concat([tBuf, data]);
   const crc = Buffer.allocUnsafe(4);
-  crc.writeUInt32BE(crc32(crcInput), 0);
+  crc.writeUInt32BE(zlib.crc32(crcInput) >>> 0, 0);
   return Buffer.concat([len, crcInput, crc]);
 }
 
@@ -162,7 +146,7 @@ export function decodePngRgb(buf) {
   return { width, height, colorType, bpp, stride, pixels };
 }
 
-function encodePng({ width, height, colorType, stride, pixels }) {
+export function encodePng({ width, height, colorType, stride, pixels }) {
   const ihdr = Buffer.allocUnsafe(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
@@ -254,12 +238,72 @@ export function isBlankTransitionFrame(pngOrDecoded) {
   }
 }
 
+function cloneDecodedOrDecode(pngBuf, decoded) {
+  return isValidDecodedPng(decoded)
+    ? { ...decoded, pixels: Buffer.from(decoded.pixels.subarray(0, decoded.stride * decoded.height)) }
+    : decodePngRgb(pngBuf);
+}
+
+function drawLastTapCrosshair(img, lastTap) {
+  if (!lastTap || !Number.isFinite(Number(lastTap.x)) || !Number.isFinite(Number(lastTap.y))) return;
+  const tx = Math.max(0, Math.min(img.width - 1, Math.round(Number(lastTap.x))));
+  const ty = Math.max(0, Math.min(img.height - 1, Math.round(Number(lastTap.y))));
+  for (let d = -18; d <= 18; d++) {
+    for (const o of [-1, 0, 1]) {
+      blendPixel(img, tx + d, ty + o, 255, o === 0 ? 32 : 255, o === 0 ? 48 : 255, o === 0 ? 0.95 : 0.75);
+      blendPixel(img, tx + o, ty + d, 255, o === 0 ? 32 : 255, o === 0 ? 48 : 255, o === 0 ? 0.95 : 0.75);
+    }
+  }
+  for (let dy = -12; dy <= 12; dy++) {
+    for (let dx = -12; dx <= 12; dx++) {
+      const dist = Math.hypot(dx, dy);
+      if (dist >= 9.5 && dist <= 11.8) blendPixel(img, tx + dx, ty + dy, 255, 24, 48, 0.95);
+    }
+  }
+}
+
+export function annotateSomScreenshot(pngBuf, { elements = [], lastTap = null, decoded = null } = {}) {
+  try {
+    const interactive = Array.isArray(elements)
+      ? elements.filter((el) => el && Number.isInteger(el.id) && el.id > 0
+          && (el.clickable || el.editable || el.checkable || el.long_clickable || el.role === "button" || el.role === "input" || el.role === "scroll"))
+      : [];
+    const hasTap = Boolean(lastTap && Number.isFinite(Number(lastTap.x)) && Number.isFinite(Number(lastTap.y)));
+    if (!interactive.length && !hasTap) return pngBuf;
+    const img = cloneDecodedOrDecode(pngBuf, decoded);
+    if (!img) return pngBuf;
+    const scale = img.width >= 720 ? 2 : 1;
+    for (const el of interactive) {
+      const b = Array.isArray(el.bounds) && el.bounds.length === 4 ? el.bounds : null;
+      const bx = b ? b[0] : (Number(el.cx) || 0);
+      const by = b ? b[1] : (Number(el.cy) || 0);
+      if (b) {
+        const x1 = Math.max(0, Math.min(img.width - 1, Math.round(b[0])));
+        const y1 = Math.max(0, Math.min(img.height - 1, Math.round(b[1])));
+        const x2 = Math.max(0, Math.min(img.width - 1, Math.round(b[2])));
+        const y2 = Math.max(0, Math.min(img.height - 1, Math.round(b[3])));
+        for (let x = x1; x <= x2; x += 2) {
+          blendPixel(img, x, y1, 0, 225, 245, 0.55);
+          blendPixel(img, x, y2, 0, 225, 245, 0.55);
+        }
+        for (let y = y1; y <= y2; y += 2) {
+          blendPixel(img, x1, y, 0, 225, 245, 0.55);
+          blendPixel(img, x2, y, 0, 225, 245, 0.55);
+        }
+      }
+      drawLabel(img, el.id, bx, by, scale);
+    }
+    if (hasTap) drawLastTapCrosshair(img, lastTap);
+    return encodePng(img);
+  } catch {
+    return pngBuf;
+  }
+}
+
 export function annotateVisionScreenshot(pngBuf, { gridStep = 100, lastTap = null, useGrid = true, decoded = null } = {}) {
   if (!useGrid) return pngBuf;
   try {
-    const img = isValidDecodedPng(decoded)
-      ? { ...decoded, pixels: Buffer.from(decoded.pixels.subarray(0, decoded.stride * decoded.height)) }
-      : decodePngRgb(pngBuf);
+    const img = cloneDecodedOrDecode(pngBuf, decoded);
     if (!img) return pngBuf;
     const step = Math.max(50, Math.min(300, Math.trunc(Number(gridStep) || 100)));
     const labelScale = img.width >= 480 ? 2 : 1;
@@ -287,24 +331,7 @@ export function annotateVisionScreenshot(pngBuf, { gridStep = 100, lastTap = nul
     }
 
     // 2. High-contrast red crosshair showing exact pixel where the previous tap landed.
-    if (lastTap && Number.isFinite(Number(lastTap.x)) && Number.isFinite(Number(lastTap.y))) {
-      const tx = Math.max(0, Math.min(img.width - 1, Math.round(Number(lastTap.x))));
-      const ty = Math.max(0, Math.min(img.height - 1, Math.round(Number(lastTap.y))));
-      // White halo + bright red crosshair lines
-      for (let d = -18; d <= 18; d++) {
-        for (const o of [-1, 0, 1]) {
-          blendPixel(img, tx + d, ty + o, o === 0 ? 255 : 255, o === 0 ? 32 : 255, o === 0 ? 48 : 255, o === 0 ? 0.95 : 0.75);
-          blendPixel(img, tx + o, ty + d, o === 0 ? 255 : 255, o === 0 ? 32 : 255, o === 0 ? 48 : 255, o === 0 ? 0.95 : 0.75);
-        }
-      }
-      // Radius-11 target ring
-      for (let dy = -12; dy <= 12; dy++) {
-        for (let dx = -12; dx <= 12; dx++) {
-          const dist = Math.hypot(dx, dy);
-          if (dist >= 9.5 && dist <= 11.8) blendPixel(img, tx + dx, ty + dy, 255, 24, 48, 0.95);
-        }
-      }
-    }
+    drawLastTapCrosshair(img, lastTap);
 
     return encodePng(img);
   } catch {

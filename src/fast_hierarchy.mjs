@@ -7,8 +7,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { forceKillProc, waitForProcClose } from "./adb_shell.mjs";
-import { extractAllUiText } from "./hybrid_perception.mjs";
+import { PersistentAdbProcess, forceKillProc, waitForProcClose } from "./adb_shell.mjs";
+import { runAdb, sleep } from "./grpc_client.mjs";
+import { dumpAndroidHierarchy, dumpAndroidHierarchyDetailed, extractAllUiText } from "./hybrid_perception.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_DAEMON_JAR_PATH = path.resolve(__dirname, "..", "android", "ms-ui-daemon.jar");
@@ -132,7 +133,7 @@ function createStreamReader(stdout) {
   };
 }
 
-export class UiHierarchyDaemon {
+export class UiHierarchyDaemon extends PersistentAdbProcess {
   constructor({
     jarPath = DEFAULT_DAEMON_JAR_PATH,
     spawnImpl = nodeSpawn,
@@ -141,42 +142,31 @@ export class UiHierarchyDaemon {
     startupTimeoutMs = 4_000,
     dumpTimeoutMs = 2_500,
   } = {}) {
+    super({
+      spawnImpl,
+      idleTimeoutMs,
+      stopErrorCode: "daemon_stopped",
+      stopErrorMessage: "ui hierarchy daemon stopped",
+      quitCommand: "QUIT\n",
+      closeGraceMs: 350,
+    });
     this._jarPath = jarPath;
-    this._spawnImpl = spawnImpl;
     this._skipJarSync = Boolean(skipJarSync);
-    this._idleTimeoutMs = Math.max(0, Number(idleTimeoutMs) || 0);
     this._startupTimeoutMs = Math.max(200, Number(startupTimeoutMs) || 4_000);
     this._dumpTimeoutMs = Math.max(200, Number(dumpTimeoutMs) || 2_500);
     this._remoteJar = "";
     this._pushedSerial = "";
-    this._proc = null;
-    this._serial = "";
     this._reader = null;
-    this._idleTimer = null;
-    this._pendingCount = 0;
-    this._generation = 0;
-    this._chain = Promise.resolve();
-    this._stopPromise = Promise.resolve();
-    this._terminating = new WeakMap();
   }
 
-  get serial() { return this._serial; }
-
-  _clearIdleTimer() {
-    if (this._idleTimer) {
-      clearTimeout(this._idleTimer);
-      this._idleTimer = null;
-    }
+  _onDetach(reason) {
+    const reader = this._reader;
+    this._reader = null;
+    if (reader) reader.cancel(reason);
   }
 
-  _armIdleTimer() {
-    this._clearIdleTimer();
-    if (this._idleTimeoutMs <= 0 || !this._proc || this._pendingCount > 0) return;
-    this._idleTimer = setTimeout(() => {
-      if (this._pendingCount > 0) return;
-      this.stop().catch(() => {});
-    }, this._idleTimeoutMs);
-    this._idleTimer.unref?.();
+  _onStop() {
+    this._pushedSerial = "";
   }
 
   _resolveRemoteJar() {
@@ -193,49 +183,16 @@ export class UiHierarchyDaemon {
     throw new Error(`ui hierarchy daemon jar not found: ${this._jarPath}`);
   }
 
-  _terminateProc(proc, reader, reason) {
-    reader?.cancel?.(reason || createStoppedError());
-    if (!proc) return Promise.resolve();
-    const existing = this._terminating.get(proc);
-    if (existing) return existing;
-    const p = (async () => {
-      try {
-        if (proc.stdin && !proc.stdin.destroyed && !proc.stdin.writableEnded && !proc.stdin.writableFinished) {
-          proc.stdin.write("QUIT\n");
-          proc.stdin.end();
-        }
-      } catch {}
-      await waitForProcClose(proc, 350);
-      if (proc.exitCode === null && proc.signalCode === null) {
-        forceKillProc(proc);
-        await waitForProcClose(proc, 250);
-      }
-    })();
-    this._terminating.set(proc, p);
-    return p;
-  }
-
-  _detachActive(reason) {
-    const proc = this._proc;
-    const reader = this._reader;
-    this._proc = null;
-    this._serial = "";
-    this._reader = null;
-    this._clearIdleTimer();
-    if (reader) reader.cancel(reason || createStoppedError());
-    return { proc, reader };
-  }
-
   async _ensureStarted(gen, { adbBin, serial, execAdb, verifySerial = null }) {
     await this._stopPromise;
-    if (gen !== this._generation) throw createStoppedError();
-    if (this._proc && this._serial === serial) return;
-    if (this._proc && this._serial !== serial) {
-      const old = this._detachActive(createStoppedError("ui hierarchy daemon serial changed"));
+    if (gen !== this._generation) throw this._stoppedError();
+    if (this._proc && this._activeSerial === serial) return;
+    if (this._proc && this._activeSerial !== serial) {
+      const old = this._detachActive(this._stoppedError("ui hierarchy daemon serial changed"));
       this._pushedSerial = "";
-      await this._terminateProc(old.proc, null);
+      await this._terminateProc(old.proc);
     }
-    if (gen !== this._generation) throw createStoppedError();
+    if (gen !== this._generation) throw this._stoppedError();
     const remoteJar = this._resolveRemoteJar();
     let targetSerial = serial;
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -248,17 +205,17 @@ export class UiHierarchyDaemon {
           if (err?.code === "adb_serial_unavailable") throw err;
           exists = false;
         }
-        if (gen !== this._generation) throw createStoppedError();
+        if (gen !== this._generation) throw this._stoppedError();
         if (!exists) {
           await execAdb(["push", this._jarPath, remoteJar], { adbBin, serial: targetSerial, timeoutMs: 5000 });
-          if (gen !== this._generation) throw createStoppedError();
+          if (gen !== this._generation) throw this._stoppedError();
         }
         this._pushedSerial = targetSerial;
       }
-      if (gen !== this._generation) throw createStoppedError();
+      if (gen !== this._generation) throw this._stoppedError();
       if (!verifySerial) break;
       const verified = String(await verifySerial() || "").trim();
-      if (gen !== this._generation) throw createStoppedError();
+      if (gen !== this._generation) throw this._stoppedError();
       if (!verified) {
         throw Object.assign(new Error("device adb serial unavailable for requested slot"), { status: 503, code: "adb_serial_unavailable" });
       }
@@ -268,7 +225,7 @@ export class UiHierarchyDaemon {
         throw Object.assign(new Error("device adb serial unavailable for requested slot"), { status: 503, code: "adb_serial_unavailable" });
       }
     }
-    if (gen !== this._generation) throw createStoppedError();
+    if (gen !== this._generation) throw this._stoppedError();
     const cmd = `ANDROID_DATA=/data/local/tmp CLASSPATH=/system/framework/uiautomator.jar:${remoteJar} exec app_process /system/bin MsUiDaemon`;
     const proc = this._spawnImpl(adbBin, ["-s", targetSerial, "shell", "-T", cmd], {
       stdio: ["pipe", "pipe", "pipe"],
@@ -278,7 +235,7 @@ export class UiHierarchyDaemon {
         this._pushedSerial = "";
         const reason = err || new Error("ui hierarchy daemon stdin error");
         this._detachActive(reason);
-        this._terminateProc(proc, null, reason).catch(() => {});
+        this._terminateProc(proc, reason).catch(() => {});
       }
     });
     proc.stderr?.on?.("error", () => {});
@@ -300,13 +257,13 @@ export class UiHierarchyDaemon {
       }
     });
     if (gen !== this._generation) {
-      reader.cancel(createStoppedError());
+      reader.cancel(this._stoppedError());
       forceKillProc(proc);
       await waitForProcClose(proc, 250);
-      throw createStoppedError();
+      throw this._stoppedError();
     }
     this._proc = proc;
-    this._serial = targetSerial;
+    this._activeSerial = targetSerial;
     this._reader = reader;
     let ready = "";
     try {
@@ -319,11 +276,11 @@ export class UiHierarchyDaemon {
       throw err;
     }
     if (gen !== this._generation) {
-      if (this._proc === proc) this._detachActive(createStoppedError());
-      else reader.cancel(createStoppedError());
+      if (this._proc === proc) this._detachActive(this._stoppedError());
+      else reader.cancel(this._stoppedError());
       forceKillProc(proc);
       await waitForProcClose(proc, 250);
-      throw createStoppedError();
+      throw this._stoppedError();
     }
     if (ready !== "READY") {
       const err = new Error(`ui hierarchy daemon unexpected handshake: ${String(ready || "").slice(0, 120)}`);
@@ -338,47 +295,52 @@ export class UiHierarchyDaemon {
   dump({ adbBin, serial, execAdb, verifySerial = null, timeoutMs = this._dumpTimeoutMs } = {}) {
     const cleanSerial = String(serial || "").trim();
     if (!cleanSerial) return Promise.reject(new Error("ui hierarchy daemon requires non-empty serial"));
-    const callGen = this._generation;
-    this._pendingCount += 1;
-    this._clearIdleTimer();
-    const run = async () => {
-      try {
-        const startedAt = Date.now();
-        this._clearIdleTimer();
-        if (callGen !== this._generation) throw createStoppedError();
-        await this._ensureStarted(callGen, { adbBin, serial: cleanSerial, execAdb, verifySerial });
-        if (callGen !== this._generation || !this._proc || !this._reader) throw createStoppedError();
-        if (verifySerial) {
-          const verified = String(await verifySerial() || "").trim();
-          if (callGen !== this._generation) throw createStoppedError();
-          if (!verified) {
-            const old = this._detachActive(createStoppedError("ui hierarchy daemon serial unavailable"));
-            await this._terminateProc(old.proc, null);
-            throw Object.assign(new Error("device adb serial unavailable for requested slot"), { status: 503, code: "adb_serial_unavailable" });
-          }
-          if (verified !== this._serial) {
-            await this._ensureStarted(callGen, { adbBin, serial: verified, execAdb, verifySerial });
-            if (callGen !== this._generation || !this._proc || !this._reader) throw createStoppedError();
-          }
+    return this._enqueue(async (callGen) => {
+      const startedAt = Date.now();
+      this._clearIdleTimer();
+      if (callGen !== this._generation) throw this._stoppedError();
+      await this._ensureStarted(callGen, { adbBin, serial: cleanSerial, execAdb, verifySerial });
+      if (callGen !== this._generation || !this._proc || !this._reader) throw this._stoppedError();
+      if (verifySerial) {
+        const verified = String(await verifySerial() || "").trim();
+        if (callGen !== this._generation) throw this._stoppedError();
+        if (!verified) {
+          const old = this._detachActive(this._stoppedError("ui hierarchy daemon serial unavailable"));
+          await this._terminateProc(old.proc);
+          throw Object.assign(new Error("device adb serial unavailable for requested slot"), { status: 503, code: "adb_serial_unavailable" });
         }
-        const proc = this._proc;
-        const reader = this._reader;
-        const budget = Math.max(200, Number(timeoutMs) || this._dumpTimeoutMs);
-        const deadline = Date.now() + budget;
-        const remainingMs = () => {
-          const r = deadline - Date.now();
-          if (r <= 0) throw new Error(`ui hierarchy daemon timed out after ${budget}ms`);
-          return r;
-        };
-        let hdr = "";
-        let xmlBuf = null;
+        if (verified !== this._activeSerial) {
+          await this._ensureStarted(callGen, { adbBin, serial: verified, execAdb, verifySerial });
+          if (callGen !== this._generation || !this._proc || !this._reader) throw this._stoppedError();
+        }
+      }
+      const proc = this._proc;
+      const reader = this._reader;
+      const budget = Math.max(200, Number(timeoutMs) || this._dumpTimeoutMs);
+      const deadline = Date.now() + budget;
+      const remainingMs = () => {
+        const r = deadline - Date.now();
+        if (r <= 0) throw new Error(`ui hierarchy daemon timed out after ${budget}ms`);
+        return r;
+      };
+      let xmlBuf = null;
+      for (let dumpAttempt = 0; dumpAttempt < 2; dumpAttempt += 1) {
         try {
           if (!proc.stdin || proc.stdin.destroyed || proc.stdin.writableEnded || proc.stdin.writableFinished) {
             throw new Error("ui hierarchy daemon stdin closed");
           }
           proc.stdin.write("DUMP\n");
-          hdr = await reader.readLine(remainingMs());
-          if (callGen !== this._generation) throw createStoppedError();
+          const hdr = await reader.readLine(remainingMs());
+          if (callGen !== this._generation) throw this._stoppedError();
+          if (hdr === "ERR null_root") {
+            // Transient Activity transition: protocol stays in sync, keep daemon alive and retry once after 120ms.
+            if (dumpAttempt === 0 && deadline - Date.now() > 140) {
+              await sleep(120);
+              if (callGen !== this._generation) throw this._stoppedError();
+              continue;
+            }
+            throw Object.assign(new Error("ui hierarchy daemon error: null_root"), { code: "daemon_null_root", recoverable: true });
+          }
           if (hdr.startsWith("ERR ")) throw new Error(`ui hierarchy daemon error: ${hdr.slice(4).slice(0, 120)}`);
           const m = /^OK (\d+)$/.exec(hdr);
           if (!m) throw new Error(`ui hierarchy daemon malformed header: ${hdr.slice(0, 120)}`);
@@ -388,47 +350,29 @@ export class UiHierarchyDaemon {
           }
           xmlBuf = await reader.readExact(byteLen, remainingMs());
           await reader.readLine(Math.min(remainingMs(), 1000));
+          break;
         } catch (err) {
+          if (err?.code === "daemon_null_root") throw err;
           if (this._proc === proc) this._detachActive(err);
-          await this._terminateProc(proc, null, err);
+          await this._terminateProc(proc, err);
           throw err;
         }
-        if (callGen !== this._generation) throw createStoppedError();
-        const xml = xmlBuf.toString("utf8");
-        if (!xml.includes("<hierarchy") && !xml.includes("<?xml")) {
-          const err = new Error("ui hierarchy daemon returned non-xml payload");
-          if (this._proc === proc) this._detachActive(err);
-          await this._terminateProc(proc, null, err);
-          throw err;
-        }
-        return {
-          xml,
-          method: "daemon",
-          latency_ms: Date.now() - startedAt,
-          attempts: [{ method: "daemon", timeout_ms: budget, ok: true, bytes: xmlBuf.length, error: "" }],
-        };
-      } finally {
-        this._pendingCount = Math.max(0, this._pendingCount - 1);
-        if (this._pendingCount === 0 && this._proc && callGen === this._generation) this._armIdleTimer();
       }
-    };
-    const next = this._chain.then(run, run);
-    this._chain = next.catch(() => {});
-    return next;
-  }
-
-  stop() {
-    this._generation += 1;
-    this._pushedSerial = "";
-    const reason = createStoppedError();
-    const old = this._detachActive(reason);
-    const prev = this._stopPromise;
-    const p = prev.then(
-      () => this._terminateProc(old.proc, null, reason),
-      () => this._terminateProc(old.proc, null, reason),
-    );
-    this._stopPromise = p.catch(() => {});
-    return p;
+      if (callGen !== this._generation) throw this._stoppedError();
+      const xml = xmlBuf.toString("utf8");
+      if (!xml.includes("<hierarchy") && !xml.includes("<?xml")) {
+        const err = new Error("ui hierarchy daemon returned non-xml payload");
+        if (this._proc === proc) this._detachActive(err);
+        await this._terminateProc(proc, err);
+        throw err;
+      }
+      return {
+        xml,
+        method: "daemon",
+        latency_ms: Date.now() - startedAt,
+        attempts: [{ method: "daemon", timeout_ms: budget, ok: true, bytes: xmlBuf.length, error: "" }],
+      };
+    });
   }
 }
 
@@ -532,5 +476,45 @@ export function createFastHierarchyDumper({
     if (typeof fb === "string") return { xml: fb, usedFallback: true };
     if (fb && typeof fb === "object" && !Array.isArray(fb)) return { ...fb, usedFallback: true };
     return fb;
+  };
+}
+
+/**
+ * Single shared resolver for fast UiHierarchyDaemon + fallback wiring across
+ * vision_agent, evidence_collector, rl_env, and gateway.
+ */
+export function resolveHierarchyDumper({
+  daemon = null,
+  adbBin,
+  serial = "",
+  execAdb = runAdb,
+  dumpHierarchy = dumpAndroidHierarchy,
+  fallback = null,
+  verifySerial = null,
+  timeoutMs = 2_500,
+  canOwnDaemon = false,
+} = {}) {
+  const cleanSerial = String(serial || "").trim();
+  const isDefaultDump = dumpHierarchy === dumpAndroidHierarchy;
+  if (!isDefaultDump) {
+    return { dump: dumpHierarchy, ownedDaemon: null, stop: () => Promise.resolve() };
+  }
+  const activeFallback = fallback
+    || ((dOpts = {}) => dumpAndroidHierarchyDetailed({ adbBin, serial: cleanSerial, execAdb, ...dOpts }));
+  const allowDaemon = Boolean(fastHierarchyEnabled() && cleanSerial && (daemon || (canOwnDaemon && execAdb === runAdb)));
+  const ownedDaemon = allowDaemon && !daemon ? new UiHierarchyDaemon({ idleTimeoutMs: 20_000 }) : null;
+  const dump = createFastHierarchyDumper({
+    daemon: allowDaemon ? (daemon || ownedDaemon) : null,
+    adbBin,
+    serial: cleanSerial,
+    execAdb,
+    verifySerial,
+    timeoutMs,
+    fallback: activeFallback,
+  });
+  return {
+    dump,
+    ownedDaemon,
+    stop: () => (ownedDaemon ? ownedDaemon.stop().catch(() => {}) : Promise.resolve()),
   };
 }

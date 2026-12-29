@@ -7,17 +7,18 @@ import crypto from "node:crypto";
 import { clampCoord, findAdbBin, mapKeyName, runAdb, sleep } from "./grpc_client.mjs";
 import {
   applyPersona,
+  clearFocusedText,
   clearLogcat,
   getForegroundActivity,
-  posixSingleQuote,
+  openAndroidUrl,
   scanCrashAndAnr,
   setAnimationScales,
   waitForAdbReady,
 } from "./driver_android.mjs";
-import { UiHierarchyDaemon, createFastHierarchyDumper, fastHierarchyEnabled } from "./fast_hierarchy.mjs";
-import { dumpAndroidHierarchyDetailed, frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
+import { UiHierarchyDaemon, fastHierarchyEnabled, resolveHierarchyDumper } from "./fast_hierarchy.mjs";
+import { extractAllUiText, frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
 import { launchAndroidPackage, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
-import { captureAndroidEvidence } from "./evidence_collector.mjs";
+import { captureAndroidEvidence, evaluateSubgoals } from "./evidence_collector.mjs";
 import { normalizeVerifyConfig, verifyTask } from "./verifier.mjs";
 import {
   MobileSandboxActionGuardVerdict,
@@ -63,6 +64,21 @@ const ACTION_KIND_MAP = Object.freeze({
 const SNAPSHOT_NAME_RE = /^[a-zA-Z0-9_-]{1,40}$/;
 const OBS_MODES = new Set(["hybrid", "vision", "rgb888", "tree"]);
 const MAX_TRAJECTORY_STEPS = 500;
+const IN_MEMORY_SUBGOAL_KINDS = new Set(["package", "activity", "ui_text"]);
+
+function fastSampledDigest(buf) {
+  if (!buf?.length) return "";
+  if (buf.length <= 4096) return frameDigest(buf);
+  const hash = crypto.createHash("sha256");
+  const samples = 16;
+  const chunkLen = 256;
+  const step = Math.floor((buf.length - chunkLen) / (samples - 1));
+  for (let i = 0; i < samples; i += 1) {
+    const off = i * step;
+    hash.update(buf.subarray(off, off + chunkLen));
+  }
+  return hash.digest("hex").slice(0, 16);
+}
 
 export function normalizeRlAction(raw = {}, { width = 540, height = 960, elements = [] } = {}) {
   const act = raw && typeof raw === "object" ? raw : {};
@@ -96,6 +112,9 @@ export function normalizeRlAction(raw = {}, { width = 540, height = 960, element
     end_dist: Math.max(10, Number(act.end_dist) || 260),
     steps: Math.max(2, Math.min(24, Math.trunc(Number(act.steps) || 8))),
     ms: Math.max(20, Math.min(5000, Math.trunc(Number(act.ms) || (action === "long_press" ? 750 : 250)))),
+    tap_hold_ms: act.tap_hold_ms !== undefined && Number.isFinite(Number(act.tap_hold_ms))
+      ? Math.max(0, Math.min(500, Math.trunc(Number(act.tap_hold_ms))))
+      : 18,
     text: String(act.text ?? ""),
     replace: Boolean(act.replace),
     submit: Boolean(act.submit),
@@ -138,9 +157,6 @@ export class RlEnvironmentManager {
 
   async _defaultDumpHierarchyForSlot(slot, dOpts = {}) {
     const exec = slot.execAdb || this.execAdb;
-    const fallback = (opts = {}) => dumpAndroidHierarchyDetailed({
-      adbBin: this.adbBin, serial: slot.adbSerial, execAdb: exec, ...dOpts, ...opts,
-    });
     let daemon = slot.uiDaemon || null;
     if (!daemon && exec === runAdb && fastHierarchyEnabled() && slot.adbSerial) {
       const st = this._getState(slot);
@@ -148,8 +164,12 @@ export class RlEnvironmentManager {
       if (!st.ownedUiDaemon) st.ownedUiDaemon = new UiHierarchyDaemon({ idleTimeoutMs: 20_000 });
       daemon = st.ownedUiDaemon;
     }
-    const dumper = createFastHierarchyDumper({ daemon, adbBin: this.adbBin, serial: slot.adbSerial, execAdb: exec, fallback });
-    return dumper(dOpts);
+    return resolveHierarchyDumper({
+      daemon,
+      adbBin: this.adbBin,
+      serial: slot.adbSerial,
+      execAdb: exec,
+    }).dump({ adbBin: this.adbBin, serial: slot.adbSerial, execAdb: exec, ...dOpts });
   }
 
   _getState(slot) {
@@ -299,11 +319,18 @@ export class RlEnvironmentManager {
     frameBuf = fRes || Buffer.alloc(0);
     if (xml) {
       xmlBytes = Buffer.byteLength(xml, "utf8");
-      elements = parseUiHierarchy(xml, { targetWidth: width, targetHeight: height, maxElements: 120 });
+      elements = parseUiHierarchy(xml, {
+        sourceWidth: slot.grpcClient?.touchWidth || width,
+        sourceHeight: slot.grpcClient?.touchHeight || height,
+        targetWidth: width,
+        targetHeight: height,
+        maxElements: 120,
+      });
     }
     activityInfo = actRes;
     const obsMs = Date.now() - t0;
-    const frameHash = frameBuf.length ? frameDigest(frameBuf) : (xml ? frameDigest(Buffer.from(xml)) : "");
+    const digestFn = st.maxStaleSteps === 0 ? fastSampledDigest : frameDigest;
+    const frameHash = frameBuf.length ? digestFn(frameBuf) : (xml ? digestFn(Buffer.from(xml)) : "");
     st.obsMsSamples.push(obsMs);
     if (st.obsMsSamples.length > 200) st.obsMsSamples.shift();
     if (wantTree && width === st.width && height === st.height) {
@@ -332,12 +359,17 @@ export class RlEnvironmentManager {
         obs_ms: obsMs,
       },
       frameHash,
+      frameBuf,
+      actualFormat,
+      wantTree,
+      xml,
     };
   }
 
   async _executeRlAction(slot, norm, st) {
     const g = slot.grpcClient;
     const exec = slot.execAdb || this.execAdb;
+    const adbShell = slot.adbShell || null;
     const scaleX = st?.width > 0 ? slot.width / st.width : 1;
     const scaleY = st?.height > 0 ? slot.height / st.height : 1;
     const scaleDist = (scaleX + scaleY) / 2;
@@ -345,19 +377,28 @@ export class RlEnvironmentManager {
     const sy = (v) => clampCoord(Math.round(v * scaleY), slot.height);
     const x = sx(norm.x), y = sy(norm.y), x2 = sx(norm.x2), y2 = sy(norm.y2), cx = sx(norm.cx), cy = sy(norm.cy);
     const focusAndClear = async (clear = true) => {
-      if (norm.focus_target) { await g.tap(x, y); await sleep(80); }
-      if (clear) await exec(["shell", "input keycombination 113 29 && input keyevent 67"], { adbBin: this.adbBin, serial: slot.adbSerial, timeoutMs: 8000 });
+      if (norm.focus_target) { await g.tap(x, y, { tapHoldMs: norm.tap_hold_ms }); await sleep(80); }
+      if (clear) await clearFocusedText({ adbBin: this.adbBin, serial: slot.adbSerial, execAdb: exec, adbShell, timeoutMs: 8000 });
     };
     switch (norm.action) {
-      case "tap": return g.tap(x, y);
-      case "double_tap": return typeof g.doubleTap === "function" ? g.doubleTap(x, y) : g.tap(x, y);
-      case "long_press": return typeof g.longPress === "function" ? g.longPress(x, y, norm.ms) : g.tap(x, y);
+      case "tap": return g.tap(x, y, { tapHoldMs: norm.tap_hold_ms });
+      case "double_tap": return typeof g.doubleTap === "function" ? g.doubleTap(x, y) : g.tap(x, y, { tapHoldMs: norm.tap_hold_ms });
+      case "long_press": return typeof g.longPress === "function" ? g.longPress(x, y, norm.ms) : g.tap(x, y, { tapHoldMs: norm.tap_hold_ms });
       case "swipe": return g.swipe(x, y, x2, y2, norm.steps);
       case "drag": return typeof g.drag === "function" ? g.drag(x, y, x2, y2, { holdMs: norm.ms, steps: norm.steps }) : g.swipe(x, y, x2, y2, norm.steps);
       case "pinch": return g.pinch(cx, cy, Math.max(10, Math.round(norm.start_dist * scaleDist)), Math.max(10, Math.round(norm.end_dist * scaleDist)), { steps: norm.steps });
       case "type":
-        await focusAndClear(norm.replace);
-        await g.typeText(norm.text, { adbSerial: slot.adbSerial });
+        if (norm.focus_target && !norm.replace && norm.text && typeof g.setClipboard === "function") {
+          const [, preloaded] = await Promise.all([
+            g.tap(x, y, { tapHoldMs: norm.tap_hold_ms }),
+            g.setClipboard(norm.text).then(() => true).catch(() => false),
+          ]);
+          await sleep(80);
+          await g.typeText(norm.text, { adbSerial: slot.adbSerial, adbShell, clipboardPreloaded: preloaded });
+        } else {
+          await focusAndClear(norm.replace);
+          await g.typeText(norm.text, { adbSerial: slot.adbSerial, adbShell });
+        }
         if (norm.submit) await g.sendKey({ key: "Enter" });
         return;
       case "clear_text":
@@ -367,8 +408,8 @@ export class RlEnvironmentManager {
       case "back":
       case "home":
       case "recents": return g.sendKey({ key: norm.key });
-      case "open_app": return launchAndroidPackage(norm.package, { adbBin: this.adbBin, adbSerial: slot.adbSerial, execAdb: exec });
-      case "open_url": return exec(["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", posixSingleQuote(norm.url)], { adbBin: this.adbBin, serial: slot.adbSerial, timeoutMs: 12_000 });
+      case "open_app": return launchAndroidPackage(norm.package, { adbBin: this.adbBin, adbSerial: slot.adbSerial, execAdb: exec, adbShell });
+      case "open_url": return openAndroidUrl(norm.url, { adbBin: this.adbBin, serial: slot.adbSerial, execAdb: exec, adbShell, timeoutMs: 12_000 });
       case "wait": return sleep(norm.ms);
       case "done":
       case "need_human": return;
@@ -413,10 +454,12 @@ export class RlEnvironmentManager {
     let adbReady = null;
     let snapshotMs = 0;
     if (snapshot) {
-      await slot.uiDaemon?.stop?.();
-      if (st.pendingDaemonStop) await st.pendingDaemonStop;
-      if (st.ownedUiDaemon) await st.ownedUiDaemon.stop().catch(() => {});
-      await slot.adbShell?.stop?.();
+      await Promise.all([
+        slot.uiDaemon?.stop?.(),
+        st.pendingDaemonStop || Promise.resolve(),
+        st.ownedUiDaemon ? st.ownedUiDaemon.stop().catch(() => {}) : Promise.resolve(),
+        slot.adbShell?.stop?.(),
+      ]);
       slot.invalidateFrameCache?.();
       const ts = Date.now();
       const loadRes = await slot.grpcClient.loadSnapshot(snapshot);
@@ -439,9 +482,9 @@ export class RlEnvironmentManager {
       await applyPersona({ ...opts.persona, grpc: slot.grpcClient, adbBin: this.adbBin, serial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb });
     }
     if (launchPkg) {
-      await launchAndroidPackage(launchPkg, { adbBin: this.adbBin, adbSerial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb });
+      await launchAndroidPackage(launchPkg, { adbBin: this.adbBin, adbSerial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb, adbShell: slot.adbShell || null });
     } else if (launchUrl) {
-      await (slot.execAdb || this.execAdb)(["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", posixSingleQuote(launchUrl)], { adbBin: this.adbBin, serial: slot.adbSerial, timeoutMs: 12_000 });
+      await openAndroidUrl(launchUrl, { adbBin: this.adbBin, serial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb, adbShell: slot.adbShell || null, timeoutMs: 12_000 });
     }
 
     const detectCrashes = opts.detect_crashes !== undefined ? Boolean(opts.detect_crashes) : false;
@@ -484,7 +527,9 @@ export class RlEnvironmentManager {
     });
     slot.invalidateFrameCache?.();
 
-    const { obs, frameHash } = await this._captureObs(slot, st, { obsMode, width, height, includeActivity: opts.include_activity !== false });
+    const { obs, frameHash } = await this._captureObs(slot, st, {
+      obsMode, width, height, includeActivity: opts.include_activity !== false, includeFrame: opts.include_frame !== false,
+    });
     st.lastFrameHash = frameHash;
     st.totalResets += 1;
     const resetMs = Date.now() - t0;
@@ -525,6 +570,7 @@ export class RlEnvironmentManager {
       width: opts.width ? Math.max(64, Math.min(2160, Math.trunc(Number(opts.width)))) : st.width,
       height: opts.height ? Math.max(64, Math.min(2160, Math.trunc(Number(opts.height)))) : st.height,
       includeActivity: opts.include_activity !== false,
+      includeFrame: opts.include_frame !== false,
     });
     return { ok: true, phone_id: slot.id, episode_id: st.episodeId, step: st.step, obs };
   }
@@ -585,29 +631,47 @@ export class RlEnvironmentManager {
     const settleMs = Math.max(0, Math.min(3000, Math.trunc(Number(opts.settle_ms) || 0)));
     if (settleMs > 0 && !needHuman && !agentDone && norm.action !== "wait") await sleep(settleMs);
 
-    const { obs, frameHash } = await this._captureObs(slot, st, {
-      obsMode: opts.obs_mode || st.obsMode,
-      width: st.width,
-      height: st.height,
-      includeActivity: opts.include_activity !== false,
-    });
+    const checkCrash = opts.detect_crashes !== undefined ? Boolean(opts.detect_crashes) : st.detectCrashes;
+    const defaultCrash = { crash_detected: false, anr_detected: false, fatal_count: 0, anr_count: 0, events: [] };
+    const includeActivity = opts.include_activity !== false;
+    const [obsRes, crashScan] = await Promise.all([
+      this._captureObs(slot, st, {
+        obsMode: opts.obs_mode || st.obsMode,
+        width: st.width,
+        height: st.height,
+        includeActivity,
+        includeFrame: opts.include_frame !== false,
+      }),
+      checkCrash
+        ? scanCrashAndAnr({ adbBin: this.adbBin, serial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb, adbShell: slot.adbShell || null }).catch(() => defaultCrash)
+        : Promise.resolve(defaultCrash),
+    ]);
+    const { obs, frameHash, frameBuf, actualFormat, wantTree, xml: obsXml } = obsRes;
     const frameChanged = Boolean(!st.lastFrameHash || !frameHash || frameHash !== st.lastFrameHash);
     st.staleSteps = frameChanged ? 0 : st.staleSteps + 1;
     st.lastFrameHash = frameHash;
-
-    const checkCrash = opts.detect_crashes !== undefined ? Boolean(opts.detect_crashes) : st.detectCrashes;
-    let crashScan = { crash_detected: false, anr_detected: false, fatal_count: 0, anr_count: 0, events: [] };
-    if (checkCrash) {
-      crashScan = await scanCrashAndAnr({ adbBin: this.adbBin, serial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb, adbShell: slot.adbShell || null }).catch(() => crashScan);
-      if (crashScan.crash_detected || crashScan.anr_detected) st.totalCrashes += 1;
-    }
+    if (checkCrash && (crashScan.crash_detected || crashScan.anr_detected)) st.totalCrashes += 1;
 
     const shouldVerify = Boolean(st.verifyCfg && (agentDone || opts.verify_now || nextStep >= st.maxSteps));
     const shouldEvalSubgoals = st.subgoals.length > 0 && !shouldVerify;
     let verification = null;
     let evidence = null;
     let subgoalResults = [];
-    if (shouldVerify || shouldEvalSubgoals) {
+    const obsUiText = obsXml ? extractAllUiText(obsXml) : null;
+    const canEvalSubgoalsInMemory = shouldEvalSubgoals && st.subgoals.every((sg) => {
+      const k = String(sg?.kind || "").trim().toLowerCase();
+      if (!IN_MEMORY_SUBGOAL_KINDS.has(k)) return false;
+      if (k === "ui_text") return wantTree && Boolean(obsXml) && !obsUiText?.truncated;
+      return includeActivity;
+    });
+    if (canEvalSubgoalsInMemory) {
+      const combinedUiText = obsUiText ? obsUiText.text : "";
+      subgoalResults = evaluateSubgoals(st.subgoals, {
+        resumedPackage: obs.foreground_package,
+        resumedActivity: obs.resumed_activity,
+        combinedUiText,
+      });
+    } else if (shouldVerify || shouldEvalSubgoals) {
       const vcfg = st.verifyCfg || {};
       const subgoalSettings = st.subgoals
         .filter((s) => s?.kind === "setting" && s.namespace && s.key)
@@ -640,6 +704,7 @@ export class RlEnvironmentManager {
         } : {}),
         settingsKeys: mergedSettingsKeys,
         subgoals: st.subgoals,
+        afterPng: actualFormat === "png" && frameBuf.length ? frameBuf : null,
         uiXml: st.lastUiXml || "",
         uiXmlFromFallback: Boolean(st.lastUiXmlFromFallback),
         uiNodes: obs.elements,

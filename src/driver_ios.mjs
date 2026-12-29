@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { which } from "./driver_android.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -122,11 +123,6 @@ export function createIosDriver({ udid = "booted", execFileImpl = execFileAsync 
     addMedia: (mediaPath) => run("addmedia", [mediaPath]),
     resetKeychain: () => run("keychain_reset"),
   };
-}
-
-async function which(cmd) {
-  try { return (await execFileAsync("which", [cmd], { timeout: 2000 })).stdout.trim() || null; }
-  catch { return null; }
 }
 
 export async function probeIosHost() {

@@ -114,15 +114,21 @@ export async function handleMcpRequest(msg, {
 
   try {
     if (name === "mobile_screenshot") {
-      const fRes = await fetchImpl(`${base}/frame.png${qs(args, args.fresh ? "fresh=1" : "")}`, { headers: headers(), redirect: "error" });
-      if (!fRes.ok) return textOut({ error: `HTTP ${fRes.status}` }, true);
+      const frameP = fetchImpl(`${base}/frame.png${qs(args, args.fresh ? "fresh=1" : "")}`, { headers: headers(), redirect: "error" });
+      const hierP = args.include_hierarchy !== false
+        ? fetchImpl(`${base}/hierarchy${qs(args)}`, { headers: headers(), redirect: "error" }).catch(() => null)
+        : Promise.resolve(null);
+      const [fRes, hRes] = await Promise.all([frameP, hierP]);
+      if (!fRes.ok) {
+        try { await hRes?.body?.cancel?.(); } catch {}
+        return textOut({ error: `HTTP ${fRes.status}` }, true);
+      }
       const b64 = Buffer.from(await fRes.arrayBuffer()).toString("base64");
       const content = [{ type: "image", data: b64, mimeType: "image/png" }];
-      if (args.include_hierarchy !== false) {
-        try {
-          const hRes = await fetchImpl(`${base}/hierarchy${qs(args)}`, { headers: headers(), redirect: "error" });
-          if (hRes.ok) content.push({ type: "text", text: await hRes.text() });
-        } catch {}
+      if (hRes?.ok) {
+        try { content.push({ type: "text", text: await hRes.text() }); } catch {}
+      } else if (hRes) {
+        try { await hRes.body?.cancel?.(); } catch {}
       }
       return { jsonrpc: "2.0", id, result: { isError: false, content } };
     }

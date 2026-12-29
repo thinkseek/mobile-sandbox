@@ -52,8 +52,6 @@ export const PHYSICAL_TYPES = Object.freeze({
   ROLLABLE2: 15, POSTURE: 16, HEART_RATE: 17, RGBC_LIGHT: 18, WRIST_TILT: 19,
 });
 export const BRIGHTNESS_TARGETS = Object.freeze({ LCD: 0, KEYBOARD: 1, BUTTON: 2 });
-export const DISPLAY_MODES = Object.freeze({ PHONE: 0, FOLDABLE: 1, TABLET: 2, DESKTOP: 3 });
-export const DISPLAY_MODE_NAMES = Object.freeze(["PHONE", "FOLDABLE", "TABLET", "DESKTOP"]);
 export const POSTURE_VALUES = Object.freeze({
   UNKNOWN: 0, POSTURE_UNKNOWN: 0, CLOSED: 1, POSTURE_CLOSED: 1,
   HALF_OPENED: 2, POSTURE_HALF_OPENED: 2, OPENED: 3, POSTURE_OPENED: 3,
@@ -135,14 +133,6 @@ export function encodeFieldBool(fieldNum, value, emitFalse = false) {
   return !v && !emitFalse ? Buffer.alloc(0) : encodeFieldVarint(fieldNum, v ? 1 : 0, emitFalse);
 }
 
-export function encodeFieldFloat(fieldNum, value, emitZero = false) {
-  const num = Number(value) || 0;
-  if (num === 0 && !emitZero) return Buffer.alloc(0);
-  const b = Buffer.allocUnsafe(4);
-  b.writeFloatLE(num, 0);
-  return Buffer.concat([encodeVarint((fieldNum << 3) | 5), b]);
-}
-
 export function encodeFieldDouble(fieldNum, value, emitZero = false) {
   const num = Number(value) || 0;
   if (num === 0 && !emitZero) return Buffer.alloc(0);
@@ -159,19 +149,8 @@ export function encodePackedFloats(fieldNum, values = []) {
   return encodeFieldBytes(fieldNum, payload);
 }
 
-export function decodeFloat(buf) {
-  return Buffer.isBuffer(buf) && buf.length >= 4 ? buf.readFloatLE(0) : 0;
-}
-
 export function decodeDouble(buf) {
   return Buffer.isBuffer(buf) && buf.length >= 8 ? buf.readDoubleLE(0) : 0;
-}
-
-export function decodePackedFloats(buf) {
-  const out = [];
-  if (!Buffer.isBuffer(buf)) return out;
-  for (let off = 0; off + 4 <= buf.length; off += 4) out.push(Number(buf.readFloatLE(off).toFixed(6)));
-  return out;
 }
 
 export function decodeMapEntry(buf) {
@@ -220,22 +199,6 @@ export function decodeGpsState(buf) {
   return { passive_update: passiveUpdate, latitude, longitude, speed, bearing, altitude, satellites };
 }
 
-export function decodeParameterMessage(buf, { signedStatus = true } = {}) {
-  let target = 0, status = 0, values = [];
-  for (const f of parseProtoFields(buf)) {
-    if (f.field === 1 && f.wireType === 0) target = f.value;
-    else if (f.field === 2 && f.wireType === 0) {
-      status = signedStatus && f.bigint >= 0x8000000000000000n ? Number(BigInt.asIntN(32, f.bigint)) : f.value;
-    } else if (f.field === 3 && f.wireType === 2) {
-      for (const sf of parseProtoFields(f.value)) {
-        if (sf.field === 1 && sf.wireType === 2) values.push(...decodePackedFloats(sf.value));
-        else if (sf.field === 1 && sf.wireType === 5) values.push(Number(decodeFloat(sf.value).toFixed(6)));
-      }
-    }
-  }
-  return { target, status, values };
-}
-
 export function decodeEmulatorStatus(buf) {
   let version = "", uptime = 0, booted = false, heartbeat = 0;
   let vmConfig = { hypervisor: "UNKNOWN", cpu_cores: 0, ram_bytes: 0 };
@@ -263,26 +226,6 @@ export function decodeEmulatorStatus(buf) {
     }
   }
   return { version, uptime_ms: uptime, booted, heartbeat, vm_config: vmConfig, guest_config: guestConfig, platform_config: platformConfig };
-}
-
-export function decodeDisplayConfigurations(buf) {
-  const displays = [];
-  let userConfigurable = 0, maxDisplays = 0;
-  for (const f of parseProtoFields(buf)) {
-    if (f.field === 1 && f.wireType === 2) {
-      let width = 0, height = 0, dpi = 0, flags = 0, display = 0;
-      for (const sf of parseProtoFields(f.value)) {
-        if (sf.field === 1 && sf.wireType === 0) width = sf.value;
-        else if (sf.field === 2 && sf.wireType === 0) height = sf.value;
-        else if (sf.field === 3 && sf.wireType === 0) dpi = sf.value;
-        else if (sf.field === 4 && sf.wireType === 0) flags = sf.value;
-        else if (sf.field === 5 && sf.wireType === 0) display = sf.value;
-      }
-      displays.push({ display, width, height, dpi, flags });
-    } else if (f.field === 2 && f.wireType === 0) userConfigurable = f.value;
-    else if (f.field === 3 && f.wireType === 0) maxDisplays = f.value;
-  }
-  return { displays, user_configurable: userConfigurable, max_displays: maxDisplays };
 }
 
 export function decodePhoneResponse(buf) {
@@ -436,7 +379,7 @@ export class EmulatorGrpcClient {
       grpcUrl, width, height,
       touchWidth: Number(touchWidth) || width,
       touchHeight: Number(touchHeight) || height,
-      adbBin, adbSerial, resolveAdbSerial, token, session: null,
+      adbBin, adbSerial, resolveAdbSerial, token, session: null, kvm: null,
     });
   }
 
@@ -547,7 +490,13 @@ export class EmulatorGrpcClient {
   touchMove(x, y, id = 0) { return this.sendTouch([{ x, y, identifier: id, pressure: 512 }]); }
   touchUp(x, y, id = 0) { return this.sendTouch([{ x, y, identifier: id, pressure: 0 }]); }
 
-  async tap(x, y) { await this.touchDown(x, y); await sleep(45); await this.touchUp(x, y); }
+  async tap(x, y, holdOpts = 45) {
+    const rawHold = typeof holdOpts === "object" && holdOpts !== null ? (holdOpts.tapHoldMs ?? holdOpts.holdMs ?? 45) : holdOpts;
+    const holdMs = Math.max(0, Math.min(500, Math.trunc(Number.isFinite(Number(rawHold)) ? Number(rawHold) : 45)));
+    await this.touchDown(x, y);
+    if (holdMs > 0) await sleep(holdMs);
+    await this.touchUp(x, y);
+  }
 
   async doubleTap(x, y, intervalMs = 80) {
     const gap = Math.max(20, Math.min(400, Math.trunc(Number(intervalMs) || 80)));
@@ -599,16 +548,6 @@ export class EmulatorGrpcClient {
     await this.sendTouch(pair(eDist, 0));
   }
 
-  async sendMouse({ x = 0, y = 0, buttons = 0, display = 0 } = {}) {
-    const payload = Buffer.concat([
-      encodeFieldVarint(1, clampCoord(x, this.width)),
-      encodeFieldVarint(2, clampCoord(y, this.height)),
-      encodeFieldVarint(3, Math.trunc(Number(buttons) || 0)),
-      encodeFieldVarint(4, Math.trunc(Number(display) || 0)),
-    ]);
-    await this.unary(`${EC}/sendMouse`, payload, 5000);
-  }
-
   async swipe(x1, y1, x2, y2, steps = 8) {
     const n = Math.max(2, Math.min(24, Math.trunc(Number(steps) || 8)));
     await this.touchDown(x1, y1);
@@ -628,7 +567,7 @@ export class EmulatorGrpcClient {
     return f ? f.value.toString("utf8") : "";
   }
 
-  async typeText(text, { adbSerial } = {}) {
+  async typeText(text, { adbSerial, adbShell = null, clipboardPreloaded = false } = {}) {
     const str = String(text ?? "");
     if (!str) return;
     const isShortAscii = /^[\x20-\x7e]+$/.test(str) && str.length <= 24;
@@ -641,19 +580,28 @@ export class EmulatorGrpcClient {
     // hw.keyboard=no or closed keyboard lid, EmulatorController/sendKey({ text }) silently drops
     // characters (and always drops `\n`/`\t`), whereas setClipboard + KEYCODE_PASTE (279) is
     // lossless across short ASCII, multiline notes, long paragraphs, and Unicode.
-    if (!serial && isShortAscii) return this.sendKey({ text: str });
-    let clipboardReady = false;
-    try {
-      await this.setClipboard(str);
-      clipboardReady = true;
-      await sleep(60);
-    } catch (err) {
-      lastErr = err;
+    if (!serial && !adbShell && isShortAscii) return this.sendKey({ text: str });
+    let clipboardReady = Boolean(clipboardPreloaded);
+    if (!clipboardReady) {
+      try {
+        await this.setClipboard(str);
+        clipboardReady = true;
+        await sleep(60);
+      } catch (err) {
+        lastErr = err;
+      }
     }
     if (clipboardReady) {
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
-          await runAdb(["shell", "input", "keyevent", "279"], { adbBin: this.adbBin, serial, timeoutMs: 20_000 });
+          if (adbShell) {
+            const res = await adbShell.exec("input keyevent 279", { serial, timeoutMs: 20_000 });
+            if ((res?.exitCode ?? 0) !== 0) {
+              throw new Error(`adbShell paste exited with code ${res.exitCode}`);
+            }
+          } else {
+            await runAdb(["shell", "input", "keyevent", "279"], { adbBin: this.adbBin, serial, timeoutMs: 20_000 });
+          }
           return;
         } catch (err) {
           lastErr = err;
@@ -686,7 +634,9 @@ export class EmulatorGrpcClient {
   async listSnapshots() { return decodeSnapshotList(await this.unary(`${SS}/ListSnapshots`, encodeFieldVarint(1, 0), 8000)); }
 
   async getStatus(timeoutMs = 5000, opts = {}) {
-    return decodeEmulatorStatus(await this.unary(`${EC}/getStatus`, Buffer.alloc(0), timeoutMs, opts));
+    const status = decodeEmulatorStatus(await this.unary(`${EC}/getStatus`, Buffer.alloc(0), timeoutMs, opts));
+    this.kvm = /^(?:KVM|HVF|WHPX|HAXM|GVM|AEHD)$/i.test(String(status?.vm_config?.hypervisor || ""));
+    return status;
   }
 
   async getBattery() {
@@ -757,28 +707,12 @@ export class EmulatorGrpcClient {
     return decodePhoneResponse(await this.unary(`${EC}/sendSms`, payload, 5000));
   }
 
-  async setPhoneNumber(number) {
-    return decodePhoneResponse(await this.unary(`${EC}/setPhoneNumber`, encodeFieldString(1, String(number || "")), 5000));
-  }
-
-  async getSensor(target) {
-    const t = resolveEnum(SENSOR_TYPES, target, -1);
-    if (t < 0) throw new Error(`invalid sensor target: ${target}`);
-    return decodeParameterMessage(await this.unary(`${EC}/getSensor`, encodeFieldVarint(1, t, true), 4000));
-  }
-
   async setSensor(target, values = []) {
     const t = resolveEnum(SENSOR_TYPES, target, -1);
     if (t < 0) throw new Error(`invalid sensor target: ${target}`);
     const payload = Buffer.concat([encodeFieldVarint(1, t, true), encodeFieldBytes(3, encodePackedFloats(1, values))]);
     await this.unary(`${EC}/setSensor`, payload, 4000);
     return { ok: true, target: t, values: Array.isArray(values) ? values.map(Number) : [] };
-  }
-
-  async getPhysicalModel(target) {
-    const t = resolveEnum(PHYSICAL_TYPES, target, -1);
-    if (t < 0) throw new Error(`invalid physical model target: ${target}`);
-    return decodeParameterMessage(await this.unary(`${EC}/getPhysicalModel`, encodeFieldVarint(1, t, true), 4000));
   }
 
   async setPhysicalModel(target, values = [], interpolation = 0) {
@@ -793,13 +727,6 @@ export class EmulatorGrpcClient {
     return { ok: true, target: t, values: Array.isArray(values) ? values.map(Number) : [], interpolation: Math.trunc(Number(interpolation) || 0) };
   }
 
-  async getBrightness(target = "LCD") {
-    const t = resolveEnum(BRIGHTNESS_TARGETS, target, 0);
-    const fields = parseProtoFields(await this.unary(`${EC}/getBrightness`, encodeFieldVarint(1, t, true), 4000));
-    const val = fields.find((f) => f.field === 2 && f.wireType === 0)?.value ?? 0;
-    return { target: t, value: val };
-  }
-
   async setBrightness(target = "LCD", value = 128) {
     const t = resolveEnum(BRIGHTNESS_TARGETS, target, 0);
     const rawVal = value === undefined || value === null || value === "" ? 128 : Number(value);
@@ -808,23 +735,6 @@ export class EmulatorGrpcClient {
     const payload = Buffer.concat([encodeFieldVarint(1, t, true), encodeFieldVarint(2, v, true)]);
     await this.unary(`${EC}/setBrightness`, payload, 4000);
     return { ok: true, target: t, value: v };
-  }
-
-  async getDisplayConfigurations() {
-    return decodeDisplayConfigurations(await this.unary(`${EC}/getDisplayConfigurations`, Buffer.alloc(0), 4000));
-  }
-
-  async getDisplayMode() {
-    const f = parseProtoFields(await this.unary(`${EC}/getDisplayMode`, Buffer.alloc(0), 4000)).find((x) => x.field === 1 && x.wireType === 0);
-    const code = f ? f.value : 0;
-    return { code, mode: DISPLAY_MODE_NAMES[code] || String(code) };
-  }
-
-  async setDisplayMode(mode) {
-    const code = resolveEnum(DISPLAY_MODES, mode, -1);
-    if (code < 0 || code > 3) throw new Error(`invalid display mode: ${mode}`);
-    await this.unary(`${EC}/setDisplayMode`, encodeFieldVarint(1, code, true), 4000);
-    return { ok: true, code, mode: DISPLAY_MODE_NAMES[code] };
   }
 
   async setPosture(posture) {

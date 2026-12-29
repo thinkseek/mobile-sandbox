@@ -46,6 +46,24 @@ export function frameDigest(buf) {
 }
 
 /**
+ * Hashes interior screen pixels (skipping the top 8% Android status bar: clock, battery, icons)
+ * when given a decoded RGB/RGBA frame, avoiding false frame-change signals on clock ticks.
+ */
+export function interiorFrameDigest(decodedOrBuf) {
+  if (
+    decodedOrBuf && typeof decodedOrBuf === "object" && !Buffer.isBuffer(decodedOrBuf)
+    && Buffer.isBuffer(decodedOrBuf.pixels)
+    && Number.isInteger(decodedOrBuf.height) && decodedOrBuf.height > 0
+    && Number.isInteger(decodedOrBuf.stride) && decodedOrBuf.stride > 0
+    && decodedOrBuf.pixels.length >= decodedOrBuf.stride * decodedOrBuf.height
+  ) {
+    const y0 = Math.floor(decodedOrBuf.height * 0.08);
+    return frameDigest(decodedOrBuf.pixels.subarray(y0 * decodedOrBuf.stride, decodedOrBuf.height * decodedOrBuf.stride));
+  }
+  return frameDigest(decodedOrBuf);
+}
+
+/**
  * Parses Android UIAutomator XML into a compact list of interactive/labeled elements.
  * Scales bounds to `(targetWidth, targetHeight)` when `sourceWidth/sourceHeight` differ.
  */
@@ -56,60 +74,149 @@ export function parseUiHierarchy(xml, {
   targetWidth = 0,
   targetHeight = 0,
 } = {}) {
-  const nodes = [];
   const raw = String(xml || "");
-  if (sourceWidth <= 0 || sourceHeight <= 0) {
-    const rootBounds = raw.match(/<node\b[^>]*\bbounds="\[0,0\]\[(\d+),(\d+)\]"/);
-    if (rootBounds) {
-      sourceWidth = Number(rootBounds[1]);
-      sourceHeight = Number(rootBounds[2]);
-    }
+  const explicitSource = sourceWidth > 0 && sourceHeight > 0;
+  let xmlW = 0, xmlH = 0;
+  for (const rm of raw.matchAll(/<node\b[^>]*\bbounds="\[0,0\]\[(\d+),(\d+)\]"/g)) {
+    const rw = Number(rm[1]), rh = Number(rm[2]);
+    if (rw * rh > xmlW * xmlH) { xmlW = rw; xmlH = rh; }
   }
+  if (!explicitSource) {
+    if (xmlW > 0 && xmlH > 0) {
+      sourceWidth = xmlW;
+      sourceHeight = xmlH;
+    }
+  } else if (
+    (xmlW > sourceWidth && xmlH > sourceHeight)
+    || (xmlW >= sourceHeight && xmlH >= sourceWidth && (xmlW > sourceWidth || xmlH > sourceHeight))
+  ) {
+    sourceWidth = xmlW;
+    sourceHeight = xmlH;
+  }
+  const clipBounds = explicitSource && sourceWidth > 0 && sourceHeight > 0;
   const sx = sourceWidth > 0 && targetWidth > 0 ? targetWidth / sourceWidth : 1;
   const sy = sourceHeight > 0 && targetHeight > 0 ? targetHeight / sourceHeight : 1;
-  let tagStart = 0;
-  while (nodes.length < maxElements) {
-    const idx = raw.indexOf("<node ", tagStart);
-    if (idx < 0) break;
-    const end = findXmlTagEnd(raw, idx + 6);
+
+  // Lightweight tree scan so clickable empty wrappers + single child label collapse cleanly.
+  const entries = [];
+  const stack = [];
+  const scanCap = Math.max(maxElements * 8, 500);
+  let pos = 0;
+  while (pos < raw.length && entries.length < scanCap) {
+    const nextOpen = raw.indexOf("<node ", pos);
+    const nextClose = raw.indexOf("</node>", pos);
+    if (nextClose >= 0 && (nextOpen < 0 || nextClose < nextOpen)) {
+      if (stack.length) stack.pop();
+      pos = nextClose + 7;
+      continue;
+    }
+    if (nextOpen < 0) break;
+    const end = findXmlTagEnd(raw, nextOpen + 6);
     if (end < 0) break;
-    tagStart = end + 1;
+    pos = end + 1;
+    const selfClosing = raw[end - 1] === "/";
+    const slice = raw.slice(nextOpen + 6, selfClosing ? end - 1 : end);
 
     const attrs = Object.create(null);
     ATTR_RE.lastIndex = 0;
-    const slice = raw.slice(idx + 6, end);
     let m;
     while ((m = ATTR_RE.exec(slice)) !== null) attrs[m[1]] = decodeXmlEntities(m[2]);
 
+    const parent = stack.length ? stack[stack.length - 1] : null;
     const bm = BOUNDS_RE.exec(attrs.bounds || "");
-    if (!bm) continue;
-    const x1 = Number(bm[1]), y1 = Number(bm[2]), x2 = Number(bm[3]), y2 = Number(bm[4]);
-    if (x2 <= x1 || y2 <= y1) continue;
-
-    const text = (attrs.text || "").trim();
-    const desc = (attrs["content-desc"] || "").trim();
-    const resId = (attrs["resource-id"] || "").trim().split("/").pop() || "";
-    const clickable = attrs.clickable === "true";
-    const editable = attrs.class === "android.widget.EditText" || attrs.editable === "true";
-    const scrollable = attrs.scrollable === "true";
-    if (!text && !desc && !clickable && !editable) continue;
-
-    const cx = Math.round(((x1 + x2) / 2) * sx);
-    const cy = Math.round(((y1 + y2) / 2) * sy);
-    nodes.push({
-      id: nodes.length + 1,
-      text: text.slice(0, 64),
-      desc: desc.slice(0, 64),
-      res_id: resId.slice(0, 48),
-      role: editable ? "input" : scrollable ? "scroll" : clickable ? "button" : "text",
-      clickable,
-      editable,
-      cx,
-      cy,
-      bounds: [Math.round(x1 * sx), Math.round(y1 * sy), Math.round(x2 * sx), Math.round(y2 * sy)],
-    });
+    let entry = null;
+    if (bm) {
+      const x1 = Number(bm[1]), y1 = Number(bm[2]), x2 = Number(bm[3]), y2 = Number(bm[4]);
+      const offScreen = x2 <= 0 || y2 <= 0
+        || (clipBounds && (x1 >= sourceWidth || y1 >= sourceHeight));
+      if (x2 > x1 && y2 > y1 && !offScreen) {
+        const text = (attrs.text || "").trim();
+        const desc = (attrs["content-desc"] || "").trim();
+        const resId = (attrs["resource-id"] || "").trim().split("/").pop() || "";
+        const clickable = attrs.clickable === "true";
+        const editable = attrs.class === "android.widget.EditText" || attrs.editable === "true";
+        const scrollable = attrs.scrollable === "true";
+        const enabled = attrs.enabled !== "false";
+        const checkable = attrs.checkable === "true";
+        const checked = attrs.checked === "true";
+        const selected = attrs.selected === "true";
+        const focused = attrs.focused === "true";
+        const longClickable = attrs["long-clickable"] === "true";
+        const password = attrs.password === "true";
+        const interactive = clickable || editable || scrollable || checkable || longClickable;
+        if (text || desc || interactive) {
+          const cx1 = clipBounds ? Math.max(0, Math.min(sourceWidth, x1)) : Math.max(0, x1);
+          const cy1 = clipBounds ? Math.max(0, Math.min(sourceHeight, y1)) : Math.max(0, y1);
+          const cx2 = clipBounds ? Math.max(0, Math.min(sourceWidth, x2)) : x2;
+          const cy2 = clipBounds ? Math.max(0, Math.min(sourceHeight, y2)) : y2;
+          const cx = Math.round(((cx1 + cx2) / 2) * sx);
+          const cy = Math.round(((cy1 + cy2) / 2) * sy);
+          entry = {
+            order: entries.length,
+            interactive,
+            isEmptyWrapper: (clickable || checkable || longClickable) && !editable && !scrollable && !text && !desc,
+            childLabels: [],
+            hasInteractiveChild: false,
+            dropped: false,
+            node: {
+              id: 0,
+              text: text.slice(0, 64),
+              desc: desc.slice(0, 64),
+              res_id: resId.slice(0, 48),
+              role: editable ? "input" : scrollable ? "scroll" : (clickable || checkable || longClickable) ? "button" : "text",
+              clickable,
+              editable,
+              scrollable,
+              enabled,
+              checkable,
+              checked,
+              selected,
+              focused,
+              long_clickable: longClickable,
+              password,
+              cx,
+              cy,
+              bounds: [Math.round(cx1 * sx), Math.round(cy1 * sy), Math.round(cx2 * sx), Math.round(cy2 * sy)],
+            },
+          };
+          entries.push(entry);
+          // Track direct/nested child labels under nearest open empty clickable wrapper.
+          for (let i = stack.length - 1; i >= 0; i -= 1) {
+            const anc = stack[i]?.entry;
+            if (!anc) continue;
+            if (interactive) anc.hasInteractiveChild = true;
+            if (anc.isEmptyWrapper) {
+              if (!interactive && (text || desc)) anc.childLabels.push(entry);
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (!selfClosing) stack.push({ entry, parent });
   }
-  return nodes;
+
+  // Collapse clickable empty wrapper + single non-interactive child label into one node.
+  for (const e of entries) {
+    if (e.isEmptyWrapper && !e.hasInteractiveChild && e.childLabels.length === 1) {
+      const child = e.childLabels[0];
+      e.node.text = child.node.text;
+      e.node.desc = child.node.desc;
+      if (!e.node.res_id && child.node.res_id) e.node.res_id = child.node.res_id;
+      if (child.node.password) e.node.password = true;
+      child.dropped = true;
+    }
+  }
+
+  // Prioritize interactive nodes over static labels before hitting maxElements, preserving document order.
+  const active = entries.filter((e) => !e.dropped);
+  const interactiveList = active.filter((e) => e.interactive);
+  const staticList = active.filter((e) => !e.interactive);
+  const selected = interactiveList.length >= maxElements
+    ? interactiveList.slice(0, maxElements)
+    : [...interactiveList, ...staticList.slice(0, maxElements - interactiveList.length)];
+  selected.sort((a, b) => a.order - b.order);
+  return selected.map((e, i) => ({ ...e.node, id: i + 1 }));
 }
 
 /**
@@ -161,7 +268,13 @@ export function formatElementTable(elements, maxChars = 2400) {
   for (const el of elements) {
     const label = el.text || el.desc || el.res_id || el.role;
     const extra = el.text && el.desc && el.desc !== el.text ? ` (${el.desc})` : "";
-    const line = `[${el.id}] ${el.role} "${label}"${extra} @(${el.cx},${el.cy})`;
+    const flags = [
+      el.checked ? "[checked]" : "",
+      el.selected ? "[selected]" : "",
+      el.focused ? "[focused]" : "",
+      el.enabled === false ? "[disabled]" : "",
+    ].filter(Boolean).join(" ");
+    const line = `[${el.id}] ${el.role} "${label}"${extra}${flags ? ` ${flags}` : ""} @(${el.cx},${el.cy})`;
     if (len + line.length + 1 > maxChars) break;
     lines.push(line);
     len += line.length + 1;
@@ -290,14 +403,4 @@ export async function dumpAndroidHierarchyDetailed({
 export async function dumpAndroidHierarchy(options = {}) {
   const { xml } = await dumpAndroidHierarchyDetailed(options);
   return xml;
-}
-
-export class FrameChangeTracker {
-  constructor() { this.lastHash = ""; }
-  check(buf) {
-    const hash = frameDigest(buf);
-    const changed = hash !== this.lastHash;
-    this.lastHash = hash;
-    return { hash, changed };
-  }
 }
