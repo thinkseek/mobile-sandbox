@@ -24,7 +24,6 @@ export function waitForProcClose(proc, timeoutMs) {
       resolve();
     };
     const timer = setTimeout(finish, timeoutMs);
-    timer.unref?.();
     proc.once("close", finish);
   });
 }

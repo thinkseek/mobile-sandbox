@@ -5446,4 +5446,12 @@ test("Wave 1A R4 regressions: declaration-only XML fail-closed, RL single fallba
     realClient.close();
     await new Promise((r) => h2Srv.close(r));
   }
+
+  // 18) waitForProcClose keeps its short timeout ref'd so awaited stop() reaches SIGKILL escalation on silent procs.
+  const { EventEmitter } = await import("node:events");
+  const { waitForProcClose } = await import("../src/adb_shell.mjs");
+  const silentProc = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null });
+  const tWait = Date.now();
+  await waitForProcClose(silentProc, 40);
+  assert.ok(Date.now() - tWait >= 30, "waitForProcClose must wait for timeoutMs when proc stays silent");
 });
