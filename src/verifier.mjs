@@ -339,6 +339,12 @@ export async function evaluateRubricPacked({
     for (const item of essential) {
       if (first.essential[item.id] !== second.essential[item.id]) judgeConfident = false;
     }
+    for (const item of important) {
+      if (first.important[item.id] !== second.important[item.id]) judgeConfident = false;
+    }
+    for (const item of optional) {
+      if (first.optional[item.id] !== second.optional[item.id]) judgeConfident = false;
+    }
     for (const item of pitfall) {
       if (first.pitfall[item.id] !== second.pitfall[item.id]) judgeConfident = false;
     }

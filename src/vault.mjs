@@ -60,6 +60,32 @@ export class AccountVault {
     return this;
   }
 
+  _withLock(fn) {
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
+    const lockPath = `${this.filePath}.lock`;
+    const deadline = Date.now() + 50;
+    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    let lockFd = -1;
+    while (true) {
+      try {
+        lockFd = fs.openSync(lockPath, "wx", 0o600);
+        break;
+      } catch (err) {
+        if (err?.code !== "EEXIST") throw err;
+        if (Date.now() >= deadline) {
+          throw new Error(`vault lock busy: ${lockPath}`);
+        }
+        Atomics.wait(sleepBuf, 0, 0, 5);
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      try { fs.closeSync(lockFd); } catch {}
+      try { fs.unlinkSync(lockPath); } catch {}
+    }
+  }
+
   save() {
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
     const tmp = `${this.filePath}.${randomUUID()}.tmp`;
@@ -68,6 +94,7 @@ export class AccountVault {
       try {
         fs.fchmodSync(fd, 0o600);
         fs.writeFileSync(fd, JSON.stringify(this.entries, null, 2) + "\n");
+        fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
       }
@@ -81,13 +108,16 @@ export class AccountVault {
   set(id, { app = "", username = "", password = "", phone = "", email = "", snapshot = "", notes = "" } = {}) {
     const cleanId = String(id || "").trim();
     if (!/^[a-zA-Z0-9._-]{1,48}$/.test(cleanId)) throw new Error("invalid vault account id");
-    this.entries[cleanId] = {
-      app: String(app), username: String(username), password: String(password),
-      phone: String(phone), email: String(email), snapshot: String(snapshot),
-      notes: String(notes), updated_at: new Date().toISOString(),
-    };
-    this.save();
-    return this.summary(cleanId);
+    return this._withLock(() => {
+      this.load();
+      this.entries[cleanId] = {
+        app: String(app), username: String(username), password: String(password),
+        phone: String(phone), email: String(email), snapshot: String(snapshot),
+        notes: String(notes), updated_at: new Date().toISOString(),
+      };
+      this.save();
+      return this.summary(cleanId);
+    });
   }
 
   get(id) {
@@ -95,9 +125,12 @@ export class AccountVault {
   }
 
   delete(id) {
-    const ok = Object.hasOwn(this.entries, id);
-    if (ok) { delete this.entries[id]; this.save(); }
-    return ok;
+    return this._withLock(() => {
+      this.load();
+      const ok = Object.hasOwn(this.entries, id);
+      if (ok) { delete this.entries[id]; this.save(); }
+      return ok;
+    });
   }
 
   summary(id) {

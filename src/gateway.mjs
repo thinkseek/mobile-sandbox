@@ -133,7 +133,8 @@ class PersistentJpegEncoder {
 export class FrameBroadcaster {
   constructor({ grpc, width, height, ffmpegBin = findFfmpegBin(), qv = 8, shouldStop = null }) {
     Object.assign(this, {
-      grpc, width, height, qv, shouldStop, clients: new Set(), abortCtrl: null,
+      grpc, width, height, qv, shouldStop, clients: new Set(), draining: new WeakSet(),
+      pendingFrames: new WeakMap(), maxClientBufferBytes: 4 * 1024 * 1024, abortCtrl: null,
       lastFrame: null, lastHash: "", cacheEpoch: 0, lastEncodeMs: 0, serverFps: 0, skippedDuplicates: 0,
       encoder: ffmpegBin ? new PersistentJpegEncoder({ ffmpegBin, width, height, qv }) : null,
     });
@@ -152,6 +153,8 @@ export class FrameBroadcaster {
     if (this.lastFrame) this._writeFrame(res, this.lastFrame);
     const cleanup = () => {
       this.clients.delete(res);
+      this.draining.delete(res);
+      this.pendingFrames.delete(res);
       if (this.clients.size === 0) this.stop();
     };
     req.on("close", cleanup);
@@ -160,12 +163,45 @@ export class FrameBroadcaster {
     if (!this.abortCtrl) this._start();
   }
   _writeFrame(res, buf) {
+    if (res.destroyed || res.writableEnded) {
+      this.clients.delete(res);
+      this.draining.delete(res);
+      this.pendingFrames.delete(res);
+      return;
+    }
     const ct = this.useRgbaJpeg ? "image/jpeg" : "image/png";
+    const header = Buffer.from(`--${BOUNDARY}\r\nContent-Type: ${ct}\r\nContent-Length: ${buf.length}\r\n\r\n`);
+    const projectedBytes = (res.writableLength || 0) + header.length + buf.length + 2;
+    if (projectedBytes > this.maxClientBufferBytes) {
+      this.clients.delete(res);
+      this.draining.delete(res);
+      this.pendingFrames.delete(res);
+      try { res.destroy(); } catch {}
+      return;
+    }
+    if (this.draining.has(res) || res.writableNeedDrain) {
+      this.pendingFrames.set(res, buf);
+      return;
+    }
+    const chunk = Buffer.concat([header, buf, Buffer.from("\r\n")]);
     try {
-      res.write(`--${BOUNDARY}\r\nContent-Type: ${ct}\r\nContent-Length: ${buf.length}\r\n\r\n`);
-      res.write(buf);
-      res.write("\r\n");
-    } catch { this.clients.delete(res); }
+      const ok = res.write(chunk);
+      if (ok === false) {
+        this.draining.add(res);
+        res.once?.("drain", () => {
+          this.draining.delete(res);
+          const pending = this.pendingFrames.get(res);
+          if (pending !== undefined && this.clients.has(res)) {
+            this.pendingFrames.delete(res);
+            this._writeFrame(res, pending);
+          }
+        });
+      }
+    } catch {
+      this.clients.delete(res);
+      this.draining.delete(res);
+      this.pendingFrames.delete(res);
+    }
   }
   async _start() {
     const ctrl = new AbortController();
