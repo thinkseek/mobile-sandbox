@@ -453,6 +453,9 @@ export function createSandboxGateway({
   vlmToken = "",
   vlmReasoningEffort = "",
 } = {}) {
+  if (vlmReasoningEffort !== undefined && vlmReasoningEffort !== null && typeof vlmReasoningEffort !== "string") {
+    throw new Error("invalid vlmReasoningEffort: must be a string (none|minimal|low|medium|high)");
+  }
   const defaultVlmReasoningEffort = String(vlmReasoningEffort || "").trim().toLowerCase();
   if (defaultVlmReasoningEffort && !ALLOWED_VLM_REASONING_EFFORTS.has(defaultVlmReasoningEffort)) {
     throw new Error(`invalid vlmReasoningEffort: ${vlmReasoningEffort} (must be one of none|minimal|low|medium|high)`);
@@ -553,7 +556,17 @@ export function createSandboxGateway({
       || slot.autoPaused
     ) return;
     Promise.resolve()
-      .then(() => slot.uiDaemon.warmUp({ adbBin, serial: slot.adbSerial, execAdb }))
+      .then(() => {
+        if (
+          closed
+          || slot.autoPaused
+          || !slot.uiDaemon
+          || typeof slot.uiDaemon.warmUp !== "function"
+          || slot.uiDaemon.running
+          || !fastHierarchyEnabled()
+        ) return;
+        return slot.uiDaemon.warmUp({ adbBin, serial: slot.adbSerial, execAdb });
+      })
       .catch(() => {});
   };
 
@@ -1415,8 +1428,14 @@ export function createSandboxGateway({
         }
         let reqTimeoutMs = 0;
         if (b.timeout_ms !== undefined && b.timeout_ms !== null) {
-          if (typeof b.timeout_ms !== "number" || !Number.isFinite(b.timeout_ms) || b.timeout_ms < 0 || b.timeout_ms > 600_000) {
-            return sendJson(res, 400, { ok: false, error: "invalid_timeout_ms", message: "timeout_ms must be a finite number between 0 and 600000" });
+          if (
+            typeof b.timeout_ms !== "number"
+            || !Number.isFinite(b.timeout_ms)
+            || b.timeout_ms < 0
+            || (b.timeout_ms > 0 && b.timeout_ms < 1)
+            || b.timeout_ms > 600_000
+          ) {
+            return sendJson(res, 400, { ok: false, error: "invalid_timeout_ms", message: "timeout_ms must be 0 or a finite number between 1 and 600000" });
           }
           reqTimeoutMs = Math.trunc(b.timeout_ms);
         }
