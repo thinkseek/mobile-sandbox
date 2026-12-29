@@ -6738,3 +6738,298 @@ test("Wave 3 hardening & perf: credential gates, UTF-8 chunking, full RL digest,
   });
   assert.equal(carryDumpCalls, 1, "carryFrame with identical interior digest must skip redundant hierarchy dump");
 });
+
+test("Wave 4 perf & gateway wiring: UiHierarchyDaemon.warmUp, grpc KVM cache, and /agent/run vlmToken/reasoning_effort/timeout_ms", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+  const { UiHierarchyDaemon } = await import("../src/fast_hierarchy.mjs");
+
+  // 1. UiHierarchyDaemon.warmUp starts once and subsequent dump() reuses the warm process.
+  let spawns = 0;
+  const fakeSpawn = () => {
+    spawns += 1;
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const proc = Object.assign(new EventEmitter(), {
+      stdin, stdout, stderr, exitCode: null, signalCode: null,
+      kill(sig) {
+        if (this.exitCode !== null || this.signalCode !== null) return;
+        this.signalCode = sig || "SIGKILL";
+        stdout.end();
+        this.emit("close", null, this.signalCode);
+      },
+    });
+    let inBuf = "";
+    stdin.on("data", (chunk) => {
+      inBuf += String(chunk);
+      let nl;
+      while ((nl = inBuf.indexOf("\n")) >= 0) {
+        const line = inBuf.slice(0, nl).trim();
+        inBuf = inBuf.slice(nl + 1);
+        if (line === "DUMP") {
+          const xml = '<hierarchy><node text="Warm" clickable="true" bounds="[0,0][100,100]"/></hierarchy>';
+          stdout.write(`OK ${Buffer.byteLength(xml)}\n${xml}\n`);
+        } else if (line === "QUIT") {
+          proc.exitCode = 0;
+          stdout.end();
+          proc.emit("close", 0, null);
+        }
+      }
+    });
+    queueMicrotask(() => stdout.write("READY\n"));
+    return proc;
+  };
+  const daemon = new UiHierarchyDaemon({ spawnImpl: fakeSpawn, skipJarSync: true, idleTimeoutMs: 5_000 });
+  try {
+    assert.equal(await daemon.warmUp({ adbBin: "adb", serial: "emulator-5570", execAdb: async () => ({ stdout: "", stderr: "" }) }), true);
+    assert.equal(spawns, 1);
+    assert.equal(await daemon.warmUp({ adbBin: "adb", serial: "emulator-5570", execAdb: async () => ({ stdout: "", stderr: "" }) }), true);
+    assert.equal(spawns, 1, "second warmUp on same serial must be a no-op");
+    const dumped = await daemon.dump({ adbBin: "adb", serial: "emulator-5570", execAdb: async () => ({ stdout: "", stderr: "" }) });
+    assert.equal(spawns, 1, "dump() must reuse already-warmed daemon without respawning");
+    assert.match(dumped.xml, /Warm/);
+
+    // Dead-but-not-yet-detached proc must respawn on warmUp rather than reporting false warm.
+    daemon._proc.exitCode = 1;
+    assert.equal(await daemon.warmUp({ adbBin: "adb", serial: "emulator-5570", execAdb: async () => ({ stdout: "", stderr: "" }) }), true);
+    assert.equal(spawns, 2, "warmUp must respawn if cached _proc has already exited");
+
+    // verifySerial returning empty must abort warmUp without spawning.
+    await daemon.stop();
+    const spawnsBeforeUnverified = spawns;
+    assert.equal(await daemon.warmUp({
+      adbBin: "adb",
+      serial: "emulator-5570",
+      execAdb: async () => ({ stdout: "", stderr: "" }),
+      verifySerial: async () => "",
+    }), false);
+    assert.equal(spawns, spawnsBeforeUnverified, "warmUp with empty verifySerial must not spawn");
+  } finally {
+    await daemon.stop();
+  }
+
+  // 2. detectBackendKvm caches valid vm_config status per grpc object via WeakMap, and skips transient/partial objects.
+  let statusCalls = 0;
+  const cachedGrpc = {
+    width: 360, height: 640,
+    async getStatus() { statusCalls += 1; return { vm_config: { hypervisor: "KVM" } }; },
+    async getScreenshot() { return TINY_PNG; },
+  };
+  const doneFetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"done","summary":"ok"}' } }] }), { status: 200 });
+  await runVisionTask({ goal: "t1", maxSteps: 1, perception: "vision", settleMs: 100, grpc: cachedGrpc, installedPackages: [], fetchImpl: doneFetch });
+  await runVisionTask({ goal: "t2", maxSteps: 1, perception: "vision", settleMs: 100, grpc: cachedGrpc, installedPackages: [], fetchImpl: doneFetch });
+  assert.equal(statusCalls, 1, "getStatus() must be cached across runVisionTask calls for the same grpc client");
+
+  // Failed or partial ({} without vm_config) getStatus() must NOT be cached so recovery works.
+  let failStatusCalls = 0;
+  const flakyGrpc = {
+    width: 360, height: 640,
+    async getStatus() {
+      failStatusCalls += 1;
+      if (failStatusCalls === 1) throw new Error("transient");
+      if (failStatusCalls === 2) return {};
+      return { vm_config: { hypervisor: "KVM" } };
+    },
+    async getScreenshot() { return TINY_PNG; },
+  };
+  await runVisionTask({ goal: "f1", maxSteps: 1, perception: "vision", settleMs: 100, grpc: flakyGrpc, installedPackages: [], fetchImpl: doneFetch });
+  await runVisionTask({ goal: "f2", maxSteps: 1, perception: "vision", settleMs: 100, grpc: flakyGrpc, installedPackages: [], fetchImpl: doneFetch });
+  await runVisionTask({ goal: "f3", maxSteps: 1, perception: "vision", settleMs: 100, grpc: flakyGrpc, installedPackages: [], fetchImpl: doneFetch });
+  await runVisionTask({ goal: "f4", maxSteps: 1, perception: "vision", settleMs: 100, grpc: flakyGrpc, installedPackages: [], fetchImpl: doneFetch });
+  assert.equal(failStatusCalls, 3, "thrown and partial getStatus() must retry, then cache after valid vm_config");
+
+  // 2b. Custom dumpHierarchy must NOT invoke uiDaemon.warmUp (avoids UiAutomation collision);
+  // default dumpHierarchy forwards verifySerial to warmUp; runVerifiedLoop handles sync-throwing getScreenshot safely.
+  let customWarmCalls = 0;
+  const unusedDaemon = { running: false, warmUp() { customWarmCalls += 1; return Promise.resolve(true); }, async dump() { throw new Error("unexpected daemon dump"); } };
+  await runVisionTask({
+    goal: "custom dumper precedence",
+    maxSteps: 1,
+    perception: "hybrid",
+    adbSerial: "emulator-5572",
+    grpc: cachedGrpc,
+    installedPackages: [],
+    uiDaemon: unusedDaemon,
+    dumpHierarchy: async () => "<hierarchy></hierarchy>",
+    fetchImpl: doneFetch,
+  });
+  assert.equal(customWarmCalls, 0, "custom dumpHierarchy must not trigger uiDaemon.warmUp");
+
+  let verifiedWarmArgs = null;
+  const verifyFn = async () => "emulator-5572";
+  const defaultDaemon = {
+    running: false,
+    warmUp(opts) { verifiedWarmArgs = opts; return Promise.resolve(true); },
+    async dump() { return { xml: "<hierarchy></hierarchy>", method: "daemon" }; },
+  };
+  await runVisionTask({
+    goal: "default dumper forwards verifySerial",
+    maxSteps: 1,
+    perception: "hybrid",
+    adbSerial: "emulator-5572",
+    grpc: cachedGrpc,
+    installedPackages: [],
+    uiDaemon: defaultDaemon,
+    verifySerial: verifyFn,
+    fetchImpl: doneFetch,
+  });
+  assert.equal(verifiedWarmArgs?.verifySerial, verifyFn, "runVisionTask must forward verifySerial to warmUp");
+
+  let loopBeforeShotCalls = 0;
+  const loopRes = await runVerifiedLoop({
+    goal: "loop overlap + sync-safe beforePng",
+    maxAttempts: 1,
+    maxSteps: 1,
+    perception: "vision",
+    settleMs: 0,
+    installedPackages: [],
+    grpc: {
+      width: 360, height: 640,
+      getScreenshot(opts) {
+        loopBeforeShotCalls += 1;
+        if (opts?.format === 0) throw new Error("sync screenshot boom");
+        return Promise.resolve(TINY_PNG);
+      },
+    },
+    fetchImpl: doneFetch,
+    verifyAttempt: async ({ beforePng }) => {
+      assert.equal(beforePng, null, "sync-throwing beforePng must resolve safely to null");
+      return { verification: { verdict: "pass", passed: true, score: 1 }, evidence: {}, meta: {} };
+    },
+  });
+  assert.equal(loopRes.verification.passed, true);
+  assert.ok(loopBeforeShotCalls >= 1);
+
+  // 3. Constructor validates vlmReasoningEffort; gateway /agent/run forwards vlmToken/effort/timeout/max_tokens,
+  // warms up slot.uiDaemon on /snapshot load & /agent/run (sync-throw safe), and skips warmUp with custom dumpHierarchy or after close().
+  assert.throws(() => createSandboxGateway({ vlmReasoningEffort: "bogus", fleet: [{ id: "u1", grpcUrl: "http://127.0.0.1:8554" }] }), /invalid vlmReasoningEffort/);
+
+  const seenVlmReqs = [];
+  let customGwWarms = 0;
+  const gw = createSandboxGateway({
+    host: "127.0.0.1", port: 0, token: "gw-w4", idlePauseMs: 0, verifySnapshotAdb: false,
+    vlmUrl: "http://127.0.0.1:19999/v1/chat/completions",
+    vlmModel: "deepseek-v4.1-flash-1214",
+    vlmToken: "secret-vlm-tok-w4",
+    vlmReasoningEffort: "low",
+    fleet: [{
+      id: "u1", avd: "sandbox_u1", adbSerial: "emulator-5574", width: 360, height: 640,
+      grpcClient: {
+        width: 360, height: 640,
+        async getVmState() { return { code: 0, state: "RUNNING" }; },
+        async setVmState() { return { code: 0, state: "RUNNING" }; },
+        async getScreenshot() { return TINY_PNG; },
+        async loadSnapshot(name) { return { success: true, name }; },
+        close() {},
+      },
+    }],
+    uiDaemonFactory: () => ({ running: false, warmUp() { customGwWarms += 1; return Promise.resolve(true); }, async stop() {} }),
+    execAdb: async () => ({ stdout: "", stderr: "" }),
+    dumpHierarchy: async () => "<hierarchy></hierarchy>",
+    fetchImpl: async (_url, opts) => {
+      seenVlmReqs.push({ auth: opts.headers?.Authorization, body: JSON.parse(opts.body) });
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"done","summary":"ok"}' } }] }), { status: 200 });
+    },
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  const post = (p, body) => fetch(`${base}${p}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Sandbox-Token": "gw-w4" },
+    body: JSON.stringify(body),
+  });
+  try {
+    assert.equal((await post("/agent/run", { goal: "x", vlm_reasoning_effort: "invalid" })).status, 400);
+    assert.equal((await post("/agent/run", { goal: "x", vlm_reasoning_effort: [] })).status, 400);
+    assert.equal((await post("/agent/run", { goal: "x", timeout_ms: -5 })).status, 400);
+    assert.equal((await post("/agent/run", { goal: "x", timeout_ms: "1000" })).status, 400);
+    assert.equal((await post("/agent/run", { goal: "x", vlm_max_tokens: 16 })).status, 400);
+
+    const r1 = await post("/agent/run", { goal: "use default effort", perception: "vision", settle_ms: 0 });
+    assert.equal(r1.status, 200);
+    assert.equal(seenVlmReqs[0].auth, "Bearer secret-vlm-tok-w4");
+    assert.equal(seenVlmReqs[0].body.reasoning_effort, "low");
+
+    const r2 = await post("/agent/run", { goal: "override effort", perception: "vision", settle_ms: 0, vlm_reasoning_effort: "none", vlm_max_tokens: 256, timeout_ms: 30_000 });
+    assert.equal(r2.status, 200);
+    assert.equal(seenVlmReqs[1].body.reasoning_effort, "none");
+    assert.equal(seenVlmReqs[1].body.max_tokens, 256);
+
+    assert.equal((await post("/snapshot", { action: "load", name: "pa_ready" })).status, 200);
+    assert.equal(customGwWarms, 0, "custom dumpHierarchy gateway must not warm up uiDaemon");
+  } finally {
+    await gw.close();
+  }
+
+  // 4. Default dumpHierarchy gateway warms up slot.uiDaemon on /snapshot load and /agent/run (surviving sync throw),
+  // and does not spawn after close().
+  const defaultGwWarms = [];
+  let releaseSnapLoad = null;
+  const gwDefault = createSandboxGateway({
+    host: "127.0.0.1", port: 0, token: "gw-w4b", idlePauseMs: 0, verifySnapshotAdb: false,
+    fleet: [{
+      id: "u1", avd: "sandbox_u1", adbSerial: "emulator-5576", width: 360, height: 640,
+      grpcClient: {
+        width: 360, height: 640,
+        async getVmState() { return { code: 0, state: "RUNNING" }; },
+        async setVmState() { return { code: 0, state: "RUNNING" }; },
+        async getScreenshot() { return TINY_PNG; },
+        async loadSnapshot(name) {
+          if (name === "hang_until_close") {
+            await new Promise((r) => { releaseSnapLoad = r; });
+          }
+          return { success: true, name };
+        },
+        close() {},
+      },
+    }],
+    uiDaemonFactory: () => ({
+      running: false,
+      warmUp(opts) {
+        defaultGwWarms.push(opts.serial);
+        if (defaultGwWarms.length === 1) throw new Error("sync warmup boom");
+        return Promise.resolve(true);
+      },
+      async dump() { return { xml: "<hierarchy></hierarchy>", method: "daemon" }; },
+      async stop() {},
+    }),
+    execAdb: async () => ({ stdout: "", stderr: "" }),
+    fetchImpl: doneFetch,
+  });
+  await new Promise((r) => gwDefault.server.listen(0, "127.0.0.1", r));
+  const baseDef = `http://127.0.0.1:${gwDefault.server.address().port}`;
+  try {
+    const snapRes = await fetch(`${baseDef}/snapshot`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Token": "gw-w4b" },
+      body: JSON.stringify({ action: "load", name: "pa_ready" }),
+    });
+    assert.equal(snapRes.status, 200, "sync-throwing warmUp on /snapshot load must not fail response");
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(defaultGwWarms, ["emulator-5576"]);
+
+    const runRes = await fetch(`${baseDef}/agent/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Token": "gw-w4b" },
+      body: JSON.stringify({ goal: "warm default", perception: "hybrid", max_steps: 1, settle_ms: 0 }),
+    });
+    assert.equal(runRes.status, 200);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(defaultGwWarms.length, 2, "/agent/run must trigger warmUp on default dumpHierarchy");
+
+    const inFlightSnap = fetch(`${baseDef}/snapshot`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Token": "gw-w4b" },
+      body: JSON.stringify({ action: "load", name: "hang_until_close" }),
+    }).catch(() => null);
+    while (!releaseSnapLoad) await new Promise((r) => setTimeout(r, 5));
+    const closePromise = gwDefault.close();
+    releaseSnapLoad();
+    await Promise.allSettled([closePromise, inFlightSnap]);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(defaultGwWarms.length, 2, "in-flight /snapshot load finishing after close() must not warmUp");
+  } finally {
+    await gwDefault.close().catch(() => {});
+  }
+});

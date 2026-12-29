@@ -186,9 +186,11 @@ export class UiHierarchyDaemon extends PersistentAdbProcess {
   async _ensureStarted(gen, { adbBin, serial, execAdb, verifySerial = null }) {
     await this._stopPromise;
     if (gen !== this._generation) throw this._stoppedError();
-    if (this._proc && this._activeSerial === serial) return;
-    if (this._proc && this._activeSerial !== serial) {
-      const old = this._detachActive(this._stoppedError("ui hierarchy daemon serial changed"));
+    if (this.running && this._activeSerial === serial) return;
+    if (this._proc && (!this.running || this._activeSerial !== serial)) {
+      const old = this._detachActive(this._stoppedError(
+        this._activeSerial !== serial ? "ui hierarchy daemon serial changed" : "ui hierarchy daemon exited",
+      ));
       this._pushedSerial = "";
       await this._terminateProc(old.proc);
     }
@@ -290,6 +292,24 @@ export class UiHierarchyDaemon extends PersistentAdbProcess {
       await waitForProcClose(proc, 250);
       throw err;
     }
+  }
+
+  warmUp({ adbBin, serial, execAdb, verifySerial = null } = {}) {
+    const cleanSerial = String(serial || "").trim();
+    if (!cleanSerial) return Promise.resolve(false);
+    return this._enqueue(async (callGen) => {
+      this._clearIdleTimer();
+      if (callGen !== this._generation) return false;
+      let targetSerial = cleanSerial;
+      if (verifySerial) {
+        const verified = String(await verifySerial() || "").trim();
+        if (callGen !== this._generation || !verified) return false;
+        targetSerial = verified;
+      }
+      if (this.running && this._activeSerial === targetSerial) return true;
+      await this._ensureStarted(callGen, { adbBin, serial: targetSerial, execAdb, verifySerial });
+      return callGen === this._generation && this.running;
+    }).catch(() => false);
   }
 
   dump({ adbBin, serial, execAdb, verifySerial = null, timeoutMs = this._dumpTimeoutMs } = {}) {

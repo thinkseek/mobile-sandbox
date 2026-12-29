@@ -520,11 +520,11 @@ export function parseAgentAction(rawText, {
 const buildSystemPrompt = (w, h, _hybrid) => [
   `Mobile sandbox GUI operator (${w}x${h}). Reply with ONE valid JSON object only:`,
   '{"thought":"brief","label":"short description","action":"tap"|"long_press"|"swipe"|"type"|"clear_text"|"key"|"open_app"|"open_url"|"wait"|"done"|"need_human","element_id":int,"x":int,"y":int,"x2":int,"y2":int,"text":str,"replace":bool,"submit":bool,"key":str,"package":str,"page":str,"url":str,"ms":int,"memory":"updated working notes","summary":str,"reason":str}',
-  `1. Grounding: when UI Nodes and [id] SoM badges are shown on the frame, prefer element_id for tap/long_press/type; otherwise (or when falling back to coordinates) use x in [0,${w}], y in [0,${h}] reading the 100px labeled cyan coordinate grid (and red crosshair marking your previous tap when shown). Keys: GoBack/GoHome/AppSwitch/Enter/Backspace.`,
-  "2. Use open_app with an EXACT package from Installed Apps (or com.android.settings with optional page=wifi|display|apps|battery|storage|date|about) or open_url for http(s) pages.",
+  `1. Grounding: when UI Nodes and [id] SoM badges are shown on the frame, prefer element_id for tap/long_press/type; otherwise (or when falling back to coordinates) use x in [0,${w}], y in [0,${h}] reading the 100px labeled cyan coordinate grid (and red crosshair marking your previous tap when shown). If a target toggle/row is clipped near the bottom edge (y > ${Math.round(h * 0.88)}), swipe up once to center it before tapping. Keys: GoBack/GoHome/AppSwitch/Enter/Backspace.`,
+  "2. Use open_app with an EXACT package from Installed Apps (or com.android.settings with optional page=network|wifi|bluetooth|display|sound|apps|battery|storage|date|about — prefer page=... over manual scrolling inside Settings) or open_url for http(s) pages.",
   "3. FAST FORM FILLING & MEMORY: pass x,y (or element_id) directly inside action=\"type\" to tap-focus AND enter text in ONE step (avoid separate tap + type); only set replace:true when overwriting NON-EMPTY existing text. Keep your full structured checklist/extracted values in `memory` across app switches. Use `submit:true` for Enter and `long_press` for context/multi-select menus.",
-  '4. Do NOT loop on "wait" if the screen is unchanged; take a concrete UI action. Once EVERY part of the goal is satisfied and saved, return action="done" with an accurate summary.',
-  '5. Safety gate: on login passwords, CAPTCHAs, anti-bot challenges, or payment confirmation, NEVER bypass or fabricate; return action="need_human".',
+  '4. Do NOT emit needless "wait" steps when the screen is already loaded or unchanged; take a concrete UI action. Once EVERY part of the goal is satisfied and saved, return action="done" with an accurate summary.',
+  '5. Safety gate: when the task or active flow requires login passwords, CAPTCHAs, anti-bot challenges, OTP entry, or payment confirmation, NEVER bypass or fabricate; return action="need_human". Ignore unrelated passive notification banners when executing benign tasks.',
 ].join("\n");
 
 function parseRetryDelayMs(res, rawBody, attempt) {
@@ -757,6 +757,7 @@ async function executeAction(act, { grpc, adbBin, adbSerial, execAdb, adbShell =
 
 const HW_ACCEL_HYPERVISOR_RE = /^(?:KVM|HVF|WHPX|HAXM|GVM|AEHD)$/i;
 const PNG_MAGIC = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const grpcKvmCache = new WeakMap();
 
 function extractRgb24Pixels(decoded, width, height) {
   if (!decoded || decoded.width !== width || decoded.height !== height) return null;
@@ -999,7 +1000,7 @@ export async function runVisionTask({
   vlmHeight = Math.min(height, Number(process.env.MOBILE_SANDBOX_VLM_HEIGHT || process.env.PA_PHONE_VLM_HEIGHT || 640)),
   kvCache = kvCacheEnabled(), kvCacheMaxTurns = DEFAULT_KV_CACHE_MAX_TURNS, kvCacheState = null,
   settleMs = 500, timeoutMs = 0, deadlineMs = 0, coordinateGrid = true, installedPackages = null, fetchImpl = fetch, execAdb = runAdb, dumpHierarchy = dumpAndroidHierarchy,
-  uiDaemon = null, adbShell = null, kvm = null,
+  uiDaemon = null, verifySerial = null, adbShell = null, kvm = null,
   archiveDir = String(process.env.MOBILE_SANDBOX_ARCHIVE_DIR || process.env.PA_PHONE_ARCHIVE_DIR || "").trim(),
   archiveFileName = "agent-trace.jsonl",
   systemPromptBuilder = buildSystemPrompt,
@@ -1064,6 +1065,7 @@ export async function runVisionTask({
         serial: effectiveSerial,
         execAdb,
         dumpHierarchy,
+        verifySerial,
         canOwnDaemon: true,
       })
     : { dump: dumpHierarchy, ownedDaemon: null, stop: () => Promise.resolve() };
@@ -1072,6 +1074,7 @@ export async function runVisionTask({
     if (settleMs <= 0) return Promise.resolve(false);
     if (typeof kvm === "boolean") return Promise.resolve(kvm);
     if (typeof grpc?.kvm === "boolean") return Promise.resolve(grpc.kvm);
+    if (grpc && typeof grpc === "object" && grpcKvmCache.has(grpc)) return Promise.resolve(grpcKvmCache.get(grpc));
     if (typeof grpc?.getStatus !== "function") return Promise.resolve(false);
     const probeMs = effectiveDeadline > 0
       ? Math.min(1000, Math.max(50, Math.floor((effectiveDeadline - Date.now()) / 4)))
@@ -1079,7 +1082,13 @@ export async function runVisionTask({
     let timer = null;
     const statusPromise = Promise.resolve()
       .then(() => grpc.getStatus(probeMs, { resetOnError: false }))
-      .then((s) => HW_ACCEL_HYPERVISOR_RE.test(String(s?.vm_config?.hypervisor || "")))
+      .then((s) => {
+        const isKvm = HW_ACCEL_HYPERVISOR_RE.test(String(s?.vm_config?.hypervisor || ""));
+        if (s && typeof s === "object" && s.vm_config && typeof s.vm_config === "object" && grpc && typeof grpc === "object") {
+          grpcKvmCache.set(grpc, isKvm);
+        }
+        return isKvm;
+      })
       .catch(() => false);
     const timeoutPromise = new Promise((resolve) => {
       timer = setTimeout(() => resolve(false), probeMs);
@@ -1089,14 +1098,20 @@ export async function runVisionTask({
       if (timer) clearTimeout(timer);
     });
   };
+
+  try {
+  const warmTarget = dumpHierarchy === dumpAndroidHierarchy ? (uiDaemon || resolvedDumper.ownedDaemon) : null;
+  if (hybrid && fastHierarchyEnabled() && effectiveSerial && typeof warmTarget?.warmUp === "function" && !warmTarget.running) {
+    Promise.resolve()
+      .then(() => warmTarget.warmUp({ adbBin, serial: effectiveSerial, execAdb, verifySerial }))
+      .catch(() => {});
+  }
   const [discoveredApps, resolvedKvm] = await Promise.all([
     Array.isArray(installedPackages)
       ? Promise.resolve(installedPackages.map((p) => String(p).trim()).filter(Boolean).slice(0, 40))
       : ((effectiveSerial || execAdb !== runAdb) ? listThirdPartyPackages({ adbBin, adbSerial: effectiveSerial, execAdb, adbShell }) : Promise.resolve([])),
     detectBackendKvm(),
   ]);
-
-  try {
   for (let stepNum = 1; stepNum <= limit; stepNum++) {
     if (effectiveDeadline > 0 && Date.now() >= effectiveDeadline) {
       status = "max_steps";
@@ -1488,12 +1503,6 @@ export async function runVerifiedLoop({
     ? new UiHierarchyDaemon({ idleTimeoutMs: 20_000 })
     : null;
   const sharedUiDaemon = uiDaemon || ownedLoopDaemon;
-  // P3: Hoist installedPackages discovery ONCE across all attempts in the verified loop.
-  const hoistedInstalledPackages = Array.isArray(runOpts.installedPackages)
-    ? runOpts.installedPackages.map((p) => String(p).trim()).filter(Boolean).slice(0, 40)
-    : ((effectiveSerial || loopExecAdb !== runAdb)
-        ? await listThirdPartyPackages({ adbBin: runOpts.adbBin || findAdbBin(), adbSerial: effectiveSerial, execAdb: loopExecAdb, adbShell: runOpts.adbShell || null })
-        : []);
   const attempts = [];
   let feedback = "";
   let consecutiveNoProgress = 0;
@@ -1505,6 +1514,33 @@ export async function runVerifiedLoop({
   let cumCompletionTokens = 0;
 
   try {
+  const warmTarget = loopDumpHierarchy === dumpAndroidHierarchy ? sharedUiDaemon : null;
+  if (hybrid && fastHierarchyEnabled() && effectiveSerial && typeof warmTarget?.warmUp === "function" && !warmTarget.running) {
+    Promise.resolve()
+      .then(() => warmTarget.warmUp({
+        adbBin: runOpts.adbBin || findAdbBin(),
+        serial: effectiveSerial,
+        execAdb: loopExecAdb,
+        verifySerial: runOpts.verifySerial || null,
+      }))
+      .catch(() => {});
+  }
+  // P3: Hoist installedPackages discovery ONCE across all attempts in the verified loop,
+  // overlapping with attempt-1 beforePng capture and UiHierarchyDaemon warm-up.
+  const firstBeforePngPromise = typeof runOpts.grpc?.getScreenshot === "function"
+    ? Promise.resolve()
+        .then(() => runOpts.grpc.getScreenshot({
+          width: runOpts.width || runOpts.grpc?.width || 540,
+          height: runOpts.height || runOpts.grpc?.height || 960,
+          format: 0,
+        }))
+        .catch(() => null)
+    : Promise.resolve(null);
+  const hoistedInstalledPackages = Array.isArray(runOpts.installedPackages)
+    ? runOpts.installedPackages.map((p) => String(p).trim()).filter(Boolean).slice(0, 40)
+    : ((effectiveSerial || loopExecAdb !== runAdb)
+        ? await listThirdPartyPackages({ adbBin: runOpts.adbBin || findAdbBin(), adbSerial: effectiveSerial, execAdb: loopExecAdb, adbShell: runOpts.adbShell || null })
+        : []);
   for (let attempt = 1; attempt <= cleanMaxAttempts; attempt += 1) {
     const tAttempt = Date.now();
     const kvBefore = sharedKvState
@@ -1516,11 +1552,13 @@ export async function runVerifiedLoop({
           comp: sharedKvState.completionTokens || 0,
         }
       : null;
-    const beforePng = await runOpts.grpc?.getScreenshot?.({
-      width: runOpts.width || runOpts.grpc?.width || 540,
-      height: runOpts.height || runOpts.grpc?.height || 960,
-      format: 0,
-    }).catch(() => null);
+    const beforePng = attempt === 1
+      ? await firstBeforePngPromise
+      : await runOpts.grpc?.getScreenshot?.({
+          width: runOpts.width || runOpts.grpc?.width || 540,
+          height: runOpts.height || runOpts.grpc?.height || 960,
+          format: 0,
+        }).catch(() => null);
 
     let result;
     try {

@@ -40,7 +40,7 @@ import {
   waitForAdbReady,
 } from "./driver_android.mjs";
 import { dumpAndroidHierarchy, frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
-import { UiHierarchyDaemon, resolveHierarchyDumper } from "./fast_hierarchy.mjs";
+import { UiHierarchyDaemon, fastHierarchyEnabled, resolveHierarchyDumper } from "./fast_hierarchy.mjs";
 import { PersistentAdbShell } from "./adb_shell.mjs";
 import { RlEnvironmentManager } from "./rl_env.mjs";
 import { launchAndroidPackage, runVerifiedLoop, runVisionTask, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
@@ -55,6 +55,7 @@ import {
 
 const SNAPSHOT_NAME_RE = /^[a-zA-Z0-9_-]{1,40}$/;
 const USER_ID_RE = /^[a-zA-Z0-9._-]{1,48}$/;
+const ALLOWED_VLM_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high"]);
 const MAX_JSON_BODY = 262_144;
 const BOUNDARY = "msframe";
 const JPEG_SOI = Buffer.from([0xff, 0xd8]);
@@ -449,10 +450,17 @@ export function createSandboxGateway({
   fetchImpl = fetch,
   vlmUrl,
   vlmModel,
+  vlmToken = "",
+  vlmReasoningEffort = "",
 } = {}) {
+  const defaultVlmReasoningEffort = String(vlmReasoningEffort || "").trim().toLowerCase();
+  if (defaultVlmReasoningEffort && !ALLOWED_VLM_REASONING_EFFORTS.has(defaultVlmReasoningEffort)) {
+    throw new Error(`invalid vlmReasoningEffort: ${vlmReasoningEffort} (must be one of none|minimal|low|medium|high)`);
+  }
   const rawFleet = validateAndNormalizeFleet(fleet || parseFleetFromEnv({ adbSerial, grpc }));
   const multiSlot = rawFleet.length > 1;
   const requireAdbVerify = verifySnapshotAdb === null ? (execAdb === runAdb) : Boolean(verifySnapshotAdb);
+  let closed = false;
 
   const slots = new Map();
   const userBindings = new Map();
@@ -532,6 +540,22 @@ export function createSandboxGateway({
     execAdb,
     dumpHierarchy,
   }).dump({ adbBin, serial: slot.adbSerial, execAdb, ...dOpts });
+
+  const maybeWarmUpSlotDaemon = (slot) => {
+    if (
+      closed
+      || dumpHierarchy !== dumpAndroidHierarchy
+      || !slot.uiDaemon
+      || typeof slot.uiDaemon.warmUp !== "function"
+      || slot.uiDaemon.running
+      || !fastHierarchyEnabled()
+      || !slot.adbSerial
+      || slot.autoPaused
+    ) return;
+    Promise.resolve()
+      .then(() => slot.uiDaemon.warmUp({ adbBin, serial: slot.adbSerial, execAdb }))
+      .catch(() => {});
+  };
 
   const requestedSlotId = (urlObj, req) => String(
     urlObj.searchParams.get("phone_id")
@@ -1317,6 +1341,9 @@ export function createSandboxGateway({
               if (requireAdbVerify && slot.adbSerial) {
                 adbReady = await waitForAdbReady({ adbBin, serial: slot.adbSerial, execAdb, timeoutMs: 15_000 });
               }
+              if (!adbReady || adbReady.ok) {
+                maybeWarmUpSlotDaemon(slot);
+              }
             }
             return sendJson(res, r.success ? 200 : 500, {
               ok: r.success, action, ...r, reset_ms: resetMs,
@@ -1374,6 +1401,32 @@ export function createSandboxGateway({
         const maxNoProgress = b.max_no_progress !== undefined ? Number(b.max_no_progress) : 2;
         if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 5) return sendJson(res, 400, { ok: false, error: "invalid_max_attempts" });
         if (!Number.isInteger(maxNoProgress) || maxNoProgress < 1 || maxNoProgress > 5) return sendJson(res, 400, { ok: false, error: "invalid_max_no_progress" });
+        let reqReasoningEffort = defaultVlmReasoningEffort;
+        if (b.vlm_reasoning_effort !== undefined && b.vlm_reasoning_effort !== null) {
+          if (typeof b.vlm_reasoning_effort !== "string") {
+            return sendJson(res, 400, { ok: false, error: "invalid_vlm_reasoning_effort", message: "vlm_reasoning_effort must be a string (none|minimal|low|medium|high)" });
+          }
+          // Empty/whitespace string explicitly inherits the gateway default.
+          const eff = b.vlm_reasoning_effort.trim().toLowerCase();
+          if (eff && !ALLOWED_VLM_REASONING_EFFORTS.has(eff)) {
+            return sendJson(res, 400, { ok: false, error: "invalid_vlm_reasoning_effort", message: "vlm_reasoning_effort must be one of none|minimal|low|medium|high" });
+          }
+          if (eff) reqReasoningEffort = eff;
+        }
+        let reqTimeoutMs = 0;
+        if (b.timeout_ms !== undefined && b.timeout_ms !== null) {
+          if (typeof b.timeout_ms !== "number" || !Number.isFinite(b.timeout_ms) || b.timeout_ms < 0 || b.timeout_ms > 600_000) {
+            return sendJson(res, 400, { ok: false, error: "invalid_timeout_ms", message: "timeout_ms must be a finite number between 0 and 600000" });
+          }
+          reqTimeoutMs = Math.trunc(b.timeout_ms);
+        }
+        let reqMaxTokens;
+        if (b.vlm_max_tokens !== undefined && b.vlm_max_tokens !== null) {
+          if (typeof b.vlm_max_tokens !== "number" || !Number.isInteger(b.vlm_max_tokens) || b.vlm_max_tokens < 128 || b.vlm_max_tokens > 4096) {
+            return sendJson(res, 400, { ok: false, error: "invalid_vlm_max_tokens", message: "vlm_max_tokens must be an integer 128..4096" });
+          }
+          reqMaxTokens = b.vlm_max_tokens;
+        }
         const verifyCfg = b.verify !== undefined && b.verify !== null ? normalizeVerifyConfig(b.verify) : null;
         if (maxAttempts > 1 && !verifyCfg) {
           return sendJson(res, 400, { ok: false, error: "verify_required_for_loop", message: "verify config is required when max_attempts > 1" });
@@ -1386,6 +1439,7 @@ export function createSandboxGateway({
         slot.inFlightWrites += 1;
         try {
           await slot.ensureAwake();
+          if ((b.perception || "hybrid") !== "vision") maybeWarmUpSlotDaemon(slot);
           let beforeSms = null;
           let beforeSmsFailed = false;
           if (verifyCfg?.checkSms) {
@@ -1397,21 +1451,36 @@ export function createSandboxGateway({
             }
           }
           const slotDump = (dOpts) => dumpHierarchyForSlot(slot, dOpts);
+          const sharedAgentOpts = {
+            goal: b.goal,
+            maxSteps: b.max_steps || 8,
+            perception: b.perception || "hybrid",
+            grpc: grpcClient,
+            adbBin,
+            adbSerial: slot.adbSerial,
+            width: slot.width,
+            height: slot.height,
+            settleMs: b.settle_ms ?? 500,
+            kvCache: b.kv_cache,
+            fetchImpl,
+            execAdb,
+            dumpHierarchy: slotDump,
+            adbShell: slot.adbShell,
+            ...(reqTimeoutMs > 0 ? { timeoutMs: reqTimeoutMs } : {}),
+            ...(reqReasoningEffort ? { vlmReasoningEffort: reqReasoningEffort } : {}),
+            ...(reqMaxTokens !== undefined ? { vlmMaxTokens: reqMaxTokens } : {}),
+            ...(vlmUrl ? { vlmUrl } : {}),
+            ...(vlmModel ? { vlmModel } : {}),
+            ...(vlmToken ? { vlmToken } : {}),
+          };
           const result = verifyCfg
             ? await runVerifiedLoop({
-                goal: b.goal, maxAttempts, maxNoProgress, maxSteps: b.max_steps || 8,
-                perception: b.perception || "hybrid", grpc: grpcClient, adbBin, adbSerial: slot.adbSerial,
-                width: slot.width, height: slot.height, settleMs: b.settle_ms ?? 500,
-                kvCache: b.kv_cache, fetchImpl, execAdb, dumpHierarchy: slotDump, adbShell: slot.adbShell,
-                ...(vlmUrl ? { vlmUrl } : {}), ...(vlmModel ? { vlmModel } : {}),
+                ...sharedAgentOpts,
+                maxAttempts,
+                maxNoProgress,
                 verifyAttempt: ({ beforePng, afterPng }) => verifyAndroid(slot, { goal: b.goal, cfg: verifyCfg, beforePng, afterPng, beforeSms, beforeSmsFailed }),
               })
-            : await runVisionTask({
-                goal: b.goal, maxSteps: b.max_steps || 8, perception: b.perception || "hybrid",
-                grpc: grpcClient, adbBin, adbSerial: slot.adbSerial, width: slot.width, height: slot.height,
-                settleMs: b.settle_ms ?? 500, kvCache: b.kv_cache, fetchImpl, execAdb, dumpHierarchy: slotDump, adbShell: slot.adbShell,
-                ...(vlmUrl ? { vlmUrl } : {}), ...(vlmModel ? { vlmModel } : {}),
-              });
+            : await runVisionTask(sharedAgentOpts);
           slot.lastTask = result;
           slot.invalidateFrameCache();
           return sendJson(res, 200, result);
@@ -1437,6 +1506,7 @@ export function createSandboxGateway({
   });
 
   const close = () => {
+    closed = true;
     if (idleTimer) clearInterval(idleTimer);
     for (const s of slots.values()) {
       clearLeaseTimer(s);
