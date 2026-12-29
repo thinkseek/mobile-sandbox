@@ -1083,8 +1083,12 @@ export async function runVisionTask({
     const statusPromise = Promise.resolve()
       .then(() => grpc.getStatus(probeMs, { resetOnError: false }))
       .then((s) => {
-        const isKvm = HW_ACCEL_HYPERVISOR_RE.test(String(s?.vm_config?.hypervisor || ""));
-        if (s && typeof s === "object" && s.vm_config && typeof s.vm_config === "object" && grpc && typeof grpc === "object") {
+        const hypervisor = s && typeof s === "object" && s.vm_config && typeof s.vm_config === "object" && !Array.isArray(s.vm_config)
+          && typeof s.vm_config.hypervisor === "string"
+          ? s.vm_config.hypervisor.trim()
+          : "";
+        const isKvm = HW_ACCEL_HYPERVISOR_RE.test(hypervisor);
+        if (hypervisor && grpc && typeof grpc === "object") {
           grpcKvmCache.set(grpc, isKvm);
         }
         return isKvm;
@@ -1099,11 +1103,15 @@ export async function runVisionTask({
     });
   };
 
+  let cleanedUp = false;
   try {
   const warmTarget = dumpHierarchy === dumpAndroidHierarchy ? (uiDaemon || resolvedDumper.ownedDaemon) : null;
   if (hybrid && fastHierarchyEnabled() && effectiveSerial && typeof warmTarget?.warmUp === "function" && !warmTarget.running) {
     Promise.resolve()
-      .then(() => warmTarget.warmUp({ adbBin, serial: effectiveSerial, execAdb, verifySerial }))
+      .then(() => {
+        if (cleanedUp || warmTarget.running || !fastHierarchyEnabled()) return;
+        return warmTarget.warmUp({ adbBin, serial: effectiveSerial, execAdb, verifySerial });
+      })
       .catch(() => {});
   }
   const [discoveredApps, resolvedKvm] = await Promise.all([
@@ -1437,6 +1445,7 @@ export async function runVisionTask({
     steps.push(rec); onStep?.(rec);
   }
   } finally {
+    cleanedUp = true;
     await resolvedDumper.stop();
   }
 
@@ -1513,21 +1522,23 @@ export async function runVerifiedLoop({
   let cumWarmCachedTokens = 0;
   let cumCompletionTokens = 0;
 
+  let loopCleanedUp = false;
   try {
   const warmTarget = loopDumpHierarchy === dumpAndroidHierarchy ? sharedUiDaemon : null;
   if (hybrid && fastHierarchyEnabled() && effectiveSerial && typeof warmTarget?.warmUp === "function" && !warmTarget.running) {
     Promise.resolve()
-      .then(() => warmTarget.warmUp({
-        adbBin: runOpts.adbBin || findAdbBin(),
-        serial: effectiveSerial,
-        execAdb: loopExecAdb,
-        verifySerial: runOpts.verifySerial || null,
-      }))
+      .then(() => {
+        if (loopCleanedUp || warmTarget.running || !fastHierarchyEnabled()) return;
+        return warmTarget.warmUp({
+          adbBin: runOpts.adbBin || findAdbBin(),
+          serial: effectiveSerial,
+          execAdb: loopExecAdb,
+          verifySerial: runOpts.verifySerial || null,
+        });
+      })
       .catch(() => {});
   }
-  // P3: Hoist installedPackages discovery ONCE across all attempts in the verified loop,
-  // overlapping with attempt-1 beforePng capture and UiHierarchyDaemon warm-up.
-  const firstBeforePngPromise = typeof runOpts.grpc?.getScreenshot === "function"
+  const captureBeforePng = () => (typeof runOpts.grpc?.getScreenshot === "function"
     ? Promise.resolve()
         .then(() => runOpts.grpc.getScreenshot({
           width: runOpts.width || runOpts.grpc?.width || 540,
@@ -1535,7 +1546,10 @@ export async function runVerifiedLoop({
           format: 0,
         }))
         .catch(() => null)
-    : Promise.resolve(null);
+    : Promise.resolve(null));
+  // P3: Hoist installedPackages discovery ONCE across all attempts in the verified loop,
+  // overlapping with attempt-1 beforePng capture and UiHierarchyDaemon warm-up.
+  const firstBeforePngPromise = captureBeforePng();
   const hoistedInstalledPackages = Array.isArray(runOpts.installedPackages)
     ? runOpts.installedPackages.map((p) => String(p).trim()).filter(Boolean).slice(0, 40)
     : ((effectiveSerial || loopExecAdb !== runAdb)
@@ -1554,11 +1568,7 @@ export async function runVerifiedLoop({
       : null;
     const beforePng = attempt === 1
       ? await firstBeforePngPromise
-      : await runOpts.grpc?.getScreenshot?.({
-          width: runOpts.width || runOpts.grpc?.width || 540,
-          height: runOpts.height || runOpts.grpc?.height || 960,
-          format: 0,
-        }).catch(() => null);
+      : await captureBeforePng();
 
     let result;
     try {
@@ -1730,6 +1740,7 @@ export async function runVerifiedLoop({
     feedback = `Attempt ${attempt}/${cleanMaxAttempts} did not pass independent verification (${errDetail}${stepDetail}). Do not repeat ineffective actions; fix the actual device state before returning done.`;
   }
   } finally {
+    loopCleanedUp = true;
     if (ownedLoopDaemon) await ownedLoopDaemon.stop().catch(() => {});
   }
 }

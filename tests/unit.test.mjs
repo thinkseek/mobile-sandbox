@@ -6805,11 +6805,21 @@ test("Wave 4 perf & gateway wiring: UiHierarchyDaemon.warmUp, grpc KVM cache, an
       verifySerial: async () => "",
     }), false);
     assert.equal(spawns, spawnsBeforeUnverified, "warmUp with empty verifySerial must not spawn");
+
+    // Wave 5: warmUp with skipJarSync must call verifySerial once (not twice) on cold spawn.
+    let verifyCalls = 0;
+    assert.equal(await daemon.warmUp({
+      adbBin: "adb",
+      serial: "emulator-5570",
+      execAdb: async () => ({ stdout: "", stderr: "" }),
+      verifySerial: async () => { verifyCalls += 1; return "emulator-5570"; },
+    }), true);
+    assert.equal(verifyCalls, 1, "warmUp with skipJarSync must not invoke verifySerial redundantly");
   } finally {
     await daemon.stop();
   }
 
-  // 2. detectBackendKvm caches valid vm_config status per grpc object via WeakMap, and skips transient/partial objects.
+  // 2. detectBackendKvm caches valid vm_config.hypervisor status per grpc object via WeakMap, and skips transient/partial objects.
   let statusCalls = 0;
   const cachedGrpc = {
     width: 360, height: 640,
@@ -6821,7 +6831,7 @@ test("Wave 4 perf & gateway wiring: UiHierarchyDaemon.warmUp, grpc KVM cache, an
   await runVisionTask({ goal: "t2", maxSteps: 1, perception: "vision", settleMs: 100, grpc: cachedGrpc, installedPackages: [], fetchImpl: doneFetch });
   assert.equal(statusCalls, 1, "getStatus() must be cached across runVisionTask calls for the same grpc client");
 
-  // Failed or partial ({} without vm_config) getStatus() must NOT be cached so recovery works.
+  // Failed or partial ({} or { vm_config: {} } without hypervisor) getStatus() must NOT be cached so recovery works.
   let failStatusCalls = 0;
   const flakyGrpc = {
     width: 360, height: 640,
@@ -6829,6 +6839,7 @@ test("Wave 4 perf & gateway wiring: UiHierarchyDaemon.warmUp, grpc KVM cache, an
       failStatusCalls += 1;
       if (failStatusCalls === 1) throw new Error("transient");
       if (failStatusCalls === 2) return {};
+      if (failStatusCalls === 3) return { vm_config: {} };
       return { vm_config: { hypervisor: "KVM" } };
     },
     async getScreenshot() { return TINY_PNG; },
@@ -6837,10 +6848,11 @@ test("Wave 4 perf & gateway wiring: UiHierarchyDaemon.warmUp, grpc KVM cache, an
   await runVisionTask({ goal: "f2", maxSteps: 1, perception: "vision", settleMs: 100, grpc: flakyGrpc, installedPackages: [], fetchImpl: doneFetch });
   await runVisionTask({ goal: "f3", maxSteps: 1, perception: "vision", settleMs: 100, grpc: flakyGrpc, installedPackages: [], fetchImpl: doneFetch });
   await runVisionTask({ goal: "f4", maxSteps: 1, perception: "vision", settleMs: 100, grpc: flakyGrpc, installedPackages: [], fetchImpl: doneFetch });
-  assert.equal(failStatusCalls, 3, "thrown and partial getStatus() must retry, then cache after valid vm_config");
+  await runVisionTask({ goal: "f5", maxSteps: 1, perception: "vision", settleMs: 100, grpc: flakyGrpc, installedPackages: [], fetchImpl: doneFetch });
+  assert.equal(failStatusCalls, 4, "thrown, empty, and missing-hypervisor getStatus() must retry, then cache after valid hypervisor");
 
   // 2b. Custom dumpHierarchy must NOT invoke uiDaemon.warmUp (avoids UiAutomation collision);
-  // default dumpHierarchy forwards verifySerial to warmUp; runVerifiedLoop handles sync-throwing getScreenshot safely.
+  // default dumpHierarchy forwards verifySerial to warmUp; runVerifiedLoop handles sync-throwing getScreenshot safely on all attempts.
   let customWarmCalls = 0;
   const unusedDaemon = { running: false, warmUp() { customWarmCalls += 1; return Promise.resolve(true); }, async dump() { throw new Error("unexpected daemon dump"); } };
   await runVisionTask({
@@ -6877,13 +6889,17 @@ test("Wave 4 perf & gateway wiring: UiHierarchyDaemon.warmUp, grpc KVM cache, an
   assert.equal(verifiedWarmArgs?.verifySerial, verifyFn, "runVisionTask must forward verifySerial to warmUp");
 
   let loopBeforeShotCalls = 0;
+  let verifyAttemptNum = 0;
   const loopRes = await runVerifiedLoop({
-    goal: "loop overlap + sync-safe beforePng",
-    maxAttempts: 1,
+    goal: "loop overlap + sync-safe beforePng on retries + custom dumpHierarchy skip",
+    maxAttempts: 2,
     maxSteps: 1,
-    perception: "vision",
+    perception: "hybrid",
+    adbSerial: "emulator-5572",
     settleMs: 0,
     installedPackages: [],
+    uiDaemon: unusedDaemon,
+    dumpHierarchy: async () => "<hierarchy></hierarchy>",
     grpc: {
       width: 360, height: 640,
       getScreenshot(opts) {
@@ -6894,16 +6910,21 @@ test("Wave 4 perf & gateway wiring: UiHierarchyDaemon.warmUp, grpc KVM cache, an
     },
     fetchImpl: doneFetch,
     verifyAttempt: async ({ beforePng }) => {
-      assert.equal(beforePng, null, "sync-throwing beforePng must resolve safely to null");
-      return { verification: { verdict: "pass", passed: true, score: 1 }, evidence: {}, meta: {} };
+      verifyAttemptNum += 1;
+      assert.equal(beforePng, null, `attempt ${verifyAttemptNum} sync-throwing beforePng must resolve safely to null`);
+      const passed = verifyAttemptNum >= 2;
+      return { verification: { verdict: passed ? "pass" : "fail", passed, score: passed ? 1 : 0 }, evidence: { failed_l0: passed ? [] : ["retry"] }, meta: {} };
     },
   });
   assert.equal(loopRes.verification.passed, true);
-  assert.ok(loopBeforeShotCalls >= 1);
+  assert.equal(verifyAttemptNum, 2);
+  assert.equal(customWarmCalls, 0, "runVerifiedLoop with custom dumpHierarchy must not invoke uiDaemon.warmUp");
+  assert.ok(loopBeforeShotCalls >= 2);
 
-  // 3. Constructor validates vlmReasoningEffort; gateway /agent/run forwards vlmToken/effort/timeout/max_tokens,
-  // warms up slot.uiDaemon on /snapshot load & /agent/run (sync-throw safe), and skips warmUp with custom dumpHierarchy or after close().
+  // 3. Constructor validates vlmReasoningEffort (incl. non-string); gateway /agent/run forwards vlmToken/effort/timeout/max_tokens,
+  // rejects fractional timeout_ms in (0, 1), warms up slot.uiDaemon on /snapshot load & hybrid /agent/run (not vision), and skips after close().
   assert.throws(() => createSandboxGateway({ vlmReasoningEffort: "bogus", fleet: [{ id: "u1", grpcUrl: "http://127.0.0.1:8554" }] }), /invalid vlmReasoningEffort/);
+  assert.throws(() => createSandboxGateway({ vlmReasoningEffort: [], fleet: [{ id: "u1", grpcUrl: "http://127.0.0.1:8554" }] }), /invalid vlmReasoningEffort/);
 
   const seenVlmReqs = [];
   let customGwWarms = 0;
@@ -6943,6 +6964,7 @@ test("Wave 4 perf & gateway wiring: UiHierarchyDaemon.warmUp, grpc KVM cache, an
     assert.equal((await post("/agent/run", { goal: "x", vlm_reasoning_effort: "invalid" })).status, 400);
     assert.equal((await post("/agent/run", { goal: "x", vlm_reasoning_effort: [] })).status, 400);
     assert.equal((await post("/agent/run", { goal: "x", timeout_ms: -5 })).status, 400);
+    assert.equal((await post("/agent/run", { goal: "x", timeout_ms: 0.5 })).status, 400);
     assert.equal((await post("/agent/run", { goal: "x", timeout_ms: "1000" })).status, 400);
     assert.equal((await post("/agent/run", { goal: "x", vlm_max_tokens: 16 })).status, 400);
 
@@ -6962,8 +6984,8 @@ test("Wave 4 perf & gateway wiring: UiHierarchyDaemon.warmUp, grpc KVM cache, an
     await gw.close();
   }
 
-  // 4. Default dumpHierarchy gateway warms up slot.uiDaemon on /snapshot load and /agent/run (surviving sync throw),
-  // and does not spawn after close().
+  // 4. Default dumpHierarchy gateway warms up slot.uiDaemon on /snapshot load and hybrid /agent/run (not vision),
+  // survives sync throw, and does not spawn after close().
   const defaultGwWarms = [];
   let releaseSnapLoad = null;
   const gwDefault = createSandboxGateway({
@@ -7009,6 +7031,15 @@ test("Wave 4 perf & gateway wiring: UiHierarchyDaemon.warmUp, grpc KVM cache, an
     await new Promise((r) => setTimeout(r, 10));
     assert.deepEqual(defaultGwWarms, ["emulator-5576"]);
 
+    const visionRes = await fetch(`${baseDef}/agent/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Token": "gw-w4b" },
+      body: JSON.stringify({ goal: "vision no warm", perception: "vision", max_steps: 1, settle_ms: 0 }),
+    });
+    assert.equal(visionRes.status, 200);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(defaultGwWarms.length, 1, "vision /agent/run must not trigger warmUp");
+
     const runRes = await fetch(`${baseDef}/agent/run`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Sandbox-Token": "gw-w4b" },
@@ -7016,7 +7047,7 @@ test("Wave 4 perf & gateway wiring: UiHierarchyDaemon.warmUp, grpc KVM cache, an
     });
     assert.equal(runRes.status, 200);
     await new Promise((r) => setTimeout(r, 10));
-    assert.equal(defaultGwWarms.length, 2, "/agent/run must trigger warmUp on default dumpHierarchy");
+    assert.equal(defaultGwWarms.length, 2, "hybrid /agent/run must trigger warmUp on default dumpHierarchy");
 
     const inFlightSnap = fetch(`${baseDef}/snapshot`, {
       method: "POST",

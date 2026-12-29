@@ -307,7 +307,13 @@ export class UiHierarchyDaemon extends PersistentAdbProcess {
         targetSerial = verified;
       }
       if (this.running && this._activeSerial === targetSerial) return true;
-      await this._ensureStarted(callGen, { adbBin, serial: targetSerial, execAdb, verifySerial });
+      const needsPostPushVerify = Boolean(verifySerial && !this._skipJarSync && this._pushedSerial !== targetSerial);
+      await this._ensureStarted(callGen, {
+        adbBin,
+        serial: targetSerial,
+        execAdb,
+        verifySerial: needsPostPushVerify ? verifySerial : null,
+      });
       return callGen === this._generation && this.running;
     }).catch(() => false);
   }
