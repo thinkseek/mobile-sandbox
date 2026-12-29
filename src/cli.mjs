@@ -207,9 +207,16 @@ async function main() {
         }
         // CLI nonce checks use Android SMS inbox unless another source is wired.
         const checkSms = argv.includes("--verify-sms") || Boolean(nonce);
-        const beforeSms = checkSms
-          ? await readSmsInbox({ limit: 5, serial: adbSerial }).catch(() => [])
-          : null;
+        let beforeSms = null;
+        let beforeSmsFailed = false;
+        if (checkSms) {
+          try {
+            beforeSms = await readSmsInbox({ limit: 5, serial: adbSerial });
+          } catch {
+            beforeSms = null;
+            beforeSmsFailed = true;
+          }
+        }
         const result = await runVerifiedLoop({
           goal,
           maxAttempts,
@@ -227,6 +234,7 @@ async function main() {
               expectedTimezone,
               checkSms,
               beforeSms,
+              beforeSmsFailed,
               beforePng,
               afterPng,
             });

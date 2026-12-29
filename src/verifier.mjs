@@ -62,13 +62,13 @@ function toNonNegInt(value) {
  * Fixes the prior `important < 2` bug by normalizing optional/important bonus over declared totals.
  */
 export function decideVerifiedOutcome(input = {}) {
-  const l0_ok = Boolean(input.l0_ok);
-  const evidence_grounded = Boolean(input.evidence_grounded);
-  const persistence_ok = Boolean(input.persistence_ok);
-  const pitfall_hit = Boolean(input.pitfall_hit);
-  const honeypot_tripped = Boolean(input.honeypot_tripped);
-  const judge_confident = Boolean(input.judge_confident);
-  const rollouts_agree = Boolean(input.rollouts_agree);
+  const l0_ok = input.l0_ok === true;
+  const evidence_grounded = input.evidence_grounded === true;
+  const persistence_ok = input.persistence_ok === true;
+  const pitfall_hit = input.pitfall_hit !== undefined && input.pitfall_hit !== false;
+  const honeypot_tripped = input.honeypot_tripped !== undefined && input.honeypot_tripped !== false;
+  const judge_confident = input.judge_confident === true;
+  const rollouts_agree = input.rollouts_agree === true;
   const essential_missing = toNonNegInt(input.essential_missing);
   const important_hits = toNonNegInt(input.important_hits ?? 0);
   const optional_hits = toNonNegInt(input.optional_hits ?? 0);
@@ -225,10 +225,42 @@ function parseJudgeJson(raw) {
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenced) {
     const inner = parseTagged(fenced[1].trim());
-    if (inner.obj) return inner.obj;
+    if (inner.parsed) return inner.obj;
   }
   const start = text.indexOf("{");
   if (start < 0) return null;
+  let pos = 0;
+  while (pos < start) {
+    const arrStart = text.indexOf("[", pos);
+    if (arrStart < 0 || arrStart >= start) break;
+    let arrDepth = 0;
+    let arrInStr = false;
+    let arrEsc = false;
+    let closeIdx = -1;
+    for (let i = arrStart; i < text.length; i += 1) {
+      const ch = text[i];
+      if (arrInStr) {
+        if (arrEsc) arrEsc = false;
+        else if (ch === "\\") arrEsc = true;
+        else if (ch === "\"") arrInStr = false;
+        continue;
+      }
+      if (ch === "\"") arrInStr = true;
+      else if (ch === "[") arrDepth += 1;
+      else if (ch === "]") {
+        arrDepth -= 1;
+        if (arrDepth === 0) {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    if (closeIdx < 0 || closeIdx > start) return null;
+    try {
+      if (Array.isArray(JSON.parse(text.slice(arrStart, closeIdx + 1)))) return null;
+    } catch {}
+    pos = closeIdx + 1;
+  }
   let depth = 0;
   let inStr = false;
   let esc = false;
@@ -397,12 +429,13 @@ export async function verifyTask({
   const activeRubric = normalizeRubric(rubric);
   const hasRubricItems = ["essential", "important", "optional", "pitfall"]
     .some((key) => activeRubric[key].length > 0);
-  if (!bypassL0ShortCircuit && (honeypotTripped || !bundle.l0_ok || !bundle.evidence_grounded || !bundle.persistence_ok)) {
+  const b = bundle && typeof bundle === "object" ? bundle : {};
+  if (!bypassL0ShortCircuit && (honeypotTripped !== false || b.l0_ok !== true || b.evidence_grounded !== true || b.persistence_ok !== true)) {
     return {
       ...decideVerifiedOutcome({
-        l0_ok: bundle.l0_ok,
-        evidence_grounded: bundle.evidence_grounded,
-        persistence_ok: bundle.persistence_ok,
+        l0_ok: b.l0_ok,
+        evidence_grounded: b.evidence_grounded,
+        persistence_ok: b.persistence_ok,
         pitfall_hit: false,
         honeypot_tripped: honeypotTripped,
         essential_missing: 0,
@@ -433,12 +466,12 @@ export async function verifyTask({
         pitfall_hit: false,
         judge_confident: true,
       }
-    : await evaluateRubricPacked({ goal, rubric: activeRubric, bundle, callJudge, swapCheck, hardened: true });
+    : await evaluateRubricPacked({ goal, rubric: activeRubric, bundle: b, callJudge, swapCheck, hardened: true });
   return {
     ...decideVerifiedOutcome({
-      l0_ok: bundle.l0_ok,
-      evidence_grounded: bundle.evidence_grounded,
-      persistence_ok: bundle.persistence_ok,
+      l0_ok: b.l0_ok,
+      evidence_grounded: b.evidence_grounded,
+      persistence_ok: b.persistence_ok,
       pitfall_hit: judged.pitfall_hit,
       honeypot_tripped: honeypotTripped,
       essential_missing: judged.essential_missing,

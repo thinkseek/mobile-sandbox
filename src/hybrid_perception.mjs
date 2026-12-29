@@ -8,14 +8,37 @@ const ATTR_RE = /([a-zA-Z0-9_:-]+)="([^"]*)"/g;
 const BOUNDS_RE = /^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/;
 
 function decodeXmlEntities(s) {
-  return String(s || "")
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)));
+  return String(s || "").replace(/&(?:#(\d+)|#x([0-9a-fA-F]+)|(quot|apos|lt|gt|amp));/g, (match, dec, hex, named) => {
+    if (dec !== undefined) {
+      const cp = Number(dec);
+      return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    }
+    if (hex !== undefined) {
+      const cp = parseInt(hex, 16);
+      return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    }
+    if (named === "quot") return '"';
+    if (named === "apos") return "'";
+    if (named === "lt") return "<";
+    if (named === "gt") return ">";
+    if (named === "amp") return "&";
+    return match;
+  });
+}
+
+function findXmlTagEnd(raw, startIdx) {
+  let quote = "";
+  for (let i = startIdx; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i;
+    }
+  }
+  return -1;
 }
 
 export function frameDigest(buf) {
@@ -48,7 +71,7 @@ export function parseUiHierarchy(xml, {
   while (nodes.length < maxElements) {
     const idx = raw.indexOf("<node ", tagStart);
     if (idx < 0) break;
-    const end = raw.indexOf(">", idx);
+    const end = findXmlTagEnd(raw, idx + 6);
     if (end < 0) break;
     tagStart = end + 1;
 
@@ -87,6 +110,46 @@ export function parseUiHierarchy(xml, {
     });
   }
   return nodes;
+}
+
+/**
+ * Extracts full, untruncated `text` and `content-desc` strings from every UIAutomator
+ * `<node ...>` for evidence verification (never bounded by the 120-node / 64-char action view).
+ */
+export function extractAllUiText(xml, { maxChars = 512 * 1024 } = {}) {
+  const raw = String(xml || "");
+  if (raw.length > maxChars * 4) {
+    return { text: "", nodeCount: 0, truncated: true };
+  }
+  const parts = [];
+  let len = 0;
+  let nodeCount = 0;
+  let tagStart = 0;
+  while (true) {
+    const idx = raw.indexOf("<node ", tagStart);
+    if (idx < 0) break;
+    const end = findXmlTagEnd(raw, idx + 6);
+    if (end < 0) {
+      return { text: parts.join("\n"), nodeCount, truncated: true };
+    }
+    tagStart = end + 1;
+    nodeCount += 1;
+
+    ATTR_RE.lastIndex = 0;
+    const slice = raw.slice(idx + 6, end);
+    let m;
+    while ((m = ATTR_RE.exec(slice)) !== null) {
+      if (m[1] !== "text" && m[1] !== "content-desc") continue;
+      const val = decodeXmlEntities(m[2]).trim();
+      if (!val) continue;
+      if (len + val.length + 1 > maxChars) {
+        return { text: parts.join("\n"), nodeCount, truncated: true };
+      }
+      parts.push(val);
+      len += val.length + 1;
+    }
+  }
+  return { text: parts.join("\n"), nodeCount, truncated: false };
 }
 
 export function formatElementTable(elements, maxChars = 2400) {

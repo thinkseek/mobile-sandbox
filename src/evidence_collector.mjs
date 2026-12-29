@@ -18,7 +18,7 @@ import {
   readSmsInbox,
   statRemoteFile,
 } from "./driver_android.mjs";
-import { dumpAndroidHierarchy, parseUiHierarchy } from "./hybrid_perception.mjs";
+import { dumpAndroidHierarchy, extractAllUiText, parseUiHierarchy } from "./hybrid_perception.mjs";
 import { buildEvidenceBundle, findUnresolvedWriteErrors } from "./verifier.mjs";
 
 const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -260,11 +260,13 @@ export async function captureAndroidEvidence({
   smsLimit = 5,
   minSmsDateMs = 0,
   beforeSms = null,
+  beforeSmsFailed = false,
   settingsKeys = [],
   beforePng = null,
   afterPng = null,
   l0Checks = {},
   uiText = "",
+  uiXml = "",
   uiNodes = [],
   dbDiff = null,
   networkEvents = [],
@@ -394,7 +396,9 @@ export async function captureAndroidEvidence({
   }
 
   let candidateSms = smsInbox;
-  if (Array.isArray(beforeSms)) {
+  if (beforeSmsFailed) {
+    candidateSms = [];
+  } else if (Array.isArray(beforeSms)) {
     const seen = new Map();
     for (const m of beforeSms) {
       const sig = smsSignature(m);
@@ -419,16 +423,35 @@ export async function captureAndroidEvidence({
   let resolvedUiNodes = Array.isArray(uiNodes) ? uiNodes : [];
   let combinedUiText = `${uiText || ""}\n${resolvedUiNodes.map((n) => `${n.text || ""} ${n.desc || ""}`).join("\n")}`.trim();
   let uiCaptured = Boolean(resolvedUiNodes.length > 0 || String(uiText || "").trim().length > 0);
-  if (needUiTree && !uiCaptured) {
+  let uiTextComplete = Boolean(String(uiText || "").trim().length > 0);
+  let uiCaptureError = "";
+  const applyXml = (xml) => {
+    const fullUi = extractAllUiText(xml);
+    combinedUiText = fullUi.text;
+    uiTextComplete = !fullUi.truncated;
+    uiCaptureError = fullUi.truncated ? "ui_hierarchy_truncated" : "";
+    if (!resolvedUiNodes.length) resolvedUiNodes = parseUiHierarchy(xml, { maxElements: 120 });
+    uiCaptured = true;
+  };
+  if (typeof uiXml === "string" && uiXml.trim()) {
+    try {
+      applyXml(uiXml);
+    } catch (err) {
+      uiCaptureError = String(err?.message || err).slice(0, 200);
+    }
+  }
+  if (needUiTree && (!uiCaptured || !uiTextComplete)) {
     try {
       const dump = await dumpHierarchy({ adbBin, serial, execAdb });
       const xml = typeof dump === "string" ? dump : (dump?.xml || "");
       if (xml) {
-        uiCaptured = true;
-        resolvedUiNodes = parseUiHierarchy(xml, { maxElements: 120 });
-        combinedUiText = resolvedUiNodes.map((n) => `${n.text || ""} ${n.desc || ""}`).join("\n");
+        applyXml(xml);
+      } else if (!uiCaptureError) {
+        uiCaptureError = "empty_hierarchy_xml";
       }
-    } catch {}
+    } catch (err) {
+      if (!uiCaptureError) uiCaptureError = String(err?.message || err).slice(0, 200);
+    }
   }
 
   let clipboardText = "";
@@ -493,12 +516,14 @@ export async function captureAndroidEvidence({
   const nonceVerified = !cleanNonce || smsNonceFound || dbNonceFound;
 
   const computedL0 = { ...l0Checks, ...settingL0 };
+  const needSmsFreshness = checkSms || Boolean(cleanNonce) || Boolean(cleanSender) || subgoals.some((s) => s?.kind === "sms");
+  if (beforeSmsFailed && needSmsFreshness) computedL0.sms_baseline_available = false;
   if (cleanExpectedPkg) computedL0.expected_package_foreground = Boolean(resumedPackage === cleanExpectedPkg);
   if (cleanExpectedAct) computedL0.expected_activity_foreground = Boolean(resumedActivity && (resumedActivity === cleanExpectedAct || resumedActivity.endsWith(cleanExpectedAct)));
   if (cleanExpectedTz) computedL0.expected_timezone_applied = Boolean(tzOk && timezone === cleanExpectedTz);
   if (expectedClipboard) computedL0.expected_clipboard_match = clipboardText.includes(String(expectedClipboard));
   if (expUiList.length > 0) computedL0.expected_ui_text_present = Boolean(uiCaptured && expUiList.every((t) => combinedUiText.includes(t)));
-  if (forbUiList.length > 0) computedL0.forbidden_ui_text_absent = Boolean(uiCaptured && forbUiList.every((t) => !combinedUiText.includes(t)));
+  if (forbUiList.length > 0) computedL0.forbidden_ui_text_absent = Boolean(uiCaptured && uiTextComplete && forbUiList.every((t) => !combinedUiText.includes(t)));
   if (expNotifs.length > 0) {
     computedL0.expected_notifications_present = expNotifs.every((spec) => {
       const target = String(spec?.contains || "");
@@ -565,6 +590,9 @@ export async function captureAndroidEvidence({
       subgoal_results: subgoalResults,
       batched_state: batchedUsed,
       frame_changed: bundle.frame_changed,
+      ui_capture_ok: uiCaptured,
+      ui_capture_complete: uiTextComplete,
+      ui_capture_error: uiCaptureError,
     },
   };
 }
