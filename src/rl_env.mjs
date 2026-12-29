@@ -497,6 +497,13 @@ export class RlEnvironmentManager {
     const te0 = Date.now();
     if (!needHuman && !agentDone && guard.verdict === MobileSandboxActionGuardVerdict.Allow) {
       await this._executeRlAction(slot, norm, st);
+    }
+    // Commit executed step accounting immediately after action execution, before
+    // cache invalidation or observation, so a later error cannot let the caller replay.
+    st.step = nextStep;
+    st.totalSteps += 1;
+    if (nextStep >= st.maxSteps) st.done = true;
+    if (!needHuman && !agentDone && guard.verdict === MobileSandboxActionGuardVerdict.Allow) {
       slot.invalidateFrameCache?.();
     }
     const execMs = Date.now() - te0;
@@ -513,8 +520,6 @@ export class RlEnvironmentManager {
     const frameChanged = Boolean(!st.lastFrameHash || !frameHash || frameHash !== st.lastFrameHash);
     st.staleSteps = frameChanged ? 0 : st.staleSteps + 1;
     st.lastFrameHash = frameHash;
-    st.step = nextStep;
-    st.totalSteps += 1;
 
     const checkCrash = opts.detect_crashes !== undefined ? Boolean(opts.detect_crashes) : st.detectCrashes;
     let crashScan = { crash_detected: false, anr_detected: false, fatal_count: 0, anr_count: 0, events: [] };

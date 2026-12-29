@@ -29,7 +29,8 @@ import {
 import { AccountVault, redactSecrets } from "../src/vault.mjs";
 import { applyPersona, injectSms, probeDeviceCapabilities, readSmsInbox } from "../src/driver_android.mjs";
 import { SIMSLIM_KEEP_ALLOWLIST, buildSimctlArgs, buildSimslimArgs } from "../src/driver_ios.mjs";
-import { createSandboxGateway } from "../src/gateway.mjs";
+import { FrameBroadcaster, createSandboxGateway } from "../src/gateway.mjs";
+import { RlEnvironmentManager } from "../src/rl_env.mjs";
 import { MCP_TOOLS, handleMcpRequest } from "../src/mcp_server.mjs";
 import { launchAndroidPackage, parseAgentAction, runVerifiedLoop, runVisionTask } from "../src/vision_agent.mjs";
 import { buildEvidenceBundle, decideVerifiedOutcome, evaluateRubricPacked, findUnresolvedWriteErrors, runKernelInvariantChecks, verifyTask } from "../src/verifier.mjs";
@@ -3334,6 +3335,146 @@ test("R3 hardening: eval_baseline CLI runs when invoked via symlink with spaces 
     const parsed = JSON.parse(fs.readFileSync(outFile, "utf8"));
     assert.equal(parsed.naive_baseline.tp, 1);
     assert.equal(parsed.hardened_cascade.tp, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Wave 2 hardening: FrameBroadcaster applies drop-latest backpressure and evicts slow clients", () => {
+  const bc = new FrameBroadcaster({ grpc: null, width: 100, height: 100, ffmpegBin: null });
+  const makeClient = () => {
+    const listeners = new Map();
+    return {
+      destroyed: false,
+      writableEnded: false,
+      writableLength: 0,
+      writableNeedDrain: false,
+      writes: [],
+      once(ev, fn) { listeners.set(ev, fn); },
+      emit(ev) {
+        const fn = listeners.get(ev);
+        listeners.delete(ev);
+        if (fn) fn();
+      },
+      write(chunk) {
+        this.writes.push(chunk);
+        return false;
+      },
+      destroy() { this.destroyed = true; },
+    };
+  };
+
+  const client = makeClient();
+  bc.clients.add(client);
+  const frame = Buffer.from("frame-1");
+  bc._writeFrame(client, frame);
+  assert.equal(client.writes.length, 1);
+  assert.equal(bc.draining.has(client), true);
+  // While waiting for drain, additional frames coalesce to the latest missed frame.
+  bc._writeFrame(client, Buffer.from("frame-2"));
+  assert.equal(client.writes.length, 1);
+  // Once drained, the missed latest frame is flushed immediately.
+  client.emit("drain");
+  assert.equal(client.writes.length, 2);
+  assert.ok(client.writes[1].toString().includes("frame-2"));
+  // A single frame larger than maxClientBufferBytes is rejected and destroys the client.
+  client.writableLength = 0;
+  bc._writeFrame(client, Buffer.alloc(bc.maxClientBufferBytes + 1));
+  assert.equal(client.destroyed, true);
+  assert.equal(bc.clients.has(client), false);
+});
+
+test("Wave 2 hardening: swapCheck flags important and optional rubric flips as unconfident", async () => {
+  const bundle = buildEvidenceBundle({ l0Checks: { no_crash: true }, persistenceOk: true, uiText: "Saved" });
+  const rubric = {
+    essential: [{ id: "e1", desc: "saved" }],
+    important: [{ id: "i1", desc: "toast shown" }],
+    optional: [{ id: "o1", desc: "badge updated" }],
+    pitfall: [],
+  };
+  let callIdx = 0;
+  const impFlip = await evaluateRubricPacked({
+    goal: "save",
+    rubric,
+    bundle,
+    swapCheck: true,
+    callJudge: async () => (callIdx++ === 0
+      ? '{"essential":{"e1":true},"important":{"i1":true},"optional":{"o1":true},"pitfall":{}}'
+      : '{"essential":{"e1":true},"important":{"i1":false},"optional":{"o1":true},"pitfall":{}}'),
+  });
+  assert.equal(impFlip.judge_confident, false);
+
+  callIdx = 0;
+  const optFlip = await verifyTask({
+    goal: "save",
+    rubric,
+    bundle,
+    swapCheck: true,
+    callJudge: async () => (callIdx++ === 0
+      ? '{"essential":{"e1":true},"important":{"i1":true},"optional":{"o1":true},"pitfall":{}}'
+      : '{"essential":{"e1":true},"important":{"i1":true},"optional":{"o1":false},"pitfall":{}}'),
+  });
+  assert.equal(optFlip.verdict, "escalate_l2");
+});
+
+test("Wave 2 hardening: RlEnvironmentManager commits step accounting even when _captureObs throws", async () => {
+  const env = new RlEnvironmentManager({ adbBin: "adb", execAdb: async () => "", dumpHierarchyForSlot: async () => "" });
+  const slot = {
+    id: "phone-1",
+    width: 540,
+    height: 960,
+    adbSerial: "emu-1",
+    ensureAwake: async () => {},
+    invalidateFrameCache: () => {},
+  };
+  const st = env._getState(slot);
+  st.episodeId = "ep-test";
+  st.maxSteps = 1;
+  st.step = 0;
+  st.done = false;
+  let execCount = 0;
+  env._executeRlAction = async () => { execCount += 1; };
+  env._captureObs = async () => { throw new Error("obs failed after exec"); };
+
+  await assert.rejects(() => env.step(slot, { action: "wait" }), /obs failed after exec/);
+  assert.equal(execCount, 1);
+  assert.equal(st.step, 1);
+  assert.equal(st.totalSteps, 1);
+  assert.equal(st.done, true);
+
+  // Also verify a throwing invalidateFrameCache after action execution does not roll back accounting.
+  const st2 = env._getState({ ...slot, id: "phone-2" });
+  st2.episodeId = "ep-test-2";
+  st2.maxSteps = 2;
+  st2.step = 0;
+  st2.done = false;
+  const slot2 = {
+    id: "phone-2",
+    width: 540,
+    height: 960,
+    adbSerial: "emu-2",
+    ensureAwake: async () => {},
+    invalidateFrameCache: () => { throw new Error("cache boom"); },
+  };
+  await assert.rejects(() => env.step(slot2, { action: "tap", x: 10, y: 10 }), /cache boom/);
+  assert.equal(st2.step, 1);
+  assert.equal(st2.totalSteps, 1);
+});
+
+test("Wave 2 hardening: AccountVault preserves concurrent writes across independent instances", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ms-vault-lock-"));
+  try {
+    const filePath = path.join(tmp, "vault.json");
+    const v1 = new AccountVault(filePath);
+    const v2 = new AccountVault(filePath);
+    v1.set("a", { username: "alice", password: "pw-a" });
+    v2.set("b", { username: "bob", password: "pw-b" });
+    const reloaded = new AccountVault(filePath);
+    assert.equal(reloaded.get("a")?.username, "alice");
+    assert.equal(reloaded.get("a")?.password, "pw-a");
+    assert.equal(reloaded.get("b")?.username, "bob");
+    assert.equal(reloaded.get("b")?.password, "pw-b");
+    assert.equal(fs.existsSync(`${filePath}.lock`), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
