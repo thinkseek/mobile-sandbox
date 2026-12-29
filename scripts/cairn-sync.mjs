@@ -47,17 +47,19 @@ function verifyProofHashOnly() {
 }
 
 function buildWithCairnc() {
+  const cairncBin = process.env.CAIRNC_BIN || "cairnc";
+  const cairncEnv = { ...process.env, CAIRN_REQUIRE_SMT: process.env.CAIRN_REQUIRE_SMT || "1" };
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-cairn-"));
   try {
     const buildOut = execFileSync(
-      "cairnc",
+      cairncBin,
       ["build", specPath, "--out", tmpDir, "--emit-ts", "--json"],
-      { encoding: "utf8" },
+      { encoding: "utf8", env: cairncEnv },
     );
     const verifyOut = execFileSync(
-      "cairnc",
+      cairncBin,
       ["proof", "verify", path.join(tmpDir, "cairn.proof.json"), "--out", tmpDir, "--source-root", path.join(root, "spec"), "--json"],
-      { encoding: "utf8" },
+      { encoding: "utf8", env: cairncEnv },
     );
     fs.mkdirSync(genDir, { recursive: true });
     fs.copyFileSync(path.join(tmpDir, "cairn_verified.ts"), tsPath);

@@ -25,11 +25,13 @@ npm test
 echo "==> [3/4] Checking feature-map registry (npm run check:registry)"
 npm run check:registry
 
-echo "==> [4/4] Checking Cairn kernel sync (optional if cairnc present)"
+echo "==> [4/4] Checking Cairn kernel sync & lint (optional if cairnc present)"
 if [ -n "${CAIRNC_BIN:-}" ] || command -v cairnc >/dev/null 2>&1; then
+  cairnc_bin="${CAIRNC_BIN:-cairnc}"
   npm run cairn:verify
+  "$cairnc_bin" lint spec/sandbox_kernel.ca --json
 else
-  echo "info: cairnc not found in PATH; skipping optional cairn:verify"
+  echo "info: cairnc not found in PATH; skipping optional cairn:verify and cairnc lint"
 fi
 
 echo "==> check-ci: PASS"
