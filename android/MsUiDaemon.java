@@ -46,11 +46,14 @@ public class MsUiDaemon {
         }
         counter[0]++;
         node.getBoundsInScreen(rect);
-        sb.append("<node text=\""); esc(sb, node.getText());
+        boolean isPassword = node.isPassword();
+        sb.append("<node text=\"");
+        if (!isPassword) esc(sb, node.getText());
         sb.append("\" resource-id=\""); esc(sb, node.getViewIdResourceName());
         sb.append("\" class=\""); esc(sb, node.getClassName());
         sb.append("\" package=\""); esc(sb, node.getPackageName());
-        sb.append("\" content-desc=\""); esc(sb, node.getContentDescription());
+        sb.append("\" content-desc=\"");
+        if (!isPassword) esc(sb, node.getContentDescription());
         sb.append("\" checkable=\"").append(node.isCheckable());
         sb.append("\" checked=\"").append(node.isChecked());
         sb.append("\" clickable=\"").append(node.isClickable());
@@ -59,7 +62,7 @@ public class MsUiDaemon {
         sb.append("\" focused=\"").append(node.isFocused());
         sb.append("\" scrollable=\"").append(node.isScrollable());
         sb.append("\" long-clickable=\"").append(node.isLongClickable());
-        sb.append("\" password=\"").append(node.isPassword());
+        sb.append("\" password=\"").append(isPassword);
         sb.append("\" selected=\"").append(node.isSelected());
         sb.append("\" bounds=\"[").append(rect.left).append(',').append(rect.top)
           .append("][").append(rect.right).append(',').append(rect.bottom).append("]\">");

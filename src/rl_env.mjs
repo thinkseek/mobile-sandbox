@@ -66,18 +66,12 @@ const OBS_MODES = new Set(["hybrid", "vision", "rgb888", "tree"]);
 const MAX_TRAJECTORY_STEPS = 500;
 const IN_MEMORY_SUBGOAL_KINDS = new Set(["package", "activity", "ui_text"]);
 
-function fastSampledDigest(buf) {
-  if (!buf?.length) return "";
-  if (buf.length <= 4096) return frameDigest(buf);
-  const hash = crypto.createHash("sha256");
-  const samples = 16;
-  const chunkLen = 256;
-  const step = Math.floor((buf.length - chunkLen) / (samples - 1));
-  for (let i = 0; i < samples; i += 1) {
-    const off = i * step;
-    hash.update(buf.subarray(off, off + chunkLen));
-  }
-  return hash.digest("hex").slice(0, 16);
+function parseStrictBool(v, fieldName) {
+  if (v === undefined || v === null || v === "") return false;
+  if (typeof v === "boolean") return v;
+  if (v === 1 || (typeof v === "string" && /^(true|1|yes|on)$/i.test(v.trim()))) return true;
+  if (v === 0 || (typeof v === "string" && /^(false|0|no|off)$/i.test(v.trim()))) return false;
+  throw Object.assign(new Error(`invalid boolean for ${fieldName}: ${v}`), { status: 400, code: "invalid_action" });
 }
 
 export function normalizeRlAction(raw = {}, { width = 540, height = 960, elements = [] } = {}) {
@@ -116,8 +110,8 @@ export function normalizeRlAction(raw = {}, { width = 540, height = 960, element
       ? Math.max(0, Math.min(500, Math.trunc(Number(act.tap_hold_ms))))
       : 18,
     text: String(act.text ?? ""),
-    replace: Boolean(act.replace),
-    submit: Boolean(act.submit),
+    replace: parseStrictBool(act.replace, "replace"),
+    submit: parseStrictBool(act.submit, "submit"),
     key,
     package: pkg,
     url,
@@ -329,8 +323,7 @@ export class RlEnvironmentManager {
     }
     activityInfo = actRes;
     const obsMs = Date.now() - t0;
-    const digestFn = st.maxStaleSteps === 0 ? fastSampledDigest : frameDigest;
-    const frameHash = frameBuf.length ? digestFn(frameBuf) : (xml ? digestFn(Buffer.from(xml)) : "");
+    const frameHash = frameBuf.length ? frameDigest(frameBuf) : (xml ? frameDigest(Buffer.from(xml)) : "");
     st.obsMsSamples.push(obsMs);
     if (st.obsMsSamples.length > 200) st.obsMsSamples.shift();
     if (wantTree && width === st.width && height === st.height) {

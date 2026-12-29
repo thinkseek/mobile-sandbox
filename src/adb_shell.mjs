@@ -4,6 +4,7 @@
 
 import { spawn as nodeSpawn } from "node:child_process";
 import crypto from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import { findAdbBin } from "./grpc_client.mjs";
 
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
@@ -246,12 +247,23 @@ export class PersistentAdbShell extends PersistentAdbProcess {
     });
     proc.stderr?.on?.("error", () => {});
     proc.stderr?.resume?.();
+    const decoder = new StringDecoder("utf8");
+    let decoderFlushed = false;
     proc.stdout?.on?.("data", (chunk) => {
       if (this._proc !== proc) return;
-      this._buf += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      this._buf += Buffer.isBuffer(chunk) ? decoder.write(chunk) : String(chunk);
       this._tryFulfill();
     });
     const onEnd = () => {
+      if (this._proc !== proc) return;
+      if (!decoderFlushed) {
+        decoderFlushed = true;
+        const tail = decoder.end();
+        if (tail) {
+          this._buf += tail;
+          this._tryFulfill();
+        }
+      }
       if (this._proc === proc) this._detachActive(new Error("persistent adb shell exited unexpectedly"));
     };
     proc.stdout?.on?.("end", onEnd);

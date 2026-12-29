@@ -6,6 +6,37 @@ import { runAdb } from "./grpc_client.mjs";
 
 const ATTR_RE = /([a-zA-Z0-9_:-]+)="([^"]*)"/g;
 const BOUNDS_RE = /^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/;
+const SENSITIVE_NODE_BYPASS_RE =
+  /(captcha|recaptcha|hcaptcha|turnstile|one[- ]time\s+(code|passcode)|verification\s+code|\botp\b|two[- ]factor|\b2fa\b|\bmfa\b|(enter|type|input|fill|submit)\s+(?:the\s+|my\s+|your\s+|a\s+)?(?:login\s+|account\s+)?(?:password|passcode|pin|cvv|card\s+number)|credit\s+card|pay\s+now|confirm\s+payment|验证码|滑块验证|人机验证|图形验证|输入密码|短信验证码|刷脸|指纹支付|确认支付|立即付款|转账确认|扫码登录|bypass\s+(captcha|login|auth|payment))/i;
+const CREDENTIAL_FIELD_RE = /\b(password|passcode|pwd|pin|cvv|otp)\b/i;
+const BENIGN_CREDENTIAL_HELPER_RE =
+  /\b(forgot|reset|recover|show|hide|toggle|reveal|view)\s+(?:my\s+|your\s+)?(?:password|passcode|pin)\b/i;
+const SENSITIVE_XML_FAST_RE =
+  /password="true"|password|passcode|passwd|pwd|pin|cvv|otp|captcha|recaptcha|hcaptcha|turnstile|one[- ]time|two[- ]factor|2fa|mfa|credit\s+card|pay\s+now|confirm\s+payment|verification\s+code|验证码|滑块验证|人机验证|图形验证|密码|支付|付款|转账|刷脸|扫码登录/i;
+
+export function normalizeCredentialIdentifier(str) {
+  return String(str || "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/[/_.:-]+/g, " ");
+}
+
+export function isSensitiveUiNode(node, action = "") {
+  if (!node) return false;
+  if (node.password === true || node.sensitive === true) return true;
+  const rawResId = node.res_id || node.resId || "";
+  const idText = normalizeCredentialIdentifier(rawResId);
+  const labelText = [node.text, node.desc].filter(Boolean).join(" ");
+  const normLabel = normalizeCredentialIdentifier(labelText);
+  const combined = [labelText, rawResId, idText].filter(Boolean).join("\n");
+  if (SENSITIVE_NODE_BYPASS_RE.test(combined)) return true;
+  if (CREDENTIAL_FIELD_RE.test(idText) || CREDENTIAL_FIELD_RE.test(normLabel)) {
+    const isEditable = node.editable === true || node.role === "input";
+    const isBenignTap = action === "tap" && !isEditable
+      && (BENIGN_CREDENTIAL_HELPER_RE.test(normLabel) || BENIGN_CREDENTIAL_HELPER_RE.test(idText));
+    if (!isBenignTap) return true;
+  }
+  return false;
+}
 
 function decodeXmlEntities(s) {
   return String(s || "").replace(/&(?:#(\d+)|#x([0-9a-fA-F]+)|(quot|apos|lt|gt|amp));/g, (match, dec, hex, named) => {
@@ -63,18 +94,7 @@ export function interiorFrameDigest(decodedOrBuf) {
   return frameDigest(decodedOrBuf);
 }
 
-/**
- * Parses Android UIAutomator XML into a compact list of interactive/labeled elements.
- * Scales bounds to `(targetWidth, targetHeight)` when `sourceWidth/sourceHeight` differ.
- */
-export function parseUiHierarchy(xml, {
-  maxElements = 60,
-  sourceWidth = 0,
-  sourceHeight = 0,
-  targetWidth = 0,
-  targetHeight = 0,
-} = {}) {
-  const raw = String(xml || "");
+function resolveHierarchyScale(raw, { sourceWidth = 0, sourceHeight = 0, targetWidth = 0, targetHeight = 0 } = {}) {
   const explicitSource = sourceWidth > 0 && sourceHeight > 0;
   let xmlW = 0, xmlH = 0;
   for (const rm of raw.matchAll(/<node\b[^>]*\bbounds="\[0,0\]\[(\d+),(\d+)\]"/g)) {
@@ -96,6 +116,94 @@ export function parseUiHierarchy(xml, {
   const clipBounds = explicitSource && sourceWidth > 0 && sourceHeight > 0;
   const sx = sourceWidth > 0 && targetWidth > 0 ? targetWidth / sourceWidth : 1;
   const sy = sourceHeight > 0 && targetHeight > 0 ? targetHeight / sourceHeight : 1;
+  return { sourceWidth, sourceHeight, clipBounds, sx, sy };
+}
+
+/**
+ * Scans the full UIAutomator XML (without maxElements/scanCap truncation) for all `password="true"`
+ * and credential-labeled nodes so coordinate/focus safety gates cannot be bypassed on dense screens.
+ */
+export function extractPasswordNodes(xml, {
+  sourceWidth = 0,
+  sourceHeight = 0,
+  targetWidth = 0,
+  targetHeight = 0,
+} = {}) {
+  const raw = String(xml || "");
+  if (!raw || !SENSITIVE_XML_FAST_RE.test(raw)) return [];
+  const { sourceWidth: sw, sourceHeight: sh, clipBounds, sx, sy } = resolveHierarchyScale(raw, {
+    sourceWidth, sourceHeight, targetWidth, targetHeight,
+  });
+  const out = [];
+  let pos = 0;
+  while (pos < raw.length) {
+    const nextOpen = raw.indexOf("<node ", pos);
+    if (nextOpen < 0) break;
+    const end = findXmlTagEnd(raw, nextOpen + 6);
+    if (end < 0) break;
+    pos = end + 1;
+    const selfClosing = raw[end - 1] === "/";
+    const slice = raw.slice(nextOpen + 6, selfClosing ? end - 1 : end);
+    if (!SENSITIVE_XML_FAST_RE.test(slice)) continue;
+    const attrs = Object.create(null);
+    ATTR_RE.lastIndex = 0;
+    let m;
+    while ((m = ATTR_RE.exec(slice)) !== null) attrs[m[1]] = decodeXmlEntities(m[2]);
+    const password = attrs.password === "true";
+    const rawText = (attrs.text || "").trim();
+    const rawDesc = (attrs["content-desc"] || "").trim();
+    const resId = (attrs["resource-id"] || "").trim().split("/").pop() || "";
+    const editable = attrs.class === "android.widget.EditText" || attrs.editable === "true";
+    const rawCandidate = {
+      text: rawText.slice(0, 64),
+      desc: rawDesc.slice(0, 64),
+      res_id: resId.slice(0, 48),
+      editable,
+      focused: attrs.focused === "true",
+      password,
+    };
+    const sensitive = password || isSensitiveUiNode(rawCandidate);
+    if (!sensitive) continue;
+    const maskSecret = password || editable;
+    const candidate = {
+      ...rawCandidate,
+      text: maskSecret ? "" : rawCandidate.text,
+      desc: maskSecret ? "" : rawCandidate.desc,
+      sensitive: maskSecret,
+    };
+    const bm = BOUNDS_RE.exec(attrs.bounds || "");
+    if (!bm) continue;
+    const x1 = Number(bm[1]), y1 = Number(bm[2]), x2 = Number(bm[3]), y2 = Number(bm[4]);
+    const offScreen = x2 <= 0 || y2 <= 0 || (clipBounds && (x1 >= sw || y1 >= sh));
+    if (x2 <= x1 || y2 <= y1 || offScreen) continue;
+    const cx1 = clipBounds ? Math.max(0, Math.min(sw, x1)) : Math.max(0, x1);
+    const cy1 = clipBounds ? Math.max(0, Math.min(sh, y1)) : Math.max(0, y1);
+    const cx2 = clipBounds ? Math.max(0, Math.min(sw, x2)) : x2;
+    const cy2 = clipBounds ? Math.max(0, Math.min(sh, y2)) : y2;
+    out.push({
+      ...candidate,
+      bounds: [Math.round(cx1 * sx), Math.round(cy1 * sy), Math.round(cx2 * sx), Math.round(cy2 * sy)],
+    });
+  }
+  return out;
+}
+
+/**
+ * Parses Android UIAutomator XML into a compact list of interactive/labeled elements.
+ * Scales bounds to `(targetWidth, targetHeight)` when `sourceWidth/sourceHeight` differ.
+ */
+export function parseUiHierarchy(xml, {
+  maxElements = 60,
+  sourceWidth = 0,
+  sourceHeight = 0,
+  targetWidth = 0,
+  targetHeight = 0,
+} = {}) {
+  const raw = String(xml || "");
+  const resolved = resolveHierarchyScale(raw, { sourceWidth, sourceHeight, targetWidth, targetHeight });
+  sourceWidth = resolved.sourceWidth;
+  sourceHeight = resolved.sourceHeight;
+  const { clipBounds, sx, sy } = resolved;
 
   // Lightweight tree scan so clickable empty wrappers + single child label collapse cleanly.
   const entries = [];
@@ -122,7 +230,6 @@ export function parseUiHierarchy(xml, {
     let m;
     while ((m = ATTR_RE.exec(slice)) !== null) attrs[m[1]] = decodeXmlEntities(m[2]);
 
-    const parent = stack.length ? stack[stack.length - 1] : null;
     const bm = BOUNDS_RE.exec(attrs.bounds || "");
     let entry = null;
     if (bm) {
@@ -130,11 +237,17 @@ export function parseUiHierarchy(xml, {
       const offScreen = x2 <= 0 || y2 <= 0
         || (clipBounds && (x1 >= sourceWidth || y1 >= sourceHeight));
       if (x2 > x1 && y2 > y1 && !offScreen) {
-        const text = (attrs.text || "").trim();
-        const desc = (attrs["content-desc"] || "").trim();
+        const password = attrs.password === "true";
+        const rawText = (attrs.text || "").trim();
+        const rawDesc = (attrs["content-desc"] || "").trim();
         const resId = (attrs["resource-id"] || "").trim().split("/").pop() || "";
         const clickable = attrs.clickable === "true";
         const editable = attrs.class === "android.widget.EditText" || attrs.editable === "true";
+        const maskSecret = password || (editable && isSensitiveUiNode({
+          password, text: rawText, desc: rawDesc, res_id: resId, editable,
+        }));
+        const text = maskSecret ? "" : rawText;
+        const desc = maskSecret ? "" : rawDesc;
         const scrollable = attrs.scrollable === "true";
         const enabled = attrs.enabled !== "false";
         const checkable = attrs.checkable === "true";
@@ -142,7 +255,6 @@ export function parseUiHierarchy(xml, {
         const selected = attrs.selected === "true";
         const focused = attrs.focused === "true";
         const longClickable = attrs["long-clickable"] === "true";
-        const password = attrs.password === "true";
         const interactive = clickable || editable || scrollable || checkable || longClickable;
         if (text || desc || interactive) {
           const cx1 = clipBounds ? Math.max(0, Math.min(sourceWidth, x1)) : Math.max(0, x1);
@@ -174,6 +286,7 @@ export function parseUiHierarchy(xml, {
               focused,
               long_clickable: longClickable,
               password,
+              sensitive: maskSecret,
               cx,
               cy,
               bounds: [Math.round(cx1 * sx), Math.round(cy1 * sy), Math.round(cx2 * sx), Math.round(cy2 * sy)],
@@ -182,7 +295,7 @@ export function parseUiHierarchy(xml, {
           entries.push(entry);
           // Track direct/nested child labels under nearest open empty clickable wrapper.
           for (let i = stack.length - 1; i >= 0; i -= 1) {
-            const anc = stack[i]?.entry;
+            const anc = stack[i];
             if (!anc) continue;
             if (interactive) anc.hasInteractiveChild = true;
             if (anc.isEmptyWrapper) {
@@ -193,7 +306,7 @@ export function parseUiHierarchy(xml, {
         }
       }
     }
-    if (!selfClosing) stack.push({ entry, parent });
+    if (!selfClosing) stack.push(entry);
   }
 
   // Collapse clickable empty wrapper + single non-interactive child label into one node.
@@ -204,6 +317,7 @@ export function parseUiHierarchy(xml, {
       e.node.desc = child.node.desc;
       if (!e.node.res_id && child.node.res_id) e.node.res_id = child.node.res_id;
       if (child.node.password) e.node.password = true;
+      if (child.node.sensitive) e.node.sensitive = true;
       child.dropped = true;
     }
   }
@@ -245,9 +359,23 @@ export function extractAllUiText(xml, { maxChars = 512 * 1024 } = {}) {
     ATTR_RE.lastIndex = 0;
     const slice = raw.slice(idx + 6, end);
     let m;
+    let isPassword = false;
+    let isEditable = false;
+    let resId = "";
+    let nodeText = "";
+    let nodeDesc = "";
     while ((m = ATTR_RE.exec(slice)) !== null) {
-      if (m[1] !== "text" && m[1] !== "content-desc") continue;
-      const val = decodeXmlEntities(m[2]).trim();
+      if (m[1] === "password") isPassword = decodeXmlEntities(m[2]) === "true";
+      else if (m[1] === "editable") isEditable = isEditable || decodeXmlEntities(m[2]) === "true";
+      else if (m[1] === "class") isEditable = isEditable || decodeXmlEntities(m[2]) === "android.widget.EditText";
+      else if (m[1] === "resource-id") resId = decodeXmlEntities(m[2]).trim().split("/").pop() || "";
+      else if (m[1] === "text") nodeText = decodeXmlEntities(m[2]).trim();
+      else if (m[1] === "content-desc") nodeDesc = decodeXmlEntities(m[2]).trim();
+    }
+    if (isPassword || (isEditable && isSensitiveUiNode({
+      password: false, text: nodeText, desc: nodeDesc, res_id: resId, editable: true,
+    }))) continue;
+    for (const val of [nodeText, nodeDesc]) {
       if (!val) continue;
       if (len + val.length + 1 > maxChars) {
         return { text: parts.join("\n"), nodeCount, truncated: true };
@@ -289,10 +417,18 @@ const UI_DUMP_REMOTE_FILE = "/data/local/tmp/ms-ui.xml";
 // Remember serials (e.g. Android 14 emulators) where `uiautomator dump /dev/tty` fails so
 // subsequent steps go straight to the fast file dump instead of burning 1.8s on every turn.
 const STDOUT_UNSUPPORTED_SERIALS = new Set();
+const STDOUT_FAILURE_COUNTS = new Map();
+const STDOUT_UNSUPPORTED_RE = /\/dev\/tty|not supported|permission denied|unknown option|no such file|inaccessible/i;
 
 export function resetUiDumpCache(serial = "") {
-  if (serial) STDOUT_UNSUPPORTED_SERIALS.delete(String(serial));
-  else STDOUT_UNSUPPORTED_SERIALS.clear();
+  if (serial) {
+    const key = String(serial);
+    STDOUT_UNSUPPORTED_SERIALS.delete(key);
+    STDOUT_FAILURE_COUNTS.delete(key);
+  } else {
+    STDOUT_UNSUPPORTED_SERIALS.clear();
+    STDOUT_FAILURE_COUNTS.clear();
+  }
 }
 
 function extractHierarchyXml(stdout) {
@@ -349,6 +485,7 @@ export async function dumpAndroidHierarchyDetailed({
   const skipStdout = Boolean(preferFile) || (serialKey && STDOUT_UNSUPPORTED_SERIALS.has(serialKey));
 
   // 1) Fast path: XML on stdout.
+  let stdoutErr = null;
   if (!skipStdout) {
     try {
       const { xml, stderr } = await execUiDump(
@@ -356,11 +493,14 @@ export async function dumpAndroidHierarchyDetailed({
         { adbBin, serial, timeoutMs },
       );
       if (xml) {
+        if (serialKey) STDOUT_FAILURE_COUNTS.delete(serialKey);
         record("stdout", timeoutMs, xml);
         return { xml, method: "stdout", attempts, latency_ms: Date.now() - startedAt };
       }
-      record("stdout", timeoutMs, xml, new Error(stderr.trim() || "empty hierarchy output"));
+      stdoutErr = new Error(stderr.trim() || "empty hierarchy output");
+      record("stdout", timeoutMs, xml, stdoutErr);
     } catch (err) {
+      stdoutErr = err;
       record("stdout", timeoutMs, "", err);
     }
   }
@@ -369,7 +509,21 @@ export async function dumpAndroidHierarchyDetailed({
   try {
     const { xml, stderr } = await execUiDump(execAdb, fileDumpCmd, { adbBin, serial, timeoutMs: fileTimeoutMs });
     if (xml) {
-      if (serialKey && !skipStdout) STDOUT_UNSUPPORTED_SERIALS.add(serialKey);
+      if (serialKey && !skipStdout) {
+        const msg = String(stdoutErr?.message || "");
+        if (STDOUT_UNSUPPORTED_RE.test(msg)) {
+          STDOUT_UNSUPPORTED_SERIALS.add(serialKey);
+          STDOUT_FAILURE_COUNTS.delete(serialKey);
+        } else {
+          const nextCount = (STDOUT_FAILURE_COUNTS.get(serialKey) || 0) + 1;
+          if (nextCount >= 2) {
+            STDOUT_UNSUPPORTED_SERIALS.add(serialKey);
+            STDOUT_FAILURE_COUNTS.delete(serialKey);
+          } else {
+            STDOUT_FAILURE_COUNTS.set(serialKey, nextCount);
+          }
+        }
+      }
       record("file", fileTimeoutMs, xml);
       return { xml, method: "file", attempts, latency_ms: Date.now() - startedAt };
     }

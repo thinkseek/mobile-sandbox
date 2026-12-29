@@ -147,15 +147,11 @@ export async function probeDeviceCapabilities({ adbBin = findAdbBin(), serial = 
       if (m && !(m[1] in props)) props[m[1]] = m[2];
     }
   };
-  try {
-    const { stdout } = await execAdb(["shell", "getprop"], { adbBin, serial, timeoutMs: probeTimeoutMs });
-    parsePropDump(stdout);
-  } catch { /* fall through to per-property lookups */ }
-  if (Object.keys(props).length === 0) {
+  for (let attempt = 0; attempt < 2 && Object.keys(props).length === 0; attempt += 1) {
     try {
       const { stdout } = await execAdb(["shell", "getprop"], { adbBin, serial, timeoutMs: probeTimeoutMs });
       parsePropDump(stdout);
-    } catch { /* per-property fallback below */ }
+    } catch { /* retry once, then fall through to per-property lookups */ }
   }
   const bulkLoaded = Object.keys(props).length > 0;
   const getProp = async (name) => {

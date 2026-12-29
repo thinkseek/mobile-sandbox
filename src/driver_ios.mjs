@@ -2,7 +2,7 @@
 // Never attempts to run Apple proprietary SDKs on non-Apple hardware.
 
 import fs from "node:fs";
-import { execFile } from "node:child_process";
+import { execFile, spawn as nodeSpawn } from "node:child_process";
 import { promisify } from "node:util";
 import { which } from "./driver_android.mjs";
 
@@ -87,7 +87,48 @@ export function buildSimctlArgs(action, udid, extra = []) {
   }
 }
 
-export function createIosDriver({ udid = "booted", execFileImpl = execFileAsync } = {}) {
+function spawnWithInput(spawnImpl, cmd, args, { input, timeoutMs }) {
+  return new Promise((resolve, reject) => {
+    const child = spawnImpl(cmd, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let settled = false;
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try { child.kill("SIGKILL"); } catch {}
+          reject(Object.assign(new Error(`${cmd} timed out after ${timeoutMs}ms`), { killed: true, code: "ETIMEDOUT" }));
+        }, timeoutMs)
+      : null;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      err ? reject(err) : resolve(val);
+    };
+    child.stdout?.on("data", (c) => stdoutChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    child.stderr?.on("data", (c) => stderrChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    child.stdin?.on("error", () => {});
+    child.once("error", (err) => done(err));
+    child.once("close", (code, signal) => {
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
+      if (code === 0) return done(null, { stdout, stderr });
+      const err = new Error(`Command failed: ${cmd} ${args.join(" ")}\n${stderr}`.trim());
+      err.code = code ?? signal ?? 1;
+      err.stdout = stdout;
+      err.stderr = stderr;
+      done(err);
+    });
+    if (child.stdin) {
+      child.stdin.write(input);
+      child.stdin.end();
+    }
+  });
+}
+
+export function createIosDriver({ udid = "booted", execFileImpl = execFileAsync, spawnImpl = nodeSpawn } = {}) {
   const ensureMac = () => {
     if (process.platform !== "darwin") {
       throw Object.assign(new Error("xcrun simctl requires Apple Silicon macOS host (Linux supports headless Swift 6/C-FFI only)"), { status: 501, code: "ios_host_required" });
@@ -96,7 +137,9 @@ export function createIosDriver({ udid = "booted", execFileImpl = execFileAsync 
   const run = async (action, extra = [], { input, timeoutMs = 15_000 } = {}) => {
     ensureMac();
     const args = buildSimctlArgs(action, udid, extra);
-    const { stdout, stderr } = await execFileImpl("xcrun", args, { timeout: timeoutMs, ...(input !== undefined ? { input } : {}) });
+    const { stdout, stderr } = input !== undefined && (spawnImpl !== nodeSpawn || execFileImpl === execFileAsync)
+      ? await spawnWithInput(spawnImpl, "xcrun", args, { input, timeoutMs })
+      : await execFileImpl("xcrun", args, { timeout: timeoutMs, ...(input !== undefined ? { input } : {}) });
     return { ok: true, action, udid, stdout: String(stdout || ""), stderr: String(stderr || "") };
   };
   return {

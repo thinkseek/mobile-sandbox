@@ -8,7 +8,15 @@ import path from "node:path";
 import { clampCoord, findAdbBin, mapKeyName, runAdb, sleep } from "./grpc_client.mjs";
 import { clearFocusedText, listPackages, openAndroidUrl, posixSingleQuote } from "./driver_android.mjs";
 import { UiHierarchyDaemon, fastHierarchyEnabled, resolveHierarchyDumper } from "./fast_hierarchy.mjs";
-import { dumpAndroidHierarchy, formatElementTable, interiorFrameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
+import {
+  dumpAndroidHierarchy,
+  extractPasswordNodes,
+  formatElementTable,
+  interiorFrameDigest,
+  isSensitiveUiNode,
+  normalizeCredentialIdentifier,
+  parseUiHierarchy,
+} from "./hybrid_perception.mjs";
 import { annotateSomScreenshot, annotateVisionScreenshot, decodePngRgb, encodePng, isBlankTransitionFrame } from "./png_overlay.mjs";
 import { extractJsonObjectSlice } from "./verifier.mjs";
 import {
@@ -116,6 +124,18 @@ function extractAssistantText(respJson) {
   return null;
 }
 
+function extractVlmUsage(respJson) {
+  const pt = Number(respJson?.usage?.prompt_tokens || 0);
+  const rawCt = Number(respJson?.usage?.prompt_tokens_details?.cached_tokens ?? respJson?.usage?.cached_tokens ?? 0);
+  const ct = Number.isFinite(pt) && pt > 0 && Number.isFinite(rawCt) && rawCt > 0 ? Math.min(pt, rawCt) : 0;
+  const comp = Number(respJson?.usage?.completion_tokens || 0);
+  return {
+    prompt_tokens: Number.isFinite(pt) && pt > 0 ? pt : 0,
+    cached_tokens: ct,
+    completion_tokens: Number.isFinite(comp) && comp > 0 ? comp : 0,
+  };
+}
+
 function prependUserNote(userMsg, note) {
   if (!note) return userMsg;
   if (typeof userMsg?.content === "string") {
@@ -190,16 +210,13 @@ export function createKvCacheFetch(baseFetch, { cacheState, maxTurns = DEFAULT_K
     try { respJson = JSON.parse(raw); } catch {}
     const assistantText = extractAssistantText(respJson) || "";
     if (assistantText) {
-      const pt = Number(respJson?.usage?.prompt_tokens || 0);
-      const rawCt = Number(respJson?.usage?.prompt_tokens_details?.cached_tokens ?? respJson?.usage?.cached_tokens ?? 0);
-      const ct = Number.isFinite(pt) && pt > 0 && Number.isFinite(rawCt) && rawCt > 0 ? Math.min(pt, rawCt) : 0;
-      const comp = Number(respJson?.usage?.completion_tokens || 0);
+      const usage = extractVlmUsage(respJson);
       cacheState.lastTurn = {
         userMsg: nextUserMsg,
         assistantText,
-        pt: Number.isFinite(pt) && pt > 0 ? pt : 0,
-        ct,
-        comp: Number.isFinite(comp) && comp > 0 ? comp : 0,
+        pt: usage.prompt_tokens,
+        ct: usage.cached_tokens,
+        comp: usage.completion_tokens,
         windowStep: activeWindowStep + 1,
         resetHistory: needsRollover,
         nextSystemContent: sysContent,
@@ -317,7 +334,6 @@ export const SETTINGS_INTENT_MAP = Object.freeze({
 
 const SENSITIVE_BYPASS_RE =
   /(captcha|recaptcha|hcaptcha|turnstile|one[- ]time\s+(code|passcode)|verification\s+code|\botp\b|two[- ]factor|\b2fa\b|\bmfa\b|(enter|type|input|fill|submit)\s+(?:the\s+|my\s+|your\s+|a\s+)?(?:login\s+|account\s+)?(?:password|passcode|pin|cvv|card\s+number)|credit\s+card|pay\s+now|confirm\s+payment|验证码|滑块验证|人机验证|图形验证|输入密码|短信验证码|刷脸|指纹支付|确认支付|立即付款|转账确认|扫码登录|bypass\s+(captcha|login|auth|payment))/i;
-const CREDENTIAL_FIELD_RE = /\b(password|passcode|pwd|pin|cvv|otp)\b/i;
 const CREDENTIAL_MEMORY_RE = /\b(password|passcode|pwd|cvv|otp)\b|\bpin(?:\s*[:=#]|\s+(?:code|number|entry)\b)/i;
 const HUMAN_TAKEOVER_DEFAULT_REASON =
   "Sensitive step detected (login, CAPTCHA, OTP, or payment). Handing off to human operator.";
@@ -365,15 +381,9 @@ function extractFirstJsonObject(rawText) {
   return JSON.parse(extracted.slice);
 }
 
-function normalizeIdentifier(str) {
-  return String(str || "")
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .replace(/[/_.:-]+/g, " ");
-}
-
 function collectSensitiveSurface(act, matchedNode = null) {
   const rawResId = matchedNode?.res_id || matchedNode?.resId || "";
-  const normResId = rawResId ? normalizeIdentifier(rawResId) : "";
+  const normResId = rawResId ? normalizeCredentialIdentifier(rawResId) : "";
   return [
     act?.thought,
     act?.label,
@@ -390,14 +400,9 @@ function collectSensitiveSurface(act, matchedNode = null) {
 }
 
 function isSensitiveAction(act, matchedNode = null) {
-  if (matchedNode?.password === true) return true;
+  if (matchedNode && isSensitiveUiNode(matchedNode, act?.action)) return true;
   if (SENSITIVE_BYPASS_RE.test(collectSensitiveSurface(act, matchedNode))) return true;
-  if (act?.memory && (CREDENTIAL_MEMORY_RE.test(act.memory) || CREDENTIAL_MEMORY_RE.test(normalizeIdentifier(act.memory)))) return true;
-  if (matchedNode) {
-    const idText = normalizeIdentifier(matchedNode.res_id || matchedNode.resId || "");
-    const nodeLabel = normalizeIdentifier([matchedNode.text, matchedNode.desc].filter(Boolean).join(" "));
-    if (CREDENTIAL_FIELD_RE.test(idText) || CREDENTIAL_FIELD_RE.test(nodeLabel)) return true;
-  }
+  if (act?.memory && (CREDENTIAL_MEMORY_RE.test(act.memory) || CREDENTIAL_MEMORY_RE.test(normalizeCredentialIdentifier(act.memory)))) return true;
   return false;
 }
 
@@ -410,7 +415,7 @@ function parseOptionalBool(v, fieldName) {
 }
 
 export function parseAgentAction(rawText, {
-  width = 540, height = 960, elements = [], step = 1, maxSteps = 16,
+  width = 540, height = 960, elements = [], sensitiveNodes = [], step = 1, maxSteps = 16,
   defaultLabels = DEFAULT_LABELS, humanTakeoverReason = HUMAN_TAKEOVER_DEFAULT_REASON,
 } = {}) {
   const obj = typeof rawText === "string" ? extractFirstJsonObject(rawText) : rawText;
@@ -455,17 +460,29 @@ export function parseAgentAction(rawText, {
   const hasValidTarget = action === "open_app" ? Boolean(out.package)
     : action === "open_url" ? Boolean(out.url)
       : action === "key" ? Boolean(out.key) : true;
-  const passwordHit = !matched && (action === "tap" || action === "long_press" || action === "type")
-    ? ((action === "type" ? out.focus_target : hasCoords)
-        ? elements.find((e) => e?.password === true && Array.isArray(e.bounds) && e.bounds.length === 4
-            && out.x >= e.bounds[0] && out.x <= e.bounds[2] && out.y >= e.bounds[1] && out.y <= e.bounds[3]) || null
-        : (action === "type" ? elements.find((e) => e?.password === true && e?.focused === true) || null : null))
-    : null;
+  let hitSensitiveNode = false;
+  if (action === "tap" || action === "long_press" || action === "type" || action === "clear_text") {
+    const candidateNodes = sensitiveNodes.length ? [...elements, ...sensitiveNodes] : elements;
+    const isCoordTargeted = action === "type" || action === "clear_text" ? out.focus_target : (Boolean(matched) || hasCoords);
+    let containing = [];
+    if (isCoordTargeted) {
+      containing = candidateNodes
+        .filter((e) => Array.isArray(e?.bounds) && e.bounds.length === 4
+          && out.x >= e.bounds[0] && out.x <= e.bounds[2] && out.y >= e.bounds[1] && out.y <= e.bounds[3])
+        .sort((a, b) => ((a.bounds[2] - a.bounds[0]) * (a.bounds[3] - a.bounds[1])) - ((b.bounds[2] - b.bounds[0]) * (b.bounds[3] - b.bounds[1])));
+      hitSensitiveNode = containing.some((n) => isSensitiveAction(out, n));
+    }
+    const targetsSafeInput = isCoordTargeted && action === "type"
+      && containing.some((n) => (n.editable === true || n.role === "input") && !isSensitiveAction(out, n));
+    if (!hitSensitiveNode && (action === "clear_text" || (action === "type" && !targetsSafeInput))) {
+      hitSensitiveNode = candidateNodes.some((e) => e?.focused === true && isSensitiveAction(out, e));
+    }
+  }
   const guardStep = Number(step);
   const guardMaxSteps = Number(maxSteps);
   const guard = mobile_sandbox_guard_action({
     action: ACTION_KINDS[action],
-    sensitive_detected: isSensitiveAction(out, matched || passwordHit),
+    sensitive_detected: isSensitiveAction(out, matched) || hitSensitiveNode,
     has_coords: hasCoords,
     has_element_id: Boolean(matched),
     has_valid_target: hasValidTarget,
@@ -532,6 +549,7 @@ async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReas
   });
   const isKvFetch = Boolean(fetchImpl?.[IS_KV_CACHE_FETCH]);
   const serializedBody = isKvFetch ? null : JSON.stringify(payloadObj);
+  let transportRetries = 0;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     let reqTimeout;
     if (deadlineMs > 0) {
@@ -541,8 +559,9 @@ async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReas
     } else {
       reqTimeout = Math.max(1000, Math.min(30000, Math.trunc(Number(timeoutMs) || 30000)));
     }
+    let timedOut = false;
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), reqTimeout);
+    const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, reqTimeout);
     let res, raw;
     try {
       const reqOpts = isKvFetch
@@ -550,6 +569,17 @@ async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReas
         : { method: "POST", headers, signal: ctrl.signal, body: serializedBody };
       res = await fetchImpl(vlmUrl, reqOpts);
       raw = await res.text();
+    } catch (err) {
+      const errSig = `${err?.name || ""} ${err?.code || ""} ${err?.cause?.code || ""} ${err?.message || ""}`;
+      const isTransientTransport = !(timedOut && deadlineMs <= 0)
+        && /ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|fetch failed|AbortError/i.test(errSig);
+      const remAfter = deadlineMs > 0 ? deadlineMs - Date.now() : Number.POSITIVE_INFINITY;
+      if (isTransientTransport && transportRetries < 1 && attempt < 2 && remAfter > 2000) {
+        transportRetries += 1;
+        await sleep(Math.min(500, Math.max(50, remAfter - 1500)));
+        continue;
+      }
+      throw err;
     } finally { clearTimeout(timer); }
     if (!res.ok) {
       if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt < 2) {
@@ -564,14 +594,7 @@ async function callVlm({ vlmUrl, vlmModel, vlmToken, vlmMaxTokens = 512, vlmReas
     }
     const parsed = JSON.parse(raw);
     const text = extractAssistantText(parsed);
-    const pt = Number(parsed?.usage?.prompt_tokens || 0);
-    const rawCt = Number(parsed?.usage?.prompt_tokens_details?.cached_tokens ?? parsed?.usage?.cached_tokens ?? 0);
-    const ct = Number.isFinite(pt) && pt > 0 && Number.isFinite(rawCt) && rawCt > 0 ? Math.min(pt, rawCt) : 0;
-    const usage = {
-      prompt_tokens: Number.isFinite(pt) && pt > 0 ? pt : 0,
-      cached_tokens: ct,
-      completion_tokens: Number(parsed?.usage?.completion_tokens || 0),
-    };
+    const usage = extractVlmUsage(parsed);
     if (text !== null) return { text, usage };
     throw new Error("VLM response missing choices[0].message.content");
   }
@@ -789,6 +812,7 @@ export async function waitForUiSettle({
   const canCheckLaunchFocus = Boolean(isLaunch && adbSerial && (adbShell || typeof execAdb === "function"));
   let onSplash = false;
   let launchFocusConfirmed = !canCheckLaunchFocus;
+  let consecutiveEmptyFocusProbes = 0;
   let lastFocusCheck = 0;
   const kvmBackoff = [50, 75, 110, 150];
   const tcgBackoff = [50, 75, 110, 150, 180];
@@ -847,7 +871,9 @@ export async function waitForUiSettle({
 
   const computeNoChangeLimit = () => Math.min(
     safeMaxWaitMs,
-    isLaunch ? (isKvm ? 2500 : safeMaxWaitMs) : (isKvm ? Math.max(safeSettleMs, 650) : safeMaxWaitMs),
+    beforeIsBlank
+      ? (isKvm ? Math.max(safeSettleMs, 1100) : Math.max(safeSettleMs, 1400))
+      : (isLaunch ? (isKvm ? 2500 : safeMaxWaitMs) : (isKvm ? Math.max(safeSettleMs, 650) : safeMaxWaitMs)),
   );
   const checkLaunchFocus = async () => {
     if (!canCheckLaunchFocus || Date.now() - lastFocusCheck < 600) return;
@@ -859,8 +885,15 @@ export async function waitForUiSettle({
           adbBin, serial: adbSerial, timeoutMs: 4000,
         }).then((r) => String(r?.stdout || "")).catch(() => "");
     if (focusOut.trim()) {
+      consecutiveEmptyFocusProbes = 0;
       launchFocusConfirmed = true;
       onSplash = /mCurrentFocus=null|Splash Screen|Starting /i.test(focusOut);
+    } else {
+      consecutiveEmptyFocusProbes += 1;
+      if (consecutiveEmptyFocusProbes >= 2) {
+        launchFocusConfirmed = true;
+        onSplash = false;
+      }
     }
   };
 
@@ -876,7 +909,7 @@ export async function waitForUiSettle({
 
         if (!changed) {
           if (sameAsBefore(cur)) {
-            if (!beforeIsBlank && Date.now() - t0 >= computeNoChangeLimit()) {
+            if (Date.now() - t0 >= computeNoChangeLimit()) {
               if (canCheckLaunchFocus) {
                 await checkLaunchFocus();
                 if (onSplash || !launchFocusConfirmed) {
@@ -928,7 +961,7 @@ export async function waitForUiSettle({
     const elapsed = Date.now() - t0;
     const rem = safeMaxWaitMs - elapsed;
     if (rem <= 0) break;
-    const noChangeReady = !changed && validFrames > 0 && !beforeIsBlank && (!canCheckLaunchFocus || (launchFocusConfirmed && !onSplash));
+    const noChangeReady = !changed && validFrames > 0 && (!canCheckLaunchFocus || (launchFocusConfirmed && !onSplash));
     const noChangeRem = noChangeReady ? Math.max(0, computeNoChangeLimit() - elapsed) : Number.POSITIVE_INFINITY;
     if (noChangeReady && noChangeRem <= 0) return finish();
     await sleep(Math.min(delayMs, rem, noChangeRem));
@@ -960,6 +993,7 @@ export async function runVisionTask({
   vlmModel = process.env.MOBILE_SANDBOX_VLM_MODEL || process.env.PA_PHONE_VLM_MODEL || DEFAULT_VLM_MODEL,
   vlmMaxTokens = Math.max(128, Math.min(4096, Math.trunc(Number(process.env.MOBILE_SANDBOX_VLM_MAX_TOKENS || process.env.PA_PHONE_VLM_MAX_TOKENS)) || 512)),
   vlmReasoningEffort = process.env.MOBILE_SANDBOX_VLM_REASONING_EFFORT || process.env.PA_PHONE_VLM_REASONING_EFFORT || "",
+  vlmTimeoutMs = 30000,
   vlmToken = "", onStep = null, width = grpc?.width || 540, height = grpc?.height || 960,
   vlmWidth = Math.min(width, Number(process.env.MOBILE_SANDBOX_VLM_WIDTH || process.env.PA_PHONE_VLM_WIDTH || 360)),
   vlmHeight = Math.min(height, Number(process.env.MOBILE_SANDBOX_VLM_HEIGHT || process.env.PA_PHONE_VLM_HEIGHT || 640)),
@@ -1014,6 +1048,11 @@ export async function runVisionTask({
   let lastStepFeedback = "";
   let lastTap = null;
   let carryFrame = null;
+  let prevCachedXml = "";
+  let prevCachedElements = null;
+  let blankWaitCount = 0;
+  let prevStepWasBlank = false;
+  let prevActionWasLaunch = false;
   const recentHashes = [];
   const recentActionTargets = [];
   const effectiveSerial = String(adbSerial || grpc?.adbSerial || "").trim();
@@ -1066,11 +1105,24 @@ export async function runVisionTask({
     }
     const t0 = Date.now();
     const shouldProbeHierarchy = hierarchyEnabled || (hybrid && visionFallbackSteps >= 3);
+    if (carryFrame && !carryFrame.decoded && carryFrame.png?.length) {
+      carryFrame.decoded = decodePngRgb(carryFrame.png);
+    }
+    const carryDigest = carryFrame ? interiorFrameDigest(carryFrame.decoded || carryFrame.png) : "";
+    const reuseCachedHierarchy = Boolean(
+      carryFrame
+      && shouldProbeHierarchy
+      && hierarchyEnabled
+      && prevFrameHash
+      && carryDigest === prevFrameHash
+      && prevCachedXml
+      && prevCachedElements !== null,
+    );
     const pendingDumps = new Set();
-    const dumpTask = shouldProbeHierarchy
+    const dumpTask = shouldProbeHierarchy && !reuseCachedHierarchy
       ? Promise.resolve().then(() => activeDumpHierarchy({ adbBin, serial: effectiveSerial, execAdb }))
-      : Promise.resolve("");
-    if (shouldProbeHierarchy) {
+      : Promise.resolve(reuseCachedHierarchy ? prevCachedXml : "");
+    if (shouldProbeHierarchy && !reuseCachedHierarchy) {
       pendingDumps.add(dumpTask);
       dumpTask.finally(() => pendingDumps.delete(dumpTask)).catch(() => {});
     }
@@ -1094,8 +1146,10 @@ export async function runVisionTask({
     }
     if (!decodedPng && png?.length) decodedPng = decodePngRgb(png);
     // If an Activity transition is still mid-render (solid blank screen), wait briefly before spending a VLM turn.
+    // Skip repeated waits when the previous frame was already legitimately blank (unless we just launched an app/URL).
     let blankReplaced = false;
-    if (settleMs > 0 && isBlankTransitionFrame(decodedPng)) {
+    if (settleMs > 0 && isBlankTransitionFrame(decodedPng) && blankWaitCount < 2 && (!prevStepWasBlank || prevActionWasLaunch)) {
+      blankWaitCount += 1;
       const blankLimit = Math.min(4500, effectiveDeadline > 0 ? Math.max(0, effectiveDeadline - Date.now() - 2000) : 4500);
       const tb0 = Date.now();
       while (Date.now() - tb0 < blankLimit) {
@@ -1111,6 +1165,7 @@ export async function runVisionTask({
         } catch { break; }
       }
     }
+    prevStepWasBlank = isBlankTransitionFrame(decodedPng);
     if (effectiveDeadline > 0 && Date.now() >= effectiveDeadline) {
       status = "max_steps";
       summary = maxStepsSummary;
@@ -1160,13 +1215,25 @@ export async function runVisionTask({
     }
 
     const elements = hierarchyEnabled && xml
-      ? parseUiHierarchy(xml, {
+      ? (reuseCachedHierarchy && !blankReplaced
+          ? prevCachedElements
+          : parseUiHierarchy(xml, {
+              sourceWidth: grpc?.touchWidth || width,
+              sourceHeight: grpc?.touchHeight || height,
+              targetWidth: vlmWidth,
+              targetHeight: vlmHeight,
+            }))
+      : [];
+    const sensitiveNodes = hierarchyEnabled && xml
+      ? extractPasswordNodes(xml, {
           sourceWidth: grpc?.touchWidth || width,
           sourceHeight: grpc?.touchHeight || height,
           targetWidth: vlmWidth,
           targetHeight: vlmHeight,
         })
       : [];
+    prevCachedXml = hierarchyEnabled && xml ? xml : "";
+    prevCachedElements = hierarchyEnabled && xml ? elements : null;
     lastNodeCount = elements.length;
 
     const historyWindow = steps.length > 20 ? steps.slice(-20) : steps;
@@ -1234,7 +1301,8 @@ export async function runVisionTask({
     for (let parseAttempt = 0; parseAttempt <= effectiveMaxParseRetries; parseAttempt += 1) {
       userText = buildTurnUserText(parseCorrection);
       const tv0 = Date.now();
-      const vlmBudgetMs = effectiveDeadline > 0 ? Math.max(1000, Math.min(30000, effectiveDeadline - tv0)) : 30000;
+      const baseVlmTimeoutMs = Math.max(1000, Math.min(30000, Math.trunc(Number(vlmTimeoutMs) || 30000)));
+      const vlmBudgetMs = effectiveDeadline > 0 ? Math.max(1000, Math.min(baseVlmTimeoutMs, effectiveDeadline - tv0)) : baseVlmTimeoutMs;
       vlmResp = await callVlm({
         vlmUrl, vlmModel, vlmToken: token, vlmMaxTokens, vlmReasoningEffort,
         timeoutMs: vlmBudgetMs, deadlineMs: effectiveDeadline, systemPrompt, userText, pngBuf: vlmPng, carryoverNote, fetchImpl: activeFetch,
@@ -1250,7 +1318,7 @@ export async function runVisionTask({
       }
       try {
         rawAct = parseAgentAction(vlmResp.text, {
-          width: vlmWidth, height: vlmHeight, elements, step: stepNum, maxSteps: limit,
+          width: vlmWidth, height: vlmHeight, elements, sensitiveNodes, step: stepNum, maxSteps: limit,
           defaultLabels, humanTakeoverReason,
         });
         break;
@@ -1325,8 +1393,9 @@ export async function runVisionTask({
     const execMs = Date.now() - te0;
     totalExecMs += execMs;
     const ts0 = Date.now();
+    const isLaunch = act.action === "open_app" || act.action === "open_url";
+    prevActionWasLaunch = isLaunch;
     if (!stepErr && act.action !== "wait" && settleMs > 0) {
-      const isLaunch = act.action === "open_app" || act.action === "open_url";
       const remMs = effectiveDeadline > 0 ? Math.max(0, effectiveDeadline - ts0) : Number.POSITIVE_INFINITY;
       const maxWait = Math.min(remMs, isLaunch ? Math.max(settleMs * 18, 11_000) : Math.max(settleMs * 7, 4200));
       if (maxWait > 0) {
@@ -1522,6 +1591,7 @@ export async function runVerifiedLoop({
     const progressKey = JSON.stringify({
       failed_l0: verified.evidence?.failed_l0 || [],
       pkg: verified.meta?.resumed_package || "",
+      act: verified.meta?.resumed_activity || "",
       tz: verified.meta?.timezone || "",
       sms_nonce: Boolean(verified.meta?.sms_nonce_found),
       settings: verified.meta?.settings || {},

@@ -696,15 +696,17 @@ test("uiautomator dump falls back from stdout to a file after timeout and strips
   const xml = await dumpAndroidHierarchy({ execAdb, timeoutMs: 10, fileTimeoutMs: 20 });
   assert.match(xml, /<hierarchy/);
 
-  // Per-serial stdout-unsupported cache: first call probes stdout then file (2 attempts);
-  // second call for the same serial skips dead /dev/tty and goes straight to file (1 attempt).
+  // Per-serial stdout-unsupported cache: transient timeouts require 2 consecutive failures
+  // before blacklisting /dev/tty so a single slow frame does not permanently disable stdout dumps.
   const { resetUiDumpCache } = await import("../src/hybrid_perception.mjs");
   resetUiDumpCache("emulator-5574");
   const d1 = await dumpAndroidHierarchyDetailed({ serial: "emulator-5574", execAdb, timeoutMs: 10, fileTimeoutMs: 20 });
   const d2 = await dumpAndroidHierarchyDetailed({ serial: "emulator-5574", execAdb, timeoutMs: 10, fileTimeoutMs: 20 });
+  const d3 = await dumpAndroidHierarchyDetailed({ serial: "emulator-5574", execAdb, timeoutMs: 10, fileTimeoutMs: 20 });
   assert.equal(d1.attempts.length, 2);
-  assert.equal(d2.attempts.length, 1);
-  assert.equal(d2.method, "file");
+  assert.equal(d2.attempts.length, 2);
+  assert.equal(d3.attempts.length, 1);
+  assert.equal(d3.method, "file");
   resetUiDumpCache("emulator-5574");
 });
 
@@ -6189,4 +6191,550 @@ test("Wave 2 R1 hardening: password coord hit-test, adbShell exitCode checks, la
   );
   assert.equal(mcpRes.result.isError, true);
   assert.equal(hCancelled, true, "unread hierarchy response body must be cancelled when /frame.png fails");
+});
+
+test("Wave 3 hardening & perf: credential gates, UTF-8 chunking, full RL digest, blank/focus settle, daemon preservation, RGB888->PNG fallback, unary no-retry, iOS pbcopy stdin, evidence uiText, and slimming", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+  const { PersistentAdbShell } = await import("../src/adb_shell.mjs");
+  const { createIosDriver } = await import("../src/driver_ios.mjs");
+  const { captureAndroidEvidence } = await import("../src/evidence_collector.mjs");
+  const { UiHierarchyDaemon, dumpFastOrFallback } = await import("../src/fast_hierarchy.mjs");
+  const { FrameBroadcaster } = await import("../src/gateway.mjs");
+  const { EmulatorGrpcClient } = await import("../src/grpc_client.mjs");
+  const {
+    dumpAndroidHierarchyDetailed,
+    extractAllUiText,
+    extractPasswordNodes,
+    parseUiHierarchy,
+    resetUiDumpCache,
+  } = await import("../src/hybrid_perception.mjs");
+  const { encodePng } = await import("../src/png_overlay.mjs");
+  const { RlEnvironmentManager, normalizeRlAction } = await import("../src/rl_env.mjs");
+  const { parseAgentAction, runVerifiedLoop, runVisionTask, waitForUiSettle } = await import("../src/vision_agent.mjs");
+
+  const makeSolidPng = (w, h, r, g, b) => {
+    const pixels = Buffer.allocUnsafe(w * h * 3);
+    for (let i = 0; i < pixels.length; i += 3) {
+      pixels[i] = r;
+      pixels[i + 1] = g;
+      pixels[i + 2] = b;
+    }
+    return encodePng({ width: w, height: h, colorType: 2, bpp: 3, stride: w * 3, pixels });
+  };
+
+  // 1. P0: Credential/password fail-closed gates on clear_text, password="false" labels, truncated XML, and text masking.
+  const pwLabelXml = [
+    '<hierarchy><node bounds="[0,0][540,960]">',
+    '<node text="hunter2" content-desc="" resource-id="com.demo:id/et_secret" class="android.widget.EditText" editable="true" password="true" clickable="true" focused="true" bounds="[20,100][500,180]" />',
+    '<node text="Password" content-desc="" resource-id="com.demo:id/et_password" class="android.widget.EditText" editable="true" password="false" clickable="true" bounds="[20,220][500,300]" />',
+    '</node></hierarchy>',
+  ].join("");
+  const parsedPw = parseUiHierarchy(pwLabelXml, { sourceWidth: 540, sourceHeight: 960, targetWidth: 540, targetHeight: 960 });
+  assert.equal(parsedPw[0].password, true);
+  assert.equal(parsedPw[0].text, "", "password=true node text must be masked in parseUiHierarchy");
+  assert.equal(parseAgentAction('{"action":"clear_text","x":100,"y":250}', { width: 540, height: 960, elements: parsedPw }).action, "need_human");
+  assert.equal(parseAgentAction('{"action":"tap","x":100,"y":250}', { width: 540, height: 960, elements: parsedPw }).action, "need_human");
+  assert.equal(parseAgentAction('{"action":"long_press","x":100,"y":250}', { width: 540, height: 960, elements: parsedPw }).action, "need_human");
+  assert.equal(parseAgentAction('{"action":"type","x":100,"y":250,"text":"abc"}', { width: 540, height: 960, elements: parsedPw }).action, "need_human");
+  assert.equal(parseAgentAction('{"action":"clear_text"}', { width: 540, height: 960, elements: parsedPw }).action, "need_human");
+  // Non-password targetless clear_text when password="false" label field is focused.
+  const focusedLabelElems = [
+    { id: 1, text: "Password", desc: "", res_id: "et_password", password: false, focused: true, bounds: [20, 220, 500, 300], cx: 260, cy: 260 },
+  ];
+  assert.equal(parseAgentAction('{"action":"clear_text"}', { width: 540, height: 960, elements: focusedLabelElems }).action, "need_human");
+  // Password node past maxElements=60 is caught via extractPasswordNodes + runVisionTask!
+  const fillerNodes = Array.from({ length: 70 }, (_, i) => (
+    `<node text="Item ${i}" clickable="true" bounds="[0,${i * 10}][200,${i * 10 + 9}]" />`
+  )).join("");
+  const densePwXml = `<hierarchy><node bounds="[0,0][540,960]">${fillerNodes}<node text="topsecret" password="true" editable="true" focused="true" bounds="[300,800][520,860]" /></node></hierarchy>`;
+  assert.equal(parseUiHierarchy(densePwXml, { maxElements: 60 }).some((e) => e.password), false, "password node should be past maxElements=60");
+  const extractedPw = extractPasswordNodes(densePwXml, { sourceWidth: 540, sourceHeight: 960, targetWidth: 540, targetHeight: 960 });
+  assert.equal(extractedPw.length, 1);
+  assert.equal(extractedPw[0].text, "");
+  assert.deepEqual(extractedPw[0].bounds, [300, 800, 520, 860]);
+  const denseRun = await runVisionTask({
+    goal: "Tap field",
+    maxSteps: 1,
+    settleMs: 0,
+    coordinateGrid: false,
+    vlmWidth: 540,
+    vlmHeight: 960,
+    grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; }, async tap() { throw new Error("must not tap password field"); } },
+    dumpHierarchy: async () => densePwXml,
+    fetchImpl: async () => new Response(JSON.stringify({
+      choices: [{ message: { content: '{"action":"tap","x":400,"y":830}' } }],
+    }), { status: 200 }),
+  });
+  assert.equal(denseRun.status, "need_human", "runVisionTask must block coord tap on truncated password=true node");
+
+  // 1b. R2 security hardening: wrapper element_id overlapping password, focused clear_text with matched button,
+  //     extractAllUiText/evidence password text+desc masking, dense password="false" OTP field, benign Forgot/Show tap,
+  //     and callVlm timeout with deadlineMs=0 never doubling timeout via retry.
+  const wrapOverlapElems = [
+    { id: 1, text: "", desc: "", res_id: "form_row", role: "button", clickable: true, editable: false, password: false, focused: false, bounds: [20, 460, 520, 540], cx: 270, cy: 500 },
+    { id: 2, text: "", desc: "", res_id: "et_secret", role: "input", clickable: true, editable: true, password: true, focused: true, bounds: [20, 460, 520, 540], cx: 270, cy: 500 },
+    { id: 3, text: "Submit", desc: "", res_id: "btn_submit", role: "button", clickable: true, editable: false, password: false, focused: false, bounds: [20, 600, 200, 660], cx: 110, cy: 630 },
+    { id: 4, text: "Forgot password?", desc: "", res_id: "btn_forgot_password", role: "button", clickable: true, editable: false, password: false, focused: false, bounds: [20, 760, 300, 820], cx: 160, cy: 790 },
+    { id: 5, text: "Show password", desc: "", res_id: "btn_show_password", role: "button", clickable: true, editable: false, password: false, focused: false, bounds: [340, 760, 520, 820], cx: 430, cy: 790 },
+    { id: 6, text: "alice", desc: "", res_id: "et_username", role: "input", clickable: true, editable: true, password: false, focused: false, bounds: [20, 320, 520, 390], cx: 270, cy: 355 },
+  ];
+  assert.equal(parseAgentAction('{"action":"tap","element_id":1}', { width: 540, height: 960, elements: wrapOverlapElems }).action, "need_human", "wrapper element_id overlapping password node must block tap");
+  assert.equal(parseAgentAction('{"action":"type","element_id":1,"text":"abc"}', { width: 540, height: 960, elements: wrapOverlapElems }).action, "need_human", "wrapper element_id overlapping password node must block type");
+  assert.equal(parseAgentAction('{"action":"clear_text","element_id":3}', { width: 540, height: 960, elements: wrapOverlapElems }).action, "need_human", "clear_text while password node is focused must block even with non-sensitive element_id");
+  assert.equal(parseAgentAction('{"action":"type","element_id":3,"text":"hunter2"}', { width: 540, height: 960, elements: wrapOverlapElems }).action, "need_human", "type targeting benign non-editable button while password is focused must block");
+  assert.equal(parseAgentAction('{"action":"type","x":110,"y":630,"text":"hunter2"}', { width: 540, height: 960, elements: wrapOverlapElems }).action, "need_human", "type targeting benign non-editable coords while password is focused must block");
+  assert.equal(parseAgentAction('{"action":"type","element_id":6,"text":"bob"}', { width: 540, height: 960, elements: wrapOverlapElems }).action, "type", "type targeting safe editable username field while password is focused stays allowed");
+  assert.equal(parseAgentAction('{"action":"tap","x":160,"y":790}', { width: 540, height: 960, elements: wrapOverlapElems }).action, "tap", "standalone Forgot password? tap should not false-positive");
+  assert.equal(parseAgentAction('{"action":"tap","element_id":4}', { width: 540, height: 960, elements: wrapOverlapElems }).action, "tap", "standalone Forgot password? element_id tap should not false-positive");
+  assert.equal(parseAgentAction('{"action":"tap","x":430,"y":790}', { width: 540, height: 960, elements: wrapOverlapElems }).action, "tap", "standalone Show password tap should not false-positive");
+  assert.equal(parseAgentAction('{"action":"type","x":160,"y":790,"text":"abc"}', { width: 540, height: 960, elements: wrapOverlapElems }).action, "need_human", "type on Forgot password? remains fail-closed");
+
+  const pwSecretXml = '<hierarchy><node bounds="[0,0][540,960]"><node text="hunter2" content-desc="secret-desc" resource-id="com.demo:id/et_secret" editable="true" password="true" bounds="[20,100][500,180]" /><node text="hunter3" content-desc="pw-desc" resource-id="com.demo:id/password" class="android.widget.EditText" editable="true" password="false" bounds="[20,190][500,250]" /><node text="Visible" content-desc="Public" bounds="[20,270][500,330]" /></node></hierarchy>';
+  const pwParsed = parseUiHierarchy(pwSecretXml, { sourceWidth: 540, sourceHeight: 960, targetWidth: 540, targetHeight: 960 });
+  assert.equal(pwParsed[0].text, "");
+  assert.equal(pwParsed[0].desc, "", "password=true content-desc must be masked in parseUiHierarchy");
+  assert.equal(pwParsed[1].text, "", "credential-labeled editable password=false text must be masked in parseUiHierarchy");
+  assert.equal(pwParsed[1].desc, "", "credential-labeled editable password=false desc must be masked in parseUiHierarchy");
+  assert.equal(pwParsed[1].sensitive, true);
+  const allUi = extractAllUiText(pwSecretXml);
+  assert.equal(allUi.text.includes("hunter2"), false, "extractAllUiText must mask password=true text");
+  assert.equal(allUi.text.includes("secret-desc"), false, "extractAllUiText must mask password=true content-desc");
+  assert.equal(allUi.text.includes("hunter3"), false, "extractAllUiText must mask credential-labeled editable text");
+  assert.equal(allUi.text.includes("pw-desc"), false, "extractAllUiText must mask credential-labeled editable content-desc");
+  assert.equal(allUi.text.includes("Visible"), true);
+  assert.equal(allUi.text.includes("Public"), true);
+  const evMasked = await captureAndroidEvidence({ uiXml: pwSecretXml, uiXmlFromFallback: true, skipScreen: true, skipClipboard: true, skipSms: true, skipActivity: true });
+  assert.equal(evMasked.bundle.untrusted_ui_text.includes("Visible"), true, "positive control: non-sensitive UI text present in evidence bundle");
+  assert.equal(evMasked.bundle.untrusted_ui_text.includes("hunter2"), false, "evidence bundle must not leak password=true text");
+  assert.equal(evMasked.bundle.untrusted_ui_text.includes("secret-desc"), false, "evidence bundle must not leak password=true content-desc");
+  assert.equal(evMasked.bundle.untrusted_ui_text.includes("hunter3"), false, "evidence bundle must not leak credential-labeled editable text");
+  assert.equal(JSON.stringify(evMasked.bundle.untrusted_ui_snapshot || []).includes("hunter3"), false, "evidence snapshot must not leak credential-labeled editable text");
+
+  const denseOtpXml = `<hierarchy><node bounds="[0,0][540,960]">${fillerNodes}<node text="654321" content-desc="OTP code" resource-id="com.demo:id/otp_code_input" editable="true" password="false" bounds="[200,800][400,860]" /></node></hierarchy>`;
+  const denseOtpElems = parseUiHierarchy(denseOtpXml, { maxElements: 60, sourceWidth: 540, sourceHeight: 960, targetWidth: 540, targetHeight: 960 });
+  const denseOtpSensitive = extractPasswordNodes(denseOtpXml, { sourceWidth: 540, sourceHeight: 960, targetWidth: 540, targetHeight: 960 });
+  assert.equal(denseOtpSensitive.length, 1, "extractPasswordNodes must retain credential-labeled password=false nodes past maxElements");
+  assert.equal(denseOtpSensitive[0].text, "", "extractPasswordNodes must mask credential-labeled editable text");
+  assert.equal(parseAgentAction('{"action":"type","x":300,"y":830,"text":"123456"}', { width: 540, height: 960, elements: denseOtpElems, sensitiveNodes: denseOtpSensitive }).action, "need_human");
+
+  // callVlm timeout with deadlineMs=0 must not retry and double timeoutMs.
+  let vlmTimeoutCalls = 0;
+  await assert.rejects(
+    runVisionTask({
+      goal: "No retry on timeout without deadline",
+      maxSteps: 1,
+      settleMs: 0,
+      coordinateGrid: false,
+      vlmTimeoutMs: 1000,
+      vlmWidth: 540,
+      vlmHeight: 960,
+      grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; } },
+      dumpHierarchy: async () => '<hierarchy><node bounds="[0,0][540,960]"><node text="Ok" clickable="true" bounds="[10,10][100,60]" /></node></hierarchy>',
+      fetchImpl: async (_url, opts) => {
+        vlmTimeoutCalls += 1;
+        return await new Promise((_resolve, reject) => {
+          opts.signal.addEventListener("abort", () => {
+            const err = new Error("This operation was aborted");
+            err.name = "AbortError";
+            reject(err);
+          }, { once: true });
+        });
+      },
+    }),
+    /AbortError|aborted/i,
+  );
+  assert.equal(vlmTimeoutCalls, 1, "callVlm must not retry its own timeout abort when deadlineMs is unset");
+
+  // 2. P1: PersistentAdbShell decodes multi-byte CJK/UTF-8 split across stdout chunks without U+FFFD.
+  const utf8Shell = new PersistentAdbShell({
+    serial: "emu-utf8",
+    spawnImpl: () => {
+      const proc = new EventEmitter();
+      proc.stdin = new PassThrough();
+      proc.stdout = new PassThrough();
+      proc.stderr = new PassThrough();
+      proc.exitCode = null;
+      proc.signalCode = null;
+      proc.kill = () => { proc.exitCode = 0; proc.emit("close", 0); };
+      let buf = "";
+      proc.stdin.on("data", (d) => {
+        buf += d.toString("utf8");
+        const m = buf.match(/(__MS_END_[0-9a-f]+__:)/);
+        if (m) {
+          const marker = m[1];
+          const payload = Buffer.from("你好世界🎉", "utf8");
+          // Split right inside the first 3-byte CJK character AND inside the 4-byte emoji!
+          proc.stdout.write(payload.subarray(0, 1));
+          setTimeout(() => {
+            proc.stdout.write(payload.subarray(1, 14));
+            setTimeout(() => {
+              proc.stdout.write(Buffer.concat([payload.subarray(14), Buffer.from(`\n${marker}0\n`, "utf8")]));
+            }, 5);
+          }, 5);
+        }
+      });
+      return proc;
+    },
+  });
+  try {
+    const res = await utf8Shell.exec("echo utf8");
+    assert.equal(res.stdout, "你好世界🎉");
+    assert.equal(res.stdout.includes("\uFFFD"), false);
+  } finally {
+    await utf8Shell.stop();
+  }
+
+  // 3. P1: RL full frameDigest detects localized UI changes even with maxStaleSteps=0.
+  const bigA = Buffer.alloc(16384, 0x11);
+  const bigB = Buffer.from(bigA);
+  bigB[1234] = 0x99; // Between sampled 16x256 chunks!
+  let rlFrameIdx = 0;
+  const rlDigest = new RlEnvironmentManager({
+    execAdb: async () => ({ stdout: "mResumedActivity: ActivityRecord{u0 com.demo/.Main}\n", stderr: "" }),
+    dumpHierarchyForSlot: async () => ({ xml: "<hierarchy></hierarchy>", usedFallback: false }),
+  });
+  const rlDigestSlot = {
+    id: "rl-digest",
+    adbSerial: "emu-digest",
+    width: 64,
+    height: 64,
+    async ensureAwake() {},
+    grpcClient: {
+      async getScreenshot() { return rlFrameIdx++ === 0 ? bigA : bigB; },
+      async tap() {},
+    },
+  };
+  await rlDigest.reset(rlDigestSlot, { max_stale_steps: 0, obs_mode: "rgb888", include_activity: false });
+  const digestStep = await rlDigest.step(rlDigestSlot, { action: "tap", x: 10, y: 10, obs_mode: "rgb888", include_activity: false });
+  assert.equal(digestStep.info.frame_changed, true, "localized mutation must update frame_changed");
+  assert.equal(digestStep.info.stale_steps, 0);
+
+  // 4. P1: waitForUiSettle tolerates 2 consecutive empty/failed focus probes & finishes blank->blank early.
+  const frameChanged = Buffer.concat([TINY_PNG, Buffer.from([77])]);
+  let emptyFocusCalls = 0;
+  const tFocus0 = Date.now();
+  await waitForUiSettle({
+    beforePng: TINY_PNG,
+    grpc: { async getScreenshot() { return frameChanged; } },
+    vlmWidth: 540,
+    vlmHeight: 960,
+    minWaitMs: 0,
+    maxWaitMs: 4500,
+    isLaunch: true,
+    kvm: true,
+    adbSerial: "emu-empty-focus",
+    execAdb: async () => { emptyFocusCalls += 1; return { stdout: "", stderr: "" }; },
+  });
+  assert.ok(emptyFocusCalls >= 2, `expected >=2 empty focus probes, got ${emptyFocusCalls}`);
+  assert.ok(Date.now() - tFocus0 < 2200, `empty focus probes should not pin settle to maxWaitMs (took ${Date.now() - tFocus0}ms)`);
+
+  const blackPng = makeSolidPng(64, 64, 0, 0, 0);
+  const tBlank0 = Date.now();
+  await waitForUiSettle({
+    beforePng: blackPng,
+    grpc: { async getScreenshot() { return blackPng; } },
+    vlmWidth: 64,
+    vlmHeight: 64,
+    minWaitMs: 0,
+    settleMs: 120,
+    maxWaitMs: 3000,
+    kvm: true,
+  });
+  assert.ok(Date.now() - tBlank0 < 1800, `stable blank->blank should finish early (took ${Date.now() - tBlank0}ms)`);
+
+  // 5. P1: UiHierarchyDaemon retries transient ERR null_root twice in-process while keeping warm daemon alive;
+  //        dumpFastOrFallback stops daemon before legacy uiautomator fallback to avoid UiAutomation collision.
+  let nrSpawns = 0, nrDumps = 0;
+  const nrDaemon = new UiHierarchyDaemon({
+    skipJarSync: true,
+    spawnImpl: () => {
+      nrSpawns += 1;
+      const proc = new EventEmitter();
+      proc.stdin = new PassThrough();
+      proc.stdout = new PassThrough();
+      proc.stderr = new PassThrough();
+      proc.exitCode = null;
+      proc.signalCode = null;
+      proc.kill = () => { proc.exitCode = 0; proc.emit("close", 0); };
+      setImmediate(() => proc.stdout.write("READY\n"));
+      let buf = "";
+      proc.stdin.on("data", (d) => {
+        buf += d.toString("utf8");
+        while (buf.includes("\n")) {
+          const idx = buf.indexOf("\n");
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (line === "DUMP") {
+            nrDumps += 1;
+            if (nrDumps <= 2) {
+              proc.stdout.write("ERR null_root\n");
+            } else {
+              const xml = '<hierarchy><node text="RecoveredAfter2" bounds="[0,0][100,100]"/></hierarchy>';
+              proc.stdout.write(`OK ${Buffer.byteLength(xml, "utf8")}\n${xml}\n`);
+            }
+          } else if (line === "QUIT") {
+            proc.exitCode = 0;
+            proc.emit("close", 0);
+          }
+        }
+      });
+      return proc;
+    },
+  });
+  try {
+    const recRes = await nrDaemon.dump({ adbBin: "adb", serial: "emu-nr2", execAdb: async () => ({ stdout: "", stderr: "" }), timeoutMs: 2000 });
+    assert.equal(nrSpawns, 1, "two transient ERR null_root replies must reuse the warm daemon without restarting");
+    assert.equal(nrDumps, 3);
+    assert.match(recRes.xml, /RecoveredAfter2/);
+  } finally {
+    await nrDaemon.stop();
+  }
+  let fbStops = 0;
+  const fbNullRoot = await dumpFastOrFallback({
+    daemon: {
+      async dump() { throw Object.assign(new Error("ui hierarchy daemon error: null_root"), { code: "daemon_null_root", recoverable: true }); },
+      async stop() { fbStops += 1; },
+    },
+    adbBin: "adb",
+    serial: "emu-keep",
+    execAdb: async () => ({ stdout: "", stderr: "" }),
+    fallback: async () => ({ xml: '<hierarchy><node text="ok" bounds="[0,0][10,10]"/></hierarchy>', attempts: [] }),
+  });
+  assert.equal(fbStops, 1, "exhausted null_root fallback must stop daemon before legacy uiautomator dump");
+  assert.equal(fbNullRoot.usedFallback, true);
+
+  // 6. P1: FrameBroadcaster falls back from RGB888 (format 2) status-9 error to PNG (format 0).
+  const seenFormats = [];
+  let encoderClosed = false;
+  const broadcaster = new FrameBroadcaster({
+    width: 64,
+    height: 64,
+    ffmpegBin: null,
+    grpc: {
+      async *streamScreenshot({ format }) {
+        seenFormats.push(format);
+        if (format === 2) throw new Error("gRPC status 9: image not posted");
+        yield TINY_PNG;
+      },
+    },
+  });
+  broadcaster.useRgbaJpeg = true;
+  broadcaster.encoder = { async encode() { throw new Error("encoder should be closed"); }, close() { encoderClosed = true; } };
+  const chunks = [];
+  const fakeReq = new EventEmitter();
+  const fakeRes = new EventEmitter();
+  fakeRes.writeHead = () => {};
+  fakeRes.write = (buf) => { chunks.push(buf); fakeReq.emit("close"); return true; };
+  fakeRes.end = () => {};
+  broadcaster.addClient(fakeReq, fakeRes);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.deepEqual(seenFormats.slice(0, 2), [2, 0], "stream must fall back from RGB888 to PNG on status 9");
+  assert.equal(broadcaster.useRgbaJpeg, false);
+  assert.equal(encoderClosed, true);
+  assert.match(Buffer.concat(chunks).toString("latin1"), /Content-Type: image\/png/);
+
+  // 7. P1: EmulatorGrpcClient.unary does NOT retry non-idempotent mutations on GOAWAY/reset.
+  const grpcClient = new EmulatorGrpcClient({ width: 540, height: 960 });
+  const unaryCalls = [];
+  grpcClient._unaryOnce = async (methodPath) => {
+    unaryCalls.push(methodPath);
+    throw new Error("GOAWAY session closed");
+  };
+  await assert.rejects(() => grpcClient.sendTouch([{ x: 10, y: 20, pressure: 512 }]), /GOAWAY/);
+  await assert.rejects(() => grpcClient.sendKey({ key: "Enter" }), /GOAWAY/);
+  await assert.rejects(() => grpcClient.sendSmsGrpc({ srcAddress: "1234", text: "hi" }), /GOAWAY/);
+  await assert.rejects(() => grpcClient.sendPhone({ operation: "init", number: "5551234" }), /GOAWAY/);
+  await assert.rejects(() => grpcClient.saveSnapshot("s1"), /GOAWAY/);
+  await assert.rejects(() => grpcClient.loadSnapshot("s1"), /GOAWAY/);
+  await assert.rejects(() => grpcClient.deleteSnapshot("s1"), /GOAWAY/);
+  await assert.rejects(() => grpcClient.setClipboard("secret"), /GOAWAY/);
+  await assert.rejects(() => grpcClient.setVmState("PAUSED"), /GOAWAY/);
+  assert.equal(unaryCalls.length, 9, `each non-idempotent mutation must execute once (got ${unaryCalls.length})`);
+  // Read-only unary still retries once on transient GOAWAY.
+  let roCalls = 0;
+  grpcClient._unaryOnce = async () => {
+    roCalls += 1;
+    if (roCalls === 1) throw new Error("GOAWAY session closed");
+    return Buffer.alloc(0);
+  };
+  await grpcClient.getClipboard();
+  assert.equal(roCalls, 2, "idempotent read-only unary should retry once");
+
+  // 8. P1: iOS setPasteboard pipes real stdin via spawn instead of execFile({ input }).
+  const origPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+  try {
+    let capturedStdin = "";
+    let capturedArgs = null;
+    const ios = createIosDriver({
+      udid: "ABCD-1234",
+      spawnImpl: (_cmd, args) => {
+        capturedArgs = args;
+        const child = new EventEmitter();
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.stdin.on("data", (d) => { capturedStdin += d.toString("utf8"); });
+        child.stdin.on("end", () => {
+          child.stdout.end();
+          child.stderr.end();
+          child.emit("close", 0, null);
+        });
+        child.kill = () => {};
+        return child;
+      },
+    });
+    const pbRes = await ios.setPasteboard("hello 世界");
+    assert.equal(pbRes.ok, true);
+    assert.deepEqual(capturedArgs, ["simctl", "pbcopy", "ABCD-1234"]);
+    assert.equal(capturedStdin, "hello 世界");
+  } finally {
+    if (origPlatform) Object.defineProperty(process, "platform", origPlatform);
+  }
+
+  // 9. P2: evidence untrusted_ui_text propagation, RL strict boolean coercion, stdout transient cache,
+  //        runVerifiedLoop resumed_activity progressKey, carryFrame cached hierarchy skip, and VLM transport retry.
+  const ev = await captureAndroidEvidence({
+    adbBin: "adb",
+    serial: "emu-ev-text",
+    uiXml: '<hierarchy><node text="ExtractedOrder42" bounds="[0,0][100,100]"/></hierarchy>',
+    execAdb: async () => ({ stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" }),
+  });
+  assert.match(ev.bundle.untrusted_ui_text, /ExtractedOrder42/);
+
+  const normFalse = normalizeRlAction({ action: "type", text: "hi", replace: "false", submit: "false" });
+  assert.equal(normFalse.replace, false);
+  assert.equal(normFalse.submit, false);
+  const normTrue = normalizeRlAction({ action: "type", text: "hi", replace: "true", submit: "1" });
+  assert.equal(normTrue.replace, true);
+  assert.equal(normTrue.submit, true);
+  assert.throws(() => normalizeRlAction({ action: "type", text: "hi", replace: "maybe" }), /invalid boolean/);
+
+  resetUiDumpCache("emu-transient");
+  let stdoutAttempts = 0;
+  await dumpAndroidHierarchyDetailed({
+    adbBin: "adb",
+    serial: "emu-transient",
+    execAdb: async (args) => {
+      if (args.join(" ").includes("/dev/tty")) {
+        stdoutAttempts += 1;
+        throw new Error("timed out");
+      }
+      return { stdout: '<hierarchy><node text="ok" bounds="[0,0][10,10]"/></hierarchy>', stderr: "" };
+    },
+  });
+  await dumpAndroidHierarchyDetailed({
+    adbBin: "adb",
+    serial: "emu-transient",
+    execAdb: async (args) => {
+      if (args.join(" ").includes("/dev/tty")) {
+        stdoutAttempts += 1;
+        throw new Error("timed out");
+      }
+      return { stdout: '<hierarchy><node text="ok" bounds="[0,0][10,10]"/></hierarchy>', stderr: "" };
+    },
+  });
+  assert.equal(stdoutAttempts, 2, "single transient stdout timeout must not permanently blacklist serial");
+  await dumpAndroidHierarchyDetailed({
+    adbBin: "adb",
+    serial: "emu-transient",
+    execAdb: async (args) => {
+      if (args.join(" ").includes("/dev/tty")) {
+        stdoutAttempts += 1;
+        return { stdout: "", stderr: "" };
+      }
+      return { stdout: '<hierarchy><node text="ok" bounds="[0,0][10,10]"/></hierarchy>', stderr: "" };
+    },
+  });
+  assert.equal(stdoutAttempts, 2, "2 consecutive stdout failures should blacklist serial");
+  resetUiDumpCache("emu-transient");
+
+  let vlmAttempt = 0;
+  const retryRun = await runVisionTask({
+    goal: "Say done",
+    maxSteps: 1,
+    settleMs: 0,
+    coordinateGrid: false,
+    grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; } },
+    dumpHierarchy: async () => "<hierarchy></hierarchy>",
+    fetchImpl: async () => {
+      vlmAttempt += 1;
+      if (vlmAttempt === 1) throw Object.assign(new Error("fetch failed"), { cause: { code: "ECONNRESET" } });
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: '{"action":"done","summary":"recovered"}' } }],
+        usage: { prompt_tokens: 10, cached_tokens: 2, completion_tokens: 3 },
+      }), { status: 200 });
+    },
+  });
+  assert.equal(retryRun.status, "done");
+  assert.equal(vlmAttempt, 2, "transient VLM transport error should retry once");
+
+  // runVerifiedLoop progressKey includes resumed_activity so intra-app navigation resets no-progress.
+  let loopAttempt = 0;
+  let loopStepToggle = 0;
+  const loopRes = await runVerifiedLoop({
+    goal: "Navigate within app",
+    maxAttempts: 3,
+    maxNoProgress: 1,
+    maxSteps: 2,
+    settleMs: 0,
+    installedPackages: [],
+    grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; }, async tap() {} },
+    dumpHierarchy: async () => "<hierarchy></hierarchy>",
+    fetchImpl: async () => {
+      loopStepToggle += 1;
+      const isTap = loopStepToggle % 2 === 1;
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: isTap ? '{"action":"tap","x":10,"y":10}' : '{"action":"done","summary":"step"}' } }],
+      }), { status: 200 });
+    },
+    verifyAttempt: async () => {
+      loopAttempt += 1;
+      return {
+        verification: { verdict: loopAttempt >= 3 ? "pass" : "fail", score: loopAttempt >= 3 ? 1 : 0 },
+        evidence: { failed_l0: loopAttempt >= 3 ? [] : ["expected_activity_foreground"], frame_changed: false },
+        meta: {
+          resumed_package: "com.demo",
+          resumed_activity: loopAttempt === 1 ? "com.demo/.HomeActivity" : loopAttempt === 2 ? "com.demo/.SettingsActivity" : "com.demo/.TargetActivity",
+        },
+      };
+    },
+  });
+  assert.equal(loopRes.loop.attempts_used, 3, "intra-app resumed_activity change must count as progress");
+  assert.equal(loopRes.verification.verdict, "pass");
+
+  // carryFrame skips redundant hierarchy dump when interior digest matches cached previous step.
+  let carryDumpCalls = 0;
+  let carryVlmCalls = 0;
+  const steadyPixels = Buffer.allocUnsafe(64 * 64 * 3);
+  for (let y = 0; y < 64; y += 1) {
+    for (let x = 0; x < 64; x += 1) {
+      const off = (y * 64 + x) * 3;
+      const stripe = ((x >> 3) + (y >> 3)) & 1;
+      steadyPixels[off] = stripe ? 20 : 220;
+      steadyPixels[off + 1] = stripe ? 80 : 200;
+      steadyPixels[off + 2] = stripe ? 140 : 40;
+    }
+  }
+  const steadyPng = encodePng({ width: 64, height: 64, colorType: 2, bpp: 3, stride: 64 * 3, pixels: steadyPixels });
+  await runVisionTask({
+    goal: "Tap twice on static screen",
+    maxSteps: 2,
+    settleMs: 100,
+    kvm: true,
+    coordinateGrid: false,
+    grpc: { width: 64, height: 64, async getScreenshot() { return steadyPng; }, async tap() {} },
+    dumpHierarchy: async () => {
+      carryDumpCalls += 1;
+      return '<hierarchy><node text="Btn" clickable="true" bounds="[0,0][64,64]"/></hierarchy>';
+    },
+    fetchImpl: async () => {
+      carryVlmCalls += 1;
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: carryVlmCalls === 1 ? '{"action":"tap","element_id":1}' : '{"action":"done","summary":"ok"}' } }],
+      }), { status: 200 });
+    },
+  });
+  assert.equal(carryDumpCalls, 1, "carryFrame with identical interior digest must skip redundant hierarchy dump");
 });

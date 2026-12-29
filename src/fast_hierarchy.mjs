@@ -324,7 +324,8 @@ export class UiHierarchyDaemon extends PersistentAdbProcess {
         return r;
       };
       let xmlBuf = null;
-      for (let dumpAttempt = 0; dumpAttempt < 2; dumpAttempt += 1) {
+      const nullRootBackoffMs = [120, 180];
+      for (let dumpAttempt = 0; dumpAttempt <= nullRootBackoffMs.length; dumpAttempt += 1) {
         try {
           if (!proc.stdin || proc.stdin.destroyed || proc.stdin.writableEnded || proc.stdin.writableFinished) {
             throw new Error("ui hierarchy daemon stdin closed");
@@ -333,9 +334,10 @@ export class UiHierarchyDaemon extends PersistentAdbProcess {
           const hdr = await reader.readLine(remainingMs());
           if (callGen !== this._generation) throw this._stoppedError();
           if (hdr === "ERR null_root") {
-            // Transient Activity transition: protocol stays in sync, keep daemon alive and retry once after 120ms.
-            if (dumpAttempt === 0 && deadline - Date.now() > 140) {
-              await sleep(120);
+            // Transient Activity transition: protocol stays in sync, keep daemon alive and retry within budget.
+            const retryWaitMs = nullRootBackoffMs[dumpAttempt];
+            if (retryWaitMs !== undefined && deadline - Date.now() > retryWaitMs + 30) {
+              await sleep(retryWaitMs);
               if (callGen !== this._generation) throw this._stoppedError();
               continue;
             }
@@ -414,6 +416,8 @@ export async function dumpFastOrFallback({
       daemonErr = err;
     }
   }
+  // Always stop MsUiDaemon before invoking legacy uiautomator fallback so Android's
+  // single-UiAutomation connection does not collide with an active daemon process.
   await daemon.stop();
   if (execAdb && serial && daemonErr?.code !== "daemon_stopped") {
     try {

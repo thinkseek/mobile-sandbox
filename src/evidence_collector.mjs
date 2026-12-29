@@ -357,8 +357,14 @@ export async function captureAndroidEvidence({
       uiCaptureError = String(err?.message || err).slice(0, 200);
     }
   }
+  const alreadyTriedFallback = Boolean(
+    uiXmlFromFallback
+    && typeof uiXml === "string"
+    && uiXml.trim()
+    && !/<hierarchy\b[^>]*\btruncated="true"/i.test(uiXml),
+  );
   const priorUiXmlTruncated = Boolean(typeof uiXml === "string" && uiXml.trim() && !uiTextComplete);
-  if (needUiTree && uiXmlFromFallback && !uiCaptured && !uiCaptureError) {
+  if (needUiTree && alreadyTriedFallback && !uiCaptured && !uiCaptureError) {
     uiCaptureError = "empty_hierarchy_xml";
   }
 
@@ -436,7 +442,7 @@ export async function captureAndroidEvidence({
   };
 
   const probeUiTree = async () => {
-    if (!needUiTree || uiXmlFromFallback || (uiCaptured && uiTextComplete)) return;
+    if (!needUiTree || alreadyTriedFallback || (uiCaptured && uiTextComplete)) return;
     const resolved = resolveHierarchyDumper({
       daemon: uiDaemon, adbBin, serial, execAdb, dumpHierarchy, canOwnDaemon: true,
     });
@@ -562,6 +568,7 @@ export async function captureAndroidEvidence({
     ...Object.entries(settings).map(([k, v]) => `setting:${k}=${v}`),
   ].filter(Boolean).join("\n");
 
+  const resolvedUiText = combinedUiText || uiText || androidSummary;
   const bundle = buildEvidenceBundle({
     l0Checks: computedL0,
     persistenceOk: nonceVerified && Object.values(computedL0).every(Boolean),
@@ -572,8 +579,8 @@ export async function captureAndroidEvidence({
     dbDiff,
     networkEvents,
     uiNodes: resolvedUiNodes,
-    uiText: uiText || androidSummary,
-    preRestartUiText: uiText || androidSummary,
+    uiText: resolvedUiText,
+    preRestartUiText: resolvedUiText,
     smsInbox: candidateSms,
   });
 
