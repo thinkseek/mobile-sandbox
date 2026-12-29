@@ -21,7 +21,7 @@ import {
   injectSms,
   listNotifications,
   listPackages,
-  posixSingleQuote,
+  openAndroidUrl,
   probeAndroidHost,
   probeDeviceCapabilities,
   pullFile,
@@ -39,8 +39,8 @@ import {
   uninstallApp,
   waitForAdbReady,
 } from "./driver_android.mjs";
-import { dumpAndroidHierarchy, dumpAndroidHierarchyDetailed, frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
-import { UiHierarchyDaemon, createFastHierarchyDumper, fastHierarchyEnabled } from "./fast_hierarchy.mjs";
+import { dumpAndroidHierarchy, frameDigest, parseUiHierarchy } from "./hybrid_perception.mjs";
+import { UiHierarchyDaemon, resolveHierarchyDumper } from "./fast_hierarchy.mjs";
 import { PersistentAdbShell } from "./adb_shell.mjs";
 import { RlEnvironmentManager } from "./rl_env.mjs";
 import { launchAndroidPackage, runVerifiedLoop, runVisionTask, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
@@ -518,18 +518,13 @@ export function createSandboxGateway({
   }
   const defaultSlot = slots.values().next().value;
 
-  const dumpHierarchyForSlot = async (slot, dOpts = {}) => {
-    const dumper = createFastHierarchyDumper({
-      daemon: slot.uiDaemon,
-      adbBin,
-      serial: slot.adbSerial,
-      execAdb,
-      fallback: (opts = {}) => dumpHierarchy === dumpAndroidHierarchy
-        ? dumpAndroidHierarchyDetailed({ adbBin, serial: slot.adbSerial, execAdb, ...opts })
-        : dumpHierarchy({ adbBin, serial: slot.adbSerial, execAdb, ...opts }),
-    });
-    return dumper(dOpts);
-  };
+  const dumpHierarchyForSlot = (slot, dOpts = {}) => resolveHierarchyDumper({
+    daemon: slot.uiDaemon,
+    adbBin,
+    serial: slot.adbSerial,
+    execAdb,
+    dumpHierarchy,
+  }).dump({ adbBin, serial: slot.adbSerial, execAdb, ...dOpts });
 
   const requestedSlotId = (urlObj, req) => String(
     urlObj.searchParams.get("phone_id")
@@ -713,6 +708,61 @@ export function createSandboxGateway({
     return null;
   };
 
+  const prepareSlotForOwner = async (slot, uid, { switchingOwner = false, clearLease = false } = {}) => {
+    if (switchingOwner) {
+      if (clearLease) {
+        clearLeaseTimer(slot);
+        slot.exclusiveOwner = null;
+        slot.exclusiveExpiresAt = 0;
+      }
+      for (const [k, v] of userBindings.entries()) {
+        if (v === slot.id && k !== uid) userBindings.delete(k);
+      }
+      clearSlotTenantState(slot, { clearClipboard: false });
+    }
+    if (switchingOwner || slot.clipboardDirty) {
+      const clip = await runGuardedClipboardClear(slot);
+      if (!clip.ok) return { status: 503, body: { ok: false, error: "clipboard_cleanup_failed", phone_id: slot.id } };
+      if (clip.leaseChanged) return { status: 409, body: { ok: false, error: "lease_changed", phone_id: slot.id } };
+    }
+    return null;
+  };
+
+  const DEVICE_POST_ROUTES = Object.freeze({
+    "/device/battery": {
+      invalidateFrame: true,
+      run: ({ grpcClient, b }) => grpcClient.setBattery({
+        hasBattery: b.has_battery ?? b.hasBattery, isPresent: b.is_present ?? b.isPresent,
+        charger: b.charger, chargeLevel: b.charge_level ?? b.chargeLevel, health: b.health, status: b.status,
+      }),
+    },
+    "/device/gps": {
+      run: ({ grpcClient, b }) => grpcClient.setGps({
+        latitude: b.latitude ?? b.lat, longitude: b.longitude ?? b.lon,
+        altitude: b.altitude, speed: b.speed, bearing: b.bearing, satellites: b.satellites, passiveUpdate: b.passive_update,
+      }),
+    },
+    "/device/sensor": { run: ({ grpcClient, b }) => grpcClient.setSensor(b.target, b.values) },
+    "/device/physical": { run: ({ grpcClient, b }) => grpcClient.setPhysicalModel(b.target, b.values, b.interpolation) },
+    "/device/fingerprint": { invalidateFrame: true, run: ({ grpcClient, b }) => grpcClient.touchFingerprint(b.touch_id ?? 1, b.hold_ms ?? 120) },
+    "/device/phone": {
+      invalidateFrame: true,
+      statusOf: (r) => (r.ok ? 200 : 400),
+      run: ({ grpcClient, b }) => grpcClient.sendPhone({ operation: b.operation, number: b.number }),
+    },
+    "/device/network": {
+      invalidateFrame: true,
+      run: ({ slot, b }) => setNetworkState({ airplane: b.airplane, wifi: b.wifi, mobileData: b.mobile_data, adbBin, serial: slot.adbSerial, execAdb }),
+    },
+    "/device/orientation": {
+      invalidateFrame: true,
+      run: ({ slot, b }) => setOrientation(b.mode ?? b.orientation, { adbBin, serial: slot.adbSerial, execAdb }),
+    },
+    "/device/brightness": { invalidateFrame: true, run: ({ grpcClient, b }) => grpcClient.setBrightness(b.target || "LCD", b.value) },
+    "/device/posture": { invalidateFrame: true, run: ({ grpcClient, b }) => grpcClient.setPosture(b.posture) },
+    "/device/animations": { run: ({ slot, b }) => setAnimationScales(b.scale ?? 0, { adbBin, serial: slot.adbSerial, execAdb }) },
+  });
+
   const idleTimer = idlePauseMs > 0 ? setInterval(async () => {
     const now = Date.now();
     for (const s of slots.values()) {
@@ -853,25 +903,8 @@ export function createSandboxGateway({
           }
           const wasActive = checkSlotLeaseActive(target, now, { clearClipboard: false });
           const switchingOwner = !wasActive || target.exclusiveOwner !== uid;
-          const needsCleanup = switchingOwner || Boolean(target.clipboardDirty);
-          if (needsCleanup) {
-            if (switchingOwner) {
-              clearLeaseTimer(target);
-              target.exclusiveOwner = null;
-              target.exclusiveExpiresAt = 0;
-              for (const [k, v] of userBindings.entries()) {
-                if (v === target.id && k !== uid) userBindings.delete(k);
-              }
-              clearSlotTenantState(target, { clearClipboard: false });
-            }
-            const clip = await runGuardedClipboardClear(target);
-            if (!clip.ok) {
-              return sendJson(res, 503, { ok: false, error: "clipboard_cleanup_failed", phone_id: target.id });
-            }
-            if (clip.leaseChanged) {
-              return sendJson(res, 409, { ok: false, error: "lease_changed", phone_id: target.id });
-            }
-          }
+          const prepErr = await prepareSlotForOwner(target, uid, { switchingOwner, clearLease: true });
+          if (prepErr) return sendJson(res, prepErr.status, prepErr.body);
           target.exclusiveOwner = uid;
           target.exclusiveExpiresAt = now + ttlMs;
           scheduleLeaseExpiry(target, ttlMs);
@@ -887,15 +920,8 @@ export function createSandboxGateway({
             if (ex.agentRunning || ex.inFlightWrites > 0 || ex.clearOnDrain) {
               return sendJson(res, 409, { ok: false, error: "slot_busy", phone_id: ex.id, in_flight_writes: ex.inFlightWrites });
             }
-            if (ex.clipboardDirty) {
-              const clip = await runGuardedClipboardClear(ex);
-              if (!clip.ok) {
-                return sendJson(res, 503, { ok: false, error: "clipboard_cleanup_failed", phone_id: ex.id });
-              }
-              if (clip.leaseChanged) {
-                return sendJson(res, 409, { ok: false, error: "lease_changed", phone_id: ex.id });
-              }
-            }
+            const prepErr = await prepareSlotForOwner(ex, uid, { switchingOwner: false });
+            if (prepErr) return sendJson(res, prepErr.status, prepErr.body);
             return sendJson(res, 200, { ok: true, user_id: uid, phone_id: existing, shared: false });
           }
         }
@@ -907,17 +933,8 @@ export function createSandboxGateway({
         const fallback = unlocked.find(isIdle);
         const chosen = free || fallback;
         if (!chosen) return sendJson(res, 409, { ok: false, error: "slot_busy" });
-        for (const [k, v] of userBindings.entries()) {
-          if (v === chosen.id && k !== uid) userBindings.delete(k);
-        }
-        clearSlotTenantState(chosen, { clearClipboard: false });
-        const clip = await runGuardedClipboardClear(chosen);
-        if (!clip.ok) {
-          return sendJson(res, 503, { ok: false, error: "clipboard_cleanup_failed", phone_id: chosen.id });
-        }
-        if (clip.leaseChanged) {
-          return sendJson(res, 409, { ok: false, error: "lease_changed", phone_id: chosen.id });
-        }
+        const prepErr = await prepareSlotForOwner(chosen, uid, { switchingOwner: true });
+        if (prepErr) return sendJson(res, prepErr.status, prepErr.body);
         userBindings.set(uid, chosen.id);
         return sendJson(res, 200, { ok: true, user_id: uid, phone_id: chosen.id, shared: !free });
       }
@@ -1062,7 +1079,13 @@ export function createSandboxGateway({
           await slot.ensureAwake();
           const dumped = await dumpHierarchyForSlot(slot, { maxElements: Number(urlObj.searchParams.get("max") || 60) });
           const xml = typeof dumped === "string" ? dumped : (dumped?.xml || "");
-          const elements = parseUiHierarchy(xml, { maxElements: Number(urlObj.searchParams.get("max") || 60), targetWidth: slot.width, targetHeight: slot.height });
+          const elements = parseUiHierarchy(xml, {
+            maxElements: Number(urlObj.searchParams.get("max") || 60),
+            sourceWidth: grpcClient.touchWidth || slot.width,
+            sourceHeight: grpcClient.touchHeight || slot.height,
+            targetWidth: slot.width,
+            targetHeight: slot.height,
+          });
           return sendJson(res, 200, { ok: true, phone_id: slot.id, count: elements.length, method: dumped?.method || "uiautomator", elements });
         });
       }
@@ -1097,7 +1120,7 @@ export function createSandboxGateway({
           await slot.ensureAwake();
           const b = reqBody;
           if (typeof b.text === "string" && b.text.length > 0) {
-            await grpcClient.typeText(b.text, { adbSerial: slot.adbSerial });
+            await grpcClient.typeText(b.text, { adbSerial: slot.adbSerial, adbShell: slot.adbShell });
             return sendJson(res, 200, { ok: true, phone_id: slot.id, typed: true });
           }
           const key = mapKeyName(b.key);
@@ -1123,18 +1146,18 @@ export function createSandboxGateway({
           if (b.url) {
             const url = validateHttpUrl(b.url);
             if (!url) return sendJson(res, 400, { ok: false, error: "invalid_url" });
-            await execAdb(["shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", posixSingleQuote(url)], { adbBin, serial: slot.adbSerial, timeoutMs: 8000 });
+            await openAndroidUrl(url, { adbBin, serial: slot.adbSerial, execAdb, adbShell: slot.adbShell, timeoutMs: 8000 });
             return sendJson(res, 200, { ok: true, launched: "url", url });
           }
           const pkg = validatePackageName(b.package);
           if (!pkg) return sendJson(res, 400, { ok: false, error: "invalid_package" });
-          await launchAndroidPackage(pkg, { adbBin, adbSerial: slot.adbSerial, execAdb });
+          await launchAndroidPackage(pkg, { adbBin, adbSerial: slot.adbSerial, execAdb, adbShell: slot.adbShell });
           return sendJson(res, 200, { ok: true, launched: "package", package: pkg });
         }, { invalidateFrame: true });
       }
       if (method === "GET" && pathname === "/apps") {
         const scope = String(urlObj.searchParams.get("scope") || "third-party");
-        return await withReadGuard(async () => ({ phone_id: slot.id, ...(await listPackages({ scope, adbBin, serial: slot.adbSerial, execAdb })) }));
+        return await withReadGuard(async () => ({ phone_id: slot.id, ...(await listPackages({ scope, adbBin, serial: slot.adbSerial, execAdb, adbShell: slot.adbShell })) }));
       }
       if (method === "POST" && pathname === "/apps/action") {
         return await withWriteGuard(async () => {
@@ -1143,7 +1166,7 @@ export function createSandboxGateway({
           if (action === "launch") {
             const pkg = validatePackageName(b.package);
             if (!pkg) return sendJson(res, 400, { ok: false, error: "invalid_package" });
-            await launchAndroidPackage(pkg, { adbBin, adbSerial: slot.adbSerial, execAdb });
+            await launchAndroidPackage(pkg, { adbBin, adbSerial: slot.adbSerial, execAdb, adbShell: slot.adbShell });
             return sendJson(res, 200, { ok: true, action, package: pkg });
           }
           if (action === "force_stop") return sendJson(res, 200, await forceStopApp(b.package, { adbBin, serial: slot.adbSerial, execAdb }));
@@ -1203,86 +1226,13 @@ export function createSandboxGateway({
           return { ok: true, phone_id: slot.id, status, battery, gps };
         }, { wake: false });
       }
-      if (method === "POST" && pathname === "/device/battery") {
+      if (method === "POST" && Object.hasOwn(DEVICE_POST_ROUTES, pathname)) {
+        const route = DEVICE_POST_ROUTES[pathname];
         return await withWriteGuard(async () => {
           await slot.ensureAwake();
-          const b = reqBody;
-          const r = await grpcClient.setBattery({
-            hasBattery: b.has_battery ?? b.hasBattery,
-            isPresent: b.is_present ?? b.isPresent,
-            charger: b.charger,
-            chargeLevel: b.charge_level ?? b.chargeLevel,
-            health: b.health,
-            status: b.status,
-          });
-          return sendJson(res, 200, r);
-        }, { invalidateFrame: true });
-      }
-      if (method === "POST" && pathname === "/device/gps") {
-        return await withWriteGuard(async () => {
-          await slot.ensureAwake();
-          const r = await grpcClient.setGps({
-            latitude: reqBody.latitude ?? reqBody.lat, longitude: reqBody.longitude ?? reqBody.lon,
-            altitude: reqBody.altitude, speed: reqBody.speed, bearing: reqBody.bearing,
-            satellites: reqBody.satellites, passiveUpdate: reqBody.passive_update,
-          });
-          return sendJson(res, 200, r);
-        });
-      }
-      if (method === "POST" && pathname === "/device/sensor") {
-        return await withWriteGuard(async () => {
-          await slot.ensureAwake();
-          return sendJson(res, 200, await grpcClient.setSensor(reqBody.target, reqBody.values));
-        });
-      }
-      if (method === "POST" && pathname === "/device/physical") {
-        return await withWriteGuard(async () => {
-          await slot.ensureAwake();
-          return sendJson(res, 200, await grpcClient.setPhysicalModel(reqBody.target, reqBody.values, reqBody.interpolation));
-        });
-      }
-      if (method === "POST" && pathname === "/device/fingerprint") {
-        return await withWriteGuard(async () => {
-          await slot.ensureAwake();
-          return sendJson(res, 200, await grpcClient.touchFingerprint(reqBody.touch_id ?? 1, reqBody.hold_ms ?? 120));
-        }, { invalidateFrame: true });
-      }
-      if (method === "POST" && pathname === "/device/phone") {
-        return await withWriteGuard(async () => {
-          await slot.ensureAwake();
-          const r = await grpcClient.sendPhone({ operation: reqBody.operation, number: reqBody.number });
-          return sendJson(res, r.ok ? 200 : 400, r);
-        }, { invalidateFrame: true });
-      }
-      if (method === "POST" && pathname === "/device/network") {
-        return await withWriteGuard(async () => {
-          await slot.ensureAwake();
-          return sendJson(res, 200, await setNetworkState({ airplane: reqBody.airplane, wifi: reqBody.wifi, mobileData: reqBody.mobile_data, adbBin, serial: slot.adbSerial, execAdb }));
-        }, { invalidateFrame: true });
-      }
-      if (method === "POST" && pathname === "/device/orientation") {
-        return await withWriteGuard(async () => {
-          await slot.ensureAwake();
-          return sendJson(res, 200, await setOrientation(reqBody.mode ?? reqBody.orientation, { adbBin, serial: slot.adbSerial, execAdb }));
-        }, { invalidateFrame: true });
-      }
-      if (method === "POST" && pathname === "/device/brightness") {
-        return await withWriteGuard(async () => {
-          await slot.ensureAwake();
-          return sendJson(res, 200, await grpcClient.setBrightness(reqBody.target || "LCD", reqBody.value));
-        }, { invalidateFrame: true });
-      }
-      if (method === "POST" && pathname === "/device/posture") {
-        return await withWriteGuard(async () => {
-          await slot.ensureAwake();
-          return sendJson(res, 200, await grpcClient.setPosture(reqBody.posture));
-        }, { invalidateFrame: true });
-      }
-      if (method === "POST" && pathname === "/device/animations") {
-        return await withWriteGuard(async () => {
-          await slot.ensureAwake();
-          return sendJson(res, 200, await setAnimationScales(reqBody.scale ?? 0, { adbBin, serial: slot.adbSerial, execAdb }));
-        });
+          const r = await route.run({ slot, grpcClient, b: reqBody });
+          return sendJson(res, route.statusOf ? route.statusOf(r) : 200, r);
+        }, { invalidateFrame: Boolean(route.invalidateFrame) });
       }
       if (method === "GET" && pathname === "/notifications") {
         return await withReadGuard(async () => ({ phone_id: slot.id, ...(await listNotifications({ limit: Number(urlObj.searchParams.get("limit") || 20), adbBin, serial: slot.adbSerial, execAdb })) }));

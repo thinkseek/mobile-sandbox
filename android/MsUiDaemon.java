@@ -1,11 +1,18 @@
 import android.app.UiAutomation;
 import android.graphics.Rect;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 public class MsUiDaemon {
     private static final int MAX_DEPTH = 64;
@@ -44,11 +51,16 @@ public class MsUiDaemon {
         sb.append("\" class=\""); esc(sb, node.getClassName());
         sb.append("\" package=\""); esc(sb, node.getPackageName());
         sb.append("\" content-desc=\""); esc(sb, node.getContentDescription());
+        sb.append("\" checkable=\"").append(node.isCheckable());
+        sb.append("\" checked=\"").append(node.isChecked());
         sb.append("\" clickable=\"").append(node.isClickable());
         sb.append("\" editable=\"").append(node.isEditable());
         sb.append("\" enabled=\"").append(node.isEnabled());
+        sb.append("\" focused=\"").append(node.isFocused());
         sb.append("\" scrollable=\"").append(node.isScrollable());
+        sb.append("\" long-clickable=\"").append(node.isLongClickable());
         sb.append("\" password=\"").append(node.isPassword());
+        sb.append("\" selected=\"").append(node.isSelected());
         sb.append("\" bounds=\"[").append(rect.left).append(',').append(rect.top)
           .append("][").append(rect.right).append(',').append(rect.bottom).append("]\">");
         int count = node.getChildCount();
@@ -67,6 +79,46 @@ public class MsUiDaemon {
             }
         }
         sb.append("</node>");
+    }
+
+    private static List<AccessibilityNodeInfo> collectRoots(UiAutomation ui) {
+        List<AccessibilityNodeInfo> roots = new ArrayList<AccessibilityNodeInfo>();
+        Set<Integer> seenWindowIds = new HashSet<Integer>();
+        AccessibilityNodeInfo active = null;
+        try { active = ui.getRootInActiveWindow(); } catch (Throwable ignored) {}
+        if (active != null) {
+            roots.add(active);
+            seenWindowIds.add(active.getWindowId());
+        }
+        List<AccessibilityWindowInfo> windows = null;
+        try { windows = ui.getWindows(); } catch (Throwable ignored) {}
+        if (windows != null && !windows.isEmpty()) {
+            List<AccessibilityWindowInfo> appWindows = new ArrayList<AccessibilityWindowInfo>();
+            for (int i = 0; i < windows.size(); i++) {
+                AccessibilityWindowInfo w = windows.get(i);
+                if (w == null) continue;
+                if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                appWindows.add(w);
+            }
+            Collections.sort(appWindows, new Comparator<AccessibilityWindowInfo>() {
+                @Override
+                public int compare(AccessibilityWindowInfo a, AccessibilityWindowInfo b) {
+                    if (a.isActive() != b.isActive()) return a.isActive() ? -1 : 1;
+                    return Integer.compare(b.getLayer(), a.getLayer());
+                }
+            });
+            for (int i = 0; i < appWindows.size(); i++) {
+                AccessibilityWindowInfo w = appWindows.get(i);
+                if (seenWindowIds.contains(w.getId())) continue;
+                AccessibilityNodeInfo r = null;
+                try { r = w.getRoot(); } catch (Throwable ignored) {}
+                if (r != null && r.isVisibleToUser() && !roots.contains(r)) {
+                    roots.add(r);
+                    seenWindowIds.add(w.getId());
+                }
+            }
+        }
+        return roots;
     }
 
     public static void main(String[] args) throws Exception {
@@ -99,20 +151,27 @@ public class MsUiDaemon {
                 if (clearCache != null) {
                     try { clearCache.invoke(ui); } catch (Throwable ignored) {}
                 }
-                AccessibilityNodeInfo root = null;
+                List<AccessibilityNodeInfo> roots = null;
                 for (int tries = 0; tries < MAX_ROOT_RETRIES; tries++) {
-                    root = ui.getRootInActiveWindow();
-                    if (root != null) break;
+                    roots = collectRoots(ui);
+                    if (!roots.isEmpty()) break;
                     Thread.sleep(30);
                 }
-                if (root == null) {
+                if (roots == null || roots.isEmpty()) {
                     out.write("ERR null_root\n".getBytes(StandardCharsets.UTF_8));
                     out.flush();
                     continue;
                 }
                 StringBuilder body = new StringBuilder(8192);
+                int[] counter = new int[]{0};
                 boolean[] truncated = new boolean[]{false};
-                dumpNode(root, body, rect, 0, new int[]{0}, truncated);
+                for (int i = 0; i < roots.size(); i++) {
+                    if (counter[0] >= MAX_NODES) {
+                        truncated[0] = true;
+                        break;
+                    }
+                    dumpNode(roots.get(i), body, rect, 0, counter, truncated);
+                }
                 StringBuilder sb = new StringBuilder(body.length() + 128);
                 sb.append(truncated[0]
                     ? "<?xml version='1.0' encoding='UTF-8' standalone='yes'?><hierarchy rotation=\"0\" truncated=\"true\">"

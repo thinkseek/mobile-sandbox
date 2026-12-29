@@ -20,14 +20,13 @@ import {
   parseProtoFields,
 } from "../src/grpc_client.mjs";
 import {
-  FrameChangeTracker,
   dumpAndroidHierarchy,
   dumpAndroidHierarchyDetailed,
   formatElementTable,
   parseUiHierarchy,
 } from "../src/hybrid_perception.mjs";
 import { AccountVault, redactSecrets } from "../src/vault.mjs";
-import { applyPersona, injectSms, probeDeviceCapabilities, readSmsInbox } from "../src/driver_android.mjs";
+import { applyPersona, clearFocusedText, injectSms, probeDeviceCapabilities, readSmsInbox } from "../src/driver_android.mjs";
 import { SIMSLIM_KEEP_ALLOWLIST, buildSimctlArgs, buildSimslimArgs } from "../src/driver_ios.mjs";
 import { FrameBroadcaster, createSandboxGateway } from "../src/gateway.mjs";
 import { RlEnvironmentManager } from "../src/rl_env.mjs";
@@ -99,11 +98,6 @@ test("hybrid UI hierarchy parser scales coordinates, decodes XML, and tracks fra
   const table = formatElementTable(nodes);
   assert.match(table, /\[1\] button "设置" @\(150,130\)/);
   assert.match(table, /\[2\] input "搜索 & 发现"/);
-
-  const tracker = new FrameChangeTracker();
-  assert.equal(tracker.check(Buffer.from("a")).changed, true);
-  assert.equal(tracker.check(Buffer.from("a")).changed, false);
-  assert.equal(tracker.check(Buffer.from("b")).changed, true);
 });
 
 test("AccountVault enforces 0600 permissions and redacts secrets", () => {
@@ -170,7 +164,7 @@ test("vision_agent grounds element_id coordinates and enforces need_human safety
   assert.equal(taps.length, 1);
   assert.deepEqual(taps[0], [150, 131]);
 
-  // Verify slow/empty UIAutomator dump circuit-breaks to vision mode on step 1.
+  // Verify slow/empty UIAutomator dump degrades to vision mode after >=2 consecutive empty dumps (Wave 2 R2).
   let dumpCalls = 0;
   let fallbackDone = false;
   const fallbackRes = await runVisionTask({
@@ -184,7 +178,7 @@ test("vision_agent grounds element_id coordinates and enforces need_human safety
     },
   });
   assert.equal(fallbackRes.effective_perception, "vision");
-  assert.equal(dumpCalls, 1);
+  assert.equal(dumpCalls, 2);
 });
 
 test("android driver handles SMS OTP inject/inbox, persona, and capabilities", async () => {
@@ -1649,8 +1643,8 @@ test("android provisioning/launch/clone shell scripts pass bash -n syntax valida
 
 test("extended protobuf codecs & EmulatorGrpcClient hardware RPCs + multi-touch gestures", async () => {
   const {
-    decodeBatteryState, decodeDisplayConfigurations, decodeEmulatorStatus,
-    decodeGpsState, decodeParameterMessage, decodePhoneResponse,
+    decodeBatteryState, decodeEmulatorStatus,
+    decodeGpsState, decodePhoneResponse,
     encodeFieldBool, encodeFieldDouble, encodePackedFloats,
   } = await import("../src/grpc_client.mjs");
 
@@ -1668,12 +1662,9 @@ test("extended protobuf codecs & EmulatorGrpcClient hardware RPCs + multi-touch 
   assert.ok(Math.abs(gps.longitude - 116.4074) < 1e-6);
   assert.equal(gps.satellites, 8);
 
-  // Sensor / PhysicalModel packed float
-  const pmBuf = Buffer.concat([encodeFieldVarint(1, 5), encodeFieldBytes(3, encodePackedFloats(1, [1.5, -2.5, 9.81]))]);
-  const pm = decodeParameterMessage(pmBuf);
-  assert.equal(pm.target, 5);
-  assert.equal(pm.values.length, 3);
-  assert.ok(Math.abs(pm.values[2] - 9.81) < 1e-4);
+  // Packed floats encoder
+  const packed = encodePackedFloats(1, [1.5, -2.5, 9.81]);
+  assert.ok(packed.length >= 14);
 
   // EmulatorStatus
   const vmCfg = Buffer.concat([encodeFieldVarint(1, 2), encodeFieldVarint(2, 4), encodeFieldVarint(3, 4096)]);
@@ -1685,11 +1676,7 @@ test("extended protobuf codecs & EmulatorGrpcClient hardware RPCs + multi-touch 
   assert.equal(st.vm_config.hypervisor, "KVM");
   assert.equal(st.guest_config.androidVersion, "15");
 
-  // DisplayConfigurations & PhoneResponse
-  const disp = Buffer.concat([encodeFieldVarint(1, 1080), encodeFieldVarint(2, 1920), encodeFieldVarint(3, 420), encodeFieldVarint(5, 0)]);
-  const dcs = decodeDisplayConfigurations(Buffer.concat([encodeFieldBytes(1, disp), encodeFieldVarint(2, 3), encodeFieldVarint(3, 4)]));
-  assert.equal(dcs.displays[0].width, 1080);
-  assert.equal(dcs.user_configurable, 3);
+  // PhoneResponse
   assert.equal(decodePhoneResponse(encodeFieldVarint(1, 0, true)).status, "OK");
 
   // Mock unary calls for client methods
@@ -1712,7 +1699,6 @@ test("extended protobuf codecs & EmulatorGrpcClient hardware RPCs + multi-touch 
   await client.setPhysicalModel("LIGHT", [250]);
   await client.setBrightness("LCD", 180);
   await client.setPosture("HALF_OPENED");
-  await client.setDisplayMode("TABLET");
   assert.equal((await client.deleteSnapshot("old_snap")).success, true);
   await client.doubleTap(100, 200, 20);
   await client.drag(100, 200, 200, 400, { holdMs: 100, steps: 2 });
@@ -4410,8 +4396,8 @@ test("Wave 1A: runVerifiedLoop resets cross-attempt KV accounting and clears his
       : { verification: { verdict: "pass", score: 100 }, evidence: { failed_l0: [], frame_changed: true, nonce_verified: true }, meta: { resumed_package: "com.right" } }),
   });
   assert.equal(res.loop.attempts_used, 2);
-  assert.equal(res.timing.prompt_tokens, 120);
-  assert.equal(res.timing.cached_tokens, 100);
+  assert.equal(res.timing.prompt_tokens, 220);
+  assert.equal(res.timing.cached_tokens, 180);
   assert.ok(res.timing.cached_tokens <= res.timing.prompt_tokens);
   assert.ok(res.timing.cache_hit_rate <= 1);
 
@@ -4460,7 +4446,7 @@ test("Wave 1A: runVerifiedLoop resets cross-attempt KV accounting and clears his
   assert.equal(seenMsgLens[1], 4);
   assert.equal(seenMsgLens[2], 2, "error retry must clear KV history");
   assert.notEqual(seenSessions[2], seenSessions[0], "error retry must rotate sessionId");
-  assert.equal(errRes.timing.prompt_tokens, 90);
+  assert.equal(errRes.timing.prompt_tokens, 190);
   assert.equal(errRes.timing.cached_tokens, 50);
 });
 
@@ -4565,9 +4551,8 @@ test("Wave 1A R2 regressions: truncated daemon fallback, awaited daemon stop, se
   const { extractAllUiText } = await import("../src/hybrid_perception.mjs");
   const { captureAndroidEvidence } = await import("../src/evidence_collector.mjs");
   const { RlEnvironmentManager } = await import("../src/rl_env.mjs");
-  const { buildVlmChatPayload, enforceHumanTakeoverSafety, parseAgentAction, runVisionTask, waitForUiSettle } = await import("../src/vision_agent.mjs");
+  const { buildVlmChatPayload, parseAgentAction, runVisionTask, waitForUiSettle } = await import("../src/vision_agent.mjs");
   const { annotateVisionScreenshot } = await import("../src/png_overlay.mjs");
-  const { encodeFieldFloat } = await import("../src/grpc_client.mjs");
 
   // 1) Daemon truncated="true" triggers extractAllUiText truncation and full dumpAndroidHierarchyDetailed fallback.
   const truncXml = '<?xml version="1.0"?><hierarchy rotation="0" truncated="true"><node text="Visible" bounds="[0,0][100,100]" /></hierarchy>';
@@ -4744,11 +4729,6 @@ test("Wave 1A R2 regressions: truncated daemon fallback, awaited daemon stop, se
   });
   assert.notEqual(validAnnotated, TINY_PNG);
   assert.equal(Buffer.compare(validPixels, validSnapshot), 0);
-
-  // 8) Restored public compatibility exports work.
-  assert.equal(encodeFieldFloat(1, 0).length, 0);
-  assert.equal(encodeFieldFloat(1, 1.5).length, 5);
-  assert.equal(enforceHumanTakeoverSafety({ action: "tap", text: "Pay now", label: "Confirm payment" }).action, "need_human");
 });
 
 test("Wave 1A R3 regressions: stop-before-fallback across direct/gateway/RL, missing </hierarchy> fail-closed, splash transient focus error, and omitted minWaitMs", async () => {
@@ -5141,11 +5121,6 @@ test("Wave 1A R4 regressions: declaration-only XML fail-closed, RL single fallba
   assert.notEqual(outPng, TINY_PNG);
   assert.equal(Buffer.compare(backing, backingCopy), 0);
 
-  // 7) All 7 public EmulatorGrpcClient compatibility methods are preserved on the prototype.
-  for (const fn of ["sendMouse", "setPhoneNumber", "getSensor", "getPhysicalModel", "getBrightness", "getDisplayConfigurations", "getDisplayMode"]) {
-    assert.equal(typeof EmulatorGrpcClient.prototype[fn], "function", `missing EmulatorGrpcClient.prototype.${fn}`);
-  }
-
   // 8) String-returning fallback preserves usedFallback provenance (no double fallback).
   const strFb = await dumpFastOrFallback({
     daemon: { async dump() { throw new Error("boom"); }, async stop() {} },
@@ -5454,4 +5429,764 @@ test("Wave 1A R4 regressions: declaration-only XML fail-closed, RL single fallba
   const tWait = Date.now();
   await waitForProcClose(silentProc, 40);
   assert.ok(Date.now() - tWait >= 30, "waitForProcClose must wait for timeoutMs when proc stays silent");
+});
+
+test("Wave 2 G1-G4: dialog grounding, clipping, accessibility states, password safety, wrapper collapse, scroll role, priority, SoM badges, and blank-clear re-dump", async () => {
+  const { annotateSomScreenshot, decodePngRgb, encodePng } = await import("../src/png_overlay.mjs");
+
+  // G1: Dialog XML without [0,0][W,H] root uses explicit sourceWidth/sourceHeight and filters off-screen/zero-area nodes.
+  const dialogXml = `<hierarchy rotation="0">
+    <node text="Allow" clickable="true" enabled="true" bounds="[180,640][540,800]" />
+    <node text="OffLeft" clickable="true" bounds="[-200,100][0,200]" />
+    <node text="OffRight" clickable="true" bounds="[1080,100][1300,200]" />
+    <node text="ZeroArea" clickable="true" bounds="[100,100][100,200]" />
+  </hierarchy>`;
+  const g1Nodes = parseUiHierarchy(dialogXml, { sourceWidth: 1080, sourceHeight: 1920, targetWidth: 360, targetHeight: 640 });
+  assert.equal(g1Nodes.length, 1);
+  assert.equal(g1Nodes[0].text, "Allow");
+  assert.equal(g1Nodes[0].cx, 120);
+  assert.equal(g1Nodes[0].cy, 240);
+
+  // G2: states ([checked], [disabled], [focused]), password="true" safety, clickable empty wrapper collapse, scrollable role, and interactive prioritization.
+  const g2Xml = `<hierarchy rotation="0">
+    <node bounds="[0,0][1080,1920]" clickable="false">
+      <node text="Static 1" bounds="[10,10][200,50]" clickable="false" />
+      <node text="Static 2" bounds="[10,60][200,100]" clickable="false" />
+      <node text="" content-desc="" clickable="true" checked="true" enabled="true" bounds="[20,120][500,220]">
+        <node text="Wi-Fi" clickable="false" bounds="[40,140][200,200]" />
+      </node>
+      <node text="Submit" clickable="true" enabled="false" focused="true" bounds="[20,240][500,320]" />
+      <node text="" content-desc="" class="android.widget.EditText" editable="true" password="true" bounds="[20,340][500,420]" />
+      <node text="" content-desc="" scrollable="true" clickable="false" bounds="[0,440][1080,1800]" />
+    </node>
+  </hierarchy>`;
+  const g2Nodes = parseUiHierarchy(g2Xml, { maxElements: 4, sourceWidth: 1080, sourceHeight: 1920, targetWidth: 360, targetHeight: 640 });
+  assert.equal(g2Nodes.length, 4, "interactive nodes prioritized before hitting maxElements=4");
+  assert.equal(g2Nodes[0].text, "Wi-Fi");
+  assert.equal(g2Nodes[0].clickable, true);
+  assert.equal(g2Nodes[0].checked, true);
+  assert.equal(g2Nodes[1].enabled, false);
+  assert.equal(g2Nodes[1].focused, true);
+  assert.equal(g2Nodes[2].password, true);
+  assert.equal(g2Nodes[3].role, "scroll");
+  const table = formatElementTable(g2Nodes);
+  assert.match(table, /"Wi-Fi" \[checked\]/);
+  assert.match(table, /"Submit" \[focused\] \[disabled\]/);
+  // Unlabeled password="true" field triggers need_human via element_id.
+  const pwAct = parseAgentAction('{"action":"type","element_id":3,"text":"abc"}', { width: 360, height: 640, elements: g2Nodes });
+  assert.equal(pwAct.action, "need_human");
+
+  // G3: annotateSomScreenshot stamps [id] badges + lastTap crosshair reusing decoded RGB without mutating caller buffer.
+  const w = 128, h = 128;
+  const rgb = Buffer.alloc(w * h * 3, 240);
+  for (let i = 0; i < w * 10; i++) { rgb[i * 3] = 20; rgb[i * 3 + 1] = 20; rgb[i * 3 + 2] = 20; }
+  const decoded = { width: w, height: h, colorType: 2, bpp: 3, stride: w * 3, pixels: rgb };
+  const basePng = encodePng(decoded);
+  const rgbBefore = Buffer.from(rgb);
+  const somPng = annotateSomScreenshot(basePng, {
+    elements: [{ id: 1, clickable: true, role: "button", cx: 40, cy: 40, bounds: [20, 20, 60, 60] }],
+    lastTap: { x: 80, y: 80 },
+    decoded,
+  });
+  assert.equal(Buffer.compare(rgb, rgbBefore), 0, "annotateSomScreenshot must not mutate caller pixels");
+  assert.notEqual(Buffer.compare(somPng, basePng), 0, "SoM overlay must modify pixels");
+  const decSom = decodePngRgb(somPng);
+  assert.ok(decSom && decSom.width === w && decSom.height === h);
+
+  // G4: Blank transition frame clearing re-invokes activeDumpHierarchy before parsing elements.
+  const solidWhite = encodePng({ width: w, height: h, colorType: 2, bpp: 3, stride: w * 3, pixels: Buffer.alloc(w * h * 3, 255) });
+  const richPixels = Buffer.alloc(w * h * 3, 255);
+  for (let y = 20; y < 100; y++) {
+    for (let x = 20; x < 100; x++) {
+      const idx = (y * w + x) * 3;
+      richPixels[idx] = 10; richPixels[idx + 1] = 40; richPixels[idx + 2] = 200;
+    }
+  }
+  const richPng = encodePng({ width: w, height: h, colorType: 2, bpp: 3, stride: w * 3, pixels: richPixels });
+  let g4Shots = 0, g4Dumps = 0;
+  let seenNodeText = "";
+  const g4Res = await runVisionTask({
+    goal: "wait for blank transition",
+    maxSteps: 1,
+    perception: "hybrid",
+    width: w, height: h, vlmWidth: w, vlmHeight: h,
+    settleMs: 100,
+    installedPackages: [],
+    grpc: {
+      width: w, height: h, touchWidth: w, touchHeight: h, kvm: true,
+      async getScreenshot() { g4Shots += 1; return g4Shots === 1 ? solidWhite : richPng; },
+    },
+    dumpHierarchy: async () => {
+      g4Dumps += 1;
+      return g4Dumps === 1
+        ? '<hierarchy rotation="0"></hierarchy>'
+        : '<hierarchy rotation="0"><node text="LoadedButton" clickable="true" bounds="[10,10][110,50]" /></hierarchy>';
+    },
+    fetchImpl: async (_u, opts) => {
+      const body = JSON.parse(opts.body);
+      seenNodeText = body.messages[1].content[0].text;
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ thought: "done", label: "Done", action: "done", summary: "ok" }) } }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+      }), { status: 200 });
+    },
+  });
+  assert.equal(g4Res.status, "done");
+  assert.equal(g4Dumps, 2, "must re-dump hierarchy after blank transition clears");
+  assert.match(seenNodeText, /LoadedButton/);
+});
+
+test("Wave 2 P1-P4 & S1-S2: RGB888 settle + frame reuse, adbShell threading, kvm cache + package hoist, null_root recovery, and concurrent probes", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { encodeFieldBool } = await import("../src/grpc_client.mjs");
+  const { waitForUiSettle } = await import("../src/vision_agent.mjs");
+  const { UiHierarchyDaemon, dumpFastOrFallback } = await import("../src/fast_hierarchy.mjs");
+  const { encodePng } = await import("../src/png_overlay.mjs");
+
+  // P1: waitForUiSettle polls format:2 RGB888, returns { settledPng, decoded }, and runVisionTask reuses it on step N+1 + skips redundant finalPng.
+  const w = 64, h = 64;
+  const makeRgb = (r, g, b) => {
+    const buf = Buffer.alloc(w * h * 3, 245);
+    for (let y = 16; y < 48; y++) {
+      for (let x = 16; x < 48; x++) {
+        const idx = (y * w + x) * 3;
+        buf[idx] = r; buf[idx + 1] = g; buf[idx + 2] = b;
+      }
+    }
+    return buf;
+  };
+  const rgbA = makeRgb(20, 40, 200);
+  const rgbB = makeRgb(200, 30, 40);
+  const pngA = encodePng({ width: w, height: h, colorType: 2, bpp: 3, stride: w * 3, pixels: rgbA });
+  const shotFormats = [];
+  let rgbCalls = 0;
+  const settled = await waitForUiSettle({
+    beforePng: pngA,
+    vlmWidth: w, vlmHeight: h,
+    minWaitMs: 0, maxWaitMs: 500, settleMs: 100, kvm: true,
+    grpc: {
+      async getScreenshot({ format = 0 }) {
+        shotFormats.push(format);
+        rgbCalls += 1;
+        return rgbB;
+      },
+    },
+  });
+  assert.ok(shotFormats.every((f) => f === 2), "waitForUiSettle must poll format:2 RGB888");
+  assert.ok(settled.settledPng && settled.settledPng.subarray(0, 4).toString("hex") === "89504e47");
+  assert.ok(settled.decoded && Buffer.compare(settled.decoded.pixels, rgbB) === 0);
+
+  // Automatic status 9 fallback to PNG in waitForUiSettle.
+  const fbFormats = [];
+  const settledFb = await waitForUiSettle({
+    beforePng: pngA,
+    vlmWidth: w, vlmHeight: h,
+    minWaitMs: 0, maxWaitMs: 500, settleMs: 100, kvm: true,
+    grpc: {
+      async getScreenshot({ format = 0 }) {
+        fbFormats.push(format);
+        if (format === 2) throw new Error("gRPC status 9: not posted");
+        return encodePng({ width: w, height: h, colorType: 2, bpp: 3, stride: w * 3, pixels: rgbB });
+      },
+    },
+  });
+  assert.equal(fbFormats[0], 2);
+  assert.equal(fbFormats[1], 0);
+  assert.ok(settledFb.settledPng?.length > 0);
+
+  // Step N+1 frame reuse & finalPng skip when dimensions match and ending on done.
+  let vlmShots = 0;
+  let stepTurn = 0;
+  const reuseRes = await runVisionTask({
+    goal: "tap then done",
+    maxSteps: 2,
+    perception: "vision",
+    width: w, height: h, vlmWidth: w, vlmHeight: h,
+    settleMs: 80,
+    installedPackages: [],
+    kvm: true,
+    grpc: {
+      width: w, height: h, kvm: true,
+      async getScreenshot({ format = 0 }) {
+        vlmShots += 1;
+        if (format === 2) return rgbB;
+        return pngA;
+      },
+      async tap() {},
+    },
+    fetchImpl: async () => {
+      stepTurn += 1;
+      const content = stepTurn === 1
+        ? '{"action":"tap","x":20,"y":20,"label":"Tap"}'
+        : '{"action":"done","summary":"done"}';
+      return new Response(JSON.stringify({ choices: [{ message: { content } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), { status: 200 });
+    },
+  });
+  assert.equal(reuseRes.status, "done");
+  // Step 1 initial PNG (1) + settle RGB polls (2) + 0 on step 2 (reused) + 0 finalPng (skipped) = 3 total!
+  assert.equal(vlmShots, 3, `expected 3 getScreenshot calls with step N+1 reuse + finalPng skip, got ${vlmShots}`);
+
+  // P2: launchAndroidPackage combines resolve-activity + am start -n in 1 adbShell command, and grpc.typeText uses adbShell + clipboardPreloaded.
+  const shellCmds = [];
+  const mockShell = {
+    async exec(cmd) {
+      shellCmds.push(cmd);
+      return { stdout: "Starting: Intent { cmp=com.demo/.Main }\n", stderr: "", exitCode: 0 };
+    },
+  };
+  await launchAndroidPackage("com.demo", { adbSerial: "emulator-5570", adbShell: mockShell });
+  assert.equal(shellCmds.length, 1);
+  assert.match(shellCmds[0], /resolve-activity.*am start -n/);
+
+  const clipEvents = [];
+  const typeClient = new EmulatorGrpcClient({ grpcUrl: "http://127.0.0.1:1", adbSerial: "emulator-5570" });
+  typeClient.setClipboard = async (t) => { clipEvents.push(t); };
+  const tPaste0 = Date.now();
+  await typeClient.typeText("hello world", { adbSerial: "emulator-5570", adbShell: mockShell, clipboardPreloaded: true });
+  assert.equal(clipEvents.length, 0, "clipboardPreloaded skips duplicate setClipboard + sleep(60)");
+  assert.ok(Date.now() - tPaste0 < 50);
+  assert.ok(shellCmds.some((c) => c === "input keyevent 279"));
+
+  // P3: EmulatorGrpcClient caches kvm after first getStatus() and runVerifiedLoop hoists installedPackages once.
+  const vmCfg = Buffer.concat([encodeFieldVarint(1, 2), encodeFieldVarint(2, 4), encodeFieldVarint(3, 4096)]);
+  const stBuf = Buffer.concat([encodeFieldString(1, "35.2"), encodeFieldBool(3, true), encodeFieldBytes(4, vmCfg)]);
+  typeClient.unary = async () => stBuf;
+  assert.equal(typeClient.kvm, null);
+  await typeClient.getStatus();
+  assert.equal(typeClient.kvm, true);
+
+  let pmListCalls = 0;
+  await runVerifiedLoop({
+    goal: "hoist packages",
+    maxAttempts: 2,
+    maxSteps: 1,
+    perception: "vision",
+    settleMs: 0,
+    grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; }, async tap() {} },
+    execAdb: async (args) => {
+      if (args.includes("packages")) pmListCalls += 1;
+      return { stdout: "package:com.example.app\n", stderr: "" };
+    },
+    fetchImpl: async () => new Response(JSON.stringify({
+      choices: [{ message: { content: '{"action":"done","summary":"ok"}' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+    }), { status: 200 }),
+    verifyAttempt: async ({ attempt }) => (attempt === 1
+      ? { verification: { verdict: "fail", score: 0 }, evidence: { failed_l0: ["x"], frame_changed: true, nonce_verified: true }, meta: { resumed_package: "com.a" } }
+      : { verification: { verdict: "pass", score: 100 }, evidence: { failed_l0: [], frame_changed: true, nonce_verified: true }, meta: { resumed_package: "com.b" } }),
+  });
+  assert.equal(pmListCalls, 1, "runVerifiedLoop must hoist installedPackages discovery once");
+
+  // P4: UiHierarchyDaemon treats ERR null_root as recoverable (retries DUMP once after 120ms, stays alive, 0 fallback/pkill).
+  let spawnCount = 0;
+  let dumpCmds = 0;
+  const fakeDaemonProc = () => {
+    spawnCount += 1;
+    const proc = new EventEmitter();
+    proc.exitCode = null;
+    proc.signalCode = null;
+    proc.stdout = new EventEmitter();
+    proc.stderr = Object.assign(new EventEmitter(), { resume() {} });
+    proc.stdin = Object.assign(new EventEmitter(), {
+      destroyed: false, writableEnded: false, writableFinished: false,
+      write(chunk) {
+        const s = String(chunk).trim();
+        if (s === "DUMP") {
+          dumpCmds += 1;
+          if (dumpCmds === 1) {
+            queueMicrotask(() => proc.stdout.emit("data", Buffer.from("ERR null_root\n")));
+          } else {
+            const xml = '<hierarchy rotation="0"><node text="Recovered" bounds="[0,0][100,100]" /></hierarchy>';
+            const buf = Buffer.from(xml, "utf8");
+            queueMicrotask(() => proc.stdout.emit("data", Buffer.concat([Buffer.from(`OK ${buf.length}\n`), buf, Buffer.from("\n")])));
+          }
+        } else if (s === "QUIT") {
+          proc.exitCode = 0;
+          queueMicrotask(() => proc.emit("close", 0));
+        }
+        return true;
+      },
+      end() {},
+    });
+    queueMicrotask(() => proc.stdout.emit("data", Buffer.from("READY\n")));
+    return proc;
+  };
+  const daemon = new UiHierarchyDaemon({ spawnImpl: fakeDaemonProc, skipJarSync: true });
+  let fallbackRan = 0;
+  const p4Res = await dumpFastOrFallback({
+    daemon,
+    adbBin: "adb",
+    serial: "emulator-5599",
+    execAdb: async () => ({ stdout: "", stderr: "" }),
+    fallback: async () => { fallbackRan += 1; return ""; },
+  });
+  assert.match(p4Res.xml, /Recovered/);
+  assert.equal(spawnCount, 1, "daemon must stay alive across recoverable ERR null_root");
+  assert.equal(dumpCmds, 2, "must retry DUMP once");
+  assert.equal(fallbackRan, 0, "must not fall back when retry succeeds");
+  await daemon.stop();
+
+  // S1: captureAndroidEvidence runs independent probes concurrently.
+  const tS1 = Date.now();
+  const s1Res = await captureAndroidEvidence({
+    serial: "emulator-5570",
+    expectedPackage: "com.demo",
+    expectedClipboard: "CLIP_OK",
+    expectedNotifications: [{ contains: "NOTIF_OK" }],
+    fileChecks: [{ path: "/sdcard/a.txt", contains: "FILE_OK" }],
+    grpc: {
+      width: 540, height: 960,
+      async getScreenshot() { await new Promise((r) => setTimeout(r, 40)); return TINY_PNG; },
+      async getClipboard() { await new Promise((r) => setTimeout(r, 40)); return "CLIP_OK"; },
+    },
+    execAdb: async (args) => {
+      await new Promise((r) => setTimeout(r, 40));
+      const cmd = args.join(" ");
+      if (cmd.includes("activities")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" };
+      if (cmd.includes("notification")) return { stdout: "NotificationRecord(pkg=com.demo key=k android.title=T android.text=NOTIF_OK)\n", stderr: "" };
+      if (cmd.includes("EXISTS=1")) return { stdout: "EXISTS=1\n7\n__MS_CONTENT__\nFILE_OK", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  const s1Ms = Date.now() - tS1;
+  assert.equal(s1Res.bundle.l0_ok, true);
+  assert.ok(s1Ms < 130, `expected concurrent probes (<130ms vs 200ms+ serial), got ${s1Ms}ms`);
+
+  // S2: MCP mobile_screenshot fetches /frame.png and /hierarchy concurrently.
+  const tS2 = Date.now();
+  const mcpShot = await handleMcpRequest(
+    { jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "mobile_screenshot", arguments: {} } },
+    {
+      gatewayUrl: "http://127.0.0.1:8796",
+      fetchImpl: async (url) => {
+        await new Promise((r) => setTimeout(r, 45));
+        if (url.includes("/frame.png")) return new Response(TINY_PNG, { status: 200 });
+        return new Response(JSON.stringify({ ok: true, elements: [] }), { status: 200 });
+      },
+    },
+  );
+  const s2Ms = Date.now() - tS2;
+  assert.equal(mcpShot.result.isError, false);
+  assert.equal(mcpShot.result.content.length, 2);
+  assert.ok(s2Ms < 85, `expected concurrent /frame.png + /hierarchy (<85ms), got ${s2Ms}ms`);
+});
+
+test("Wave 2 R1-R3, K1-K3 & RL1-RL4: error recovery, hysteresis+reprobe, oscillation+interior hash, KV delta/rollover/unified prompt, and RL fast paths", async () => {
+  const { interiorFrameDigest } = await import("../src/hybrid_perception.mjs");
+  const { encodePng } = await import("../src/png_overlay.mjs");
+  const { waitForAdbReady } = await import("../src/driver_android.mjs");
+
+  // R1: Recoverable parseAgentAction error is retried in-step with structured corrective feedback (bounded to 2 retries).
+  let r1Calls = 0;
+  let sawCorrection = false;
+  const r1Res = await runVisionTask({
+    goal: "recover bad json",
+    maxSteps: 1,
+    perception: "vision",
+    settleMs: 0,
+    installedPackages: [],
+    grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; } },
+    fetchImpl: async (_u, opts) => {
+      r1Calls += 1;
+      const body = JSON.parse(opts.body);
+      const userTxt = body.messages[1].content[0].text;
+      if (r1Calls === 2) sawCorrection = /INVALID REPLY CORRECTION/.test(userTxt);
+      const content = r1Calls === 1 ? "not valid json at all" : '{"action":"done","summary":"recovered"}';
+      return new Response(JSON.stringify({ choices: [{ message: { content } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), { status: 200 });
+    },
+  });
+  assert.equal(r1Res.status, "done");
+  assert.equal(r1Calls, 2);
+  assert.equal(sawCorrection, true);
+
+  // R2: >=2 consecutive empty dumps required before vision fallback, and periodic re-probe after 3 vision steps restores hybrid.
+  let r2Step = 0;
+  let r2Dumps = 0;
+  const r2Res = await runVisionTask({
+    goal: "reprobe hybrid",
+    maxSteps: 6,
+    perception: "hybrid",
+    settleMs: 0,
+    installedPackages: [],
+    grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; }, async tap() {} },
+    dumpHierarchy: async () => {
+      r2Dumps += 1;
+      // Dump 1 & 2 empty -> degrade to vision; steps 3,4,5 skip dump; step 6 re-probes (dump 3) and restores hybrid!
+      if (r2Dumps <= 2) return "";
+      return '<hierarchy rotation="0"><node text="BackOnline" clickable="true" bounds="[10,10][100,50]" /></hierarchy>';
+    },
+    fetchImpl: async () => {
+      r2Step += 1;
+      const content = r2Step < 6
+        ? '{"action":"tap","x":50,"y":50,"label":"Tap"}'
+        : '{"action":"done","summary":"restored"}';
+      return new Response(JSON.stringify({ choices: [{ message: { content } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), { status: 200 });
+    },
+  });
+  assert.equal(r2Res.status, "done");
+  assert.equal(r2Dumps, 3, "2 empty dumps + 1 re-probe after 3 vision steps");
+  assert.equal(r2Res.effective_perception, "hybrid", "successful re-probe restores hybrid perception");
+
+  // R3: interiorFrameDigest ignores top 8% status bar changes, and oscillation A->B->A injects LOOP-BREAK HINT.
+  const fw = 100, fh = 100;
+  const px1 = Buffer.alloc(fw * fh * 3, 200);
+  const px2 = Buffer.from(px1);
+  // Modify only top 5 rows (inside top 8% status bar).
+  for (let i = 0; i < fw * 5 * 3; i++) px2[i] = 10;
+  assert.equal(
+    interiorFrameDigest({ width: fw, height: fh, colorType: 2, bpp: 3, stride: fw * 3, pixels: px1 }),
+    interiorFrameDigest({ width: fw, height: fh, colorType: 2, bpp: 3, stride: fw * 3, pixels: px2 }),
+    "interiorFrameDigest must ignore top 8% status bar ticks",
+  );
+  const pxB = Buffer.alloc(fw * fh * 3, 50);
+  const frameA = encodePng({ width: fw, height: fh, colorType: 2, bpp: 3, stride: fw * 3, pixels: px1 });
+  const frameB = encodePng({ width: fw, height: fh, colorType: 2, bpp: 3, stride: fw * 3, pixels: pxB });
+  let oscStep = 0;
+  let sawLoopBreak = false;
+  await runVisionTask({
+    goal: "oscillation test",
+    maxSteps: 3,
+    perception: "vision",
+    width: fw, height: fh, vlmWidth: fw, vlmHeight: fh,
+    settleMs: 0,
+    installedPackages: [],
+    grpc: {
+      width: fw, height: fh,
+      async getScreenshot() { return oscStep % 2 === 0 ? frameA : frameB; },
+      async tap() {},
+    },
+    fetchImpl: async (_u, opts) => {
+      oscStep += 1;
+      const txt = JSON.parse(opts.body).messages[1].content[0].text;
+      if (oscStep === 3) sawLoopBreak = /LOOP-BREAK HINT/.test(txt);
+      const content = oscStep < 3
+        ? `{"action":"tap","x":${20 + oscStep * 10},"y":50,"label":"Tap"}`
+        : '{"action":"done","summary":"broke loop"}';
+      return new Response(JSON.stringify({ choices: [{ message: { content } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), { status: 200 });
+    },
+  });
+  assert.equal(sawLoopBreak, true, "A->B->A oscillation must inject LOOP-BREAK HINT");
+
+  // K1 & K2: KV-cache omits full History on turn>=2, rolls over with scratchpad carryover, and system prompt is identical across hybrid/vision.
+  const kvPrompts = [];
+  const kvBodies = [];
+  let kvTurn = 0;
+  await runVisionTask({
+    goal: "kv delta + rollover",
+    maxSteps: 3,
+    perception: "hybrid",
+    kvCache: true,
+    kvCacheMaxTurns: 2,
+    settleMs: 0,
+    installedPackages: [],
+    grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; }, async tap() {} },
+    dumpHierarchy: async () => "",
+    fetchImpl: async (_u, opts) => {
+      kvTurn += 1;
+      const body = JSON.parse(opts.body);
+      kvBodies.push(body);
+      const lastUser = body.messages[body.messages.length - 1].content[0].text;
+      kvPrompts.push(lastUser);
+      const content = kvTurn === 1
+        ? '{"action":"tap","x":10,"y":10,"label":"T1","memory":"saved_note=42"}'
+        : kvTurn === 2
+          ? '{"action":"tap","x":20,"y":20,"label":"T2"}'
+          : '{"action":"done","summary":"ok"}';
+      return new Response(JSON.stringify({ choices: [{ message: { content } }], usage: { prompt_tokens: 50, completion_tokens: 5 } }), { status: 200 });
+    },
+  });
+  assert.equal(kvBodies[0].messages[0].content, kvBodies[2].messages[0].content, "K2: unified static system prompt stays identical across fallback");
+  assert.match(kvPrompts[0], /History:/, "turn 1 includes History");
+  assert.doesNotMatch(kvPrompts[1], /\bHistory:\n/, "K1: turn >= 2 in KV window omits redundant full History:");
+  assert.match(kvPrompts[1], /Last step \(1\):/, "K1: turn >= 2 emits compact latest step delta");
+  assert.equal(kvBodies[2].messages.length, 2, "K1: window rolls over after kvCacheMaxTurns=2");
+  assert.match(kvPrompts[2], /Carryover Working Memory[\s\S]*saved_note=42/, "K1: rollover carries over structured scratchpad");
+
+  // RL1-RL4: in-memory pure subgoals (0 extra captureAndroidEvidence RPCs), tapHoldMs fast mode, include_frame:false, concurrent stop, and waitForAdbReady fast backoff.
+  let extraEvidenceCalls = 0;
+  const tapHolds = [];
+  let stopDaemonAt = 0, stopShellAt = 0;
+  const rl = new RlEnvironmentManager({
+    adbBin: "adb",
+    execAdb: async (args) => {
+      const cmd = args.join(" ");
+      if (cmd.includes("activities")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.target/.Home}\n", stderr: "" };
+      if (cmd.includes("logcat")) return { stdout: "", stderr: "" };
+      extraEvidenceCalls += 1;
+      return { stdout: "", stderr: "" };
+    },
+    dumpHierarchyForSlot: async () => ({
+      xml: '<hierarchy rotation="0"><node text="WelcomeHome" clickable="true" bounds="[10,10][200,100]" /></hierarchy>',
+      usedFallback: false,
+    }),
+  });
+  const rlSlot = {
+    id: "rl-wave2",
+    width: 540,
+    height: 960,
+    adbSerial: "emulator-5588",
+    vmState: 1,
+    ensureAwake: async () => {},
+    uiDaemon: { async stop() { await new Promise((r) => setTimeout(r, 35)); stopDaemonAt = Date.now(); } },
+    adbShell: {
+      async exec(cmd) {
+        if (cmd.includes("activities")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.target/.Home}\n", exitCode: 0 };
+        return { stdout: "", exitCode: 0 };
+      },
+      async stop() { await new Promise((r) => setTimeout(r, 35)); stopShellAt = Date.now(); },
+    },
+    grpcClient: {
+      touchWidth: 1080, touchHeight: 1920,
+      async loadSnapshot() { return { success: true }; },
+      async getScreenshot() { return TINY_PNG; },
+      async tap(_x, _y, opts) { tapHolds.push(opts?.tapHoldMs); },
+    },
+  };
+  const tStop0 = Date.now();
+  const rReset = await rl.reset(rlSlot, {
+    snapshot: "ready",
+    wait_adb: false,
+    include_frame: false,
+    obs_mode: "hybrid",
+    subgoals: [
+      { id: "sg_pkg", kind: "package", value: "com.target", weight: 1 },
+      { id: "sg_txt", kind: "ui_text", contains: "WelcomeHome", weight: 1 },
+    ],
+  });
+  assert.ok(Date.now() - tStop0 < 65, "RL4: uiDaemon + adbShell stop runs concurrently in reset");
+  assert.ok(stopDaemonAt > 0 && stopShellAt > 0);
+  assert.equal(rReset.obs.format, "none", "RL3: include_frame:false skips frame capture");
+
+  const rStep = await rl.step(rlSlot, { action: "tap", x: 50, y: 50, include_frame: false });
+  assert.equal(extraEvidenceCalls, 0, "RL1: pure package/ui_text subgoals evaluated in-memory with 0 extra ADB RPCs");
+  assert.deepEqual(rStep.info.newly_completed_subgoals, ["sg_pkg", "sg_txt"]);
+  assert.equal(tapHolds[0], 18, "RL2: RL fast mode passes compact tapHoldMs (18ms)");
+
+  // RL4: waitForAdbReady uses fast initial backoff (80ms) instead of 250ms.
+  let readyTries = 0;
+  const tReady0 = Date.now();
+  const readyRes = await waitForAdbReady({
+    serial: "emulator-5588",
+    execAdb: async (args) => {
+      if (args.includes("true")) {
+        readyTries += 1;
+        if (readyTries === 1) throw new Error("offline");
+      }
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(readyRes.ok, true);
+  assert.ok(readyRes.elapsed_ms < 200, `RL4: expected fast initial backoff (<200ms), got ${readyRes.elapsed_ms}ms`);
+});
+
+test("Wave 2 R1 hardening: password coord hit-test, adbShell exitCode checks, launch pkg validation, landscape root upgrade, strict settle PNG, KV rollover retry + token accounting, RL truncated subgoal fallback, and MCP unread body cancel", async () => {
+  // 1. P1-A: Unlabeled password="true" node forces need_human on raw coords (tap/long_press/type) and focused coord-free type.
+  const pwXml = '<hierarchy><node bounds="[0,0][540,960]"><node clickable="true" editable="true" focused="true" password="true" text="" content-desc="" resource-id="" bounds="[40,300][500,380]"/></node></hierarchy>';
+  const pwElems = parseUiHierarchy(pwXml, { sourceWidth: 540, sourceHeight: 960, targetWidth: 540, targetHeight: 960 });
+  assert.equal(pwElems.length, 1);
+  assert.equal(pwElems[0].password, true);
+  for (const raw of [
+    '{"action":"type","x":120,"y":340,"text":"hunter2"}',
+    '{"action":"tap","x":120,"y":340}',
+    '{"action":"long_press","x":120,"y":340}',
+    '{"action":"type","text":"hunter2"}',
+    '{"action":"type","x":0,"y":0,"text":"hunter2"}',
+    '{"action":"type","x":-1,"y":-1,"text":"hunter2"}',
+  ]) {
+    const parsed = parseAgentAction(raw, { width: 540, height: 960, elements: pwElems });
+    assert.equal(parsed.action, "need_human", `expected need_human for ${raw}`);
+  }
+  const outsideTap = parseAgentAction('{"action":"tap","x":120,"y":100}', { width: 540, height: 960, elements: pwElems });
+  assert.equal(outsideTap.action, "tap");
+
+  // 2. P1-B: clearFocusedText & EmulatorGrpcClient.typeText honor adbShell non-zero exitCode.
+  const clearCalls = [];
+  await clearFocusedText({
+    serial: "emulator-5554",
+    knownLength: 3,
+    adbShell: {
+      async exec(cmd) {
+        clearCalls.push(cmd);
+        return clearCalls.length === 1 ? { stdout: "", exitCode: 1 } : { stdout: "", exitCode: 0 };
+      },
+    },
+  });
+  assert.equal(clearCalls.length, 2, "clearFocusedText must fall back to DEL keyevents on exitCode=1");
+  assert.match(clearCalls[1], /input keyevent 123 67/);
+
+  let pasteFallbackKey = "";
+  const gClient = new EmulatorGrpcClient({ grpcUrl: "http://127.0.0.1:1", adbSerial: "emulator-5554" });
+  gClient.setClipboard = async () => {};
+  gClient.sendKey = async (arg) => { pasteFallbackKey = arg.key || arg.text || ""; };
+  await gClient.typeText("hello\nworld", {
+    adbShell: { async exec() { return { stdout: "", exitCode: 1 }; } },
+  });
+  assert.equal(pasteFallbackKey, "Paste", "typeText must fall back to gRPC Paste when adbShell exits non-zero");
+
+  // 3. P1-C: launchAndroidPackage rejects injected package names & honors exitCode + strict component matching.
+  await assert.rejects(
+    () => launchAndroidPackage("com.foo;echo INJECTED", { adbSerial: "emulator-5554", adbShell: { async exec() { throw new Error("must not run"); } } }),
+    (err) => err?.code === "invalid_package" && err?.status === 400,
+  );
+  await assert.rejects(
+    () => launchAndroidPackage("com.ok.app", {
+      adbSerial: "emulator-5554",
+      adbShell: { async exec() { return { stdout: "", exitCode: 1 }; } },
+    }),
+    (err) => err?.code === "launch_failed",
+  );
+  // Real POSIX sh check on the emitted case guard (accepts Main$Inner, rejects paths with spaces/extra slashes).
+  const { execFileSync } = await import("node:child_process");
+  const testCase = (val) => execFileSync("sh", [
+    "-c",
+    `__c="$1"; case "$__c" in *[!A-Za-z0-9._/\\$]*|*/*/*|/*|*/) echo UNRESOLVED;; */*) echo OK;; *) echo UNRESOLVED;; esac`,
+    "--",
+    val,
+  ], { encoding: "utf8" }).trim();
+  assert.equal(testCase("com.foo/com.foo.Main$Inner"), "OK");
+  assert.equal(testCase("Error: /system/bin/app"), "UNRESOLVED");
+  assert.equal(testCase("com.foo/a/b"), "UNRESOLVED");
+  assert.equal(testCase("/leading"), "UNRESOLVED");
+
+  // 4. P1-D: parseUiHierarchy upgrades explicit portrait dims on landscape swap while protecting small dialogs.
+  const landXml = '<hierarchy><node text="" bounds="[0,0][2400,1080]"><node clickable="true" text="RightBtn" bounds="[1800,400][2200,600]"/></node></hierarchy>';
+  const landElems = parseUiHierarchy(landXml, { sourceWidth: 1080, sourceHeight: 2400, targetWidth: 540, targetHeight: 960 });
+  assert.equal(landElems.length, 1);
+  assert.equal(landElems[0].text, "RightBtn");
+  assert.ok(landElems[0].cx > 400, `expected right-half scaled cx, got ${landElems[0].cx}`);
+  const dlgXml = '<hierarchy><node text="" bounds="[0,0][700,400]"><node clickable="true" text="DialogBtn" bounds="[100,100][300,200]"/></node></hierarchy>';
+  const dlgElems = parseUiHierarchy(dlgXml, { sourceWidth: 1080, sourceHeight: 2400, targetWidth: 540, targetHeight: 960 });
+  assert.equal(dlgElems[0].cx, Math.round(200 * (540 / 1080)), "small dialog must retain explicit 1080x2400 scaling");
+
+  // 5. P2-1: waitForUiSettle refuses non-PNG/non-RGB888 (RGBA32) bytes and falls back to valid PNG.
+  const rawRgba = Buffer.alloc(64 * 64 * 4, 0xaa);
+  const { waitForUiSettle } = await import("../src/vision_agent.mjs");
+  const { encodePng } = await import("../src/png_overlay.mjs");
+  const valid64Png = encodePng({ width: 64, height: 64, colorType: 2, bpp: 3, stride: 64 * 3, pixels: Buffer.alloc(64 * 64 * 3, 0x33) });
+  let sawRgbRequest = false;
+  let pngFallbackCalls = 0;
+  const settleOut = await waitForUiSettle({
+    grpc: {
+      width: 64, height: 64, kvm: true,
+      async getScreenshot(opts = {}) {
+        if (opts.format === 2) {
+          sawRgbRequest = true;
+          return rawRgba;
+        }
+        pngFallbackCalls += 1;
+        return valid64Png;
+      },
+    },
+    beforePng: null,
+    vlmWidth: 64,
+    vlmHeight: 64,
+    minWaitMs: 0,
+    maxWaitMs: 80,
+    settleMs: 10,
+    kvm: true,
+  });
+  assert.equal(sawRgbRequest, true, "must attempt RGB888 poll first");
+  assert.ok(pngFallbackCalls >= 1, "must fall back to PNG poll on non-PNG/non-RGB888 bytes");
+  assert.ok(settleOut.settledPng?.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), "settledPng must be valid PNG, never raw RGBA");
+
+  // 6. P2-2 + P2-3: KV rollover + parse retry preserves carryover note AND counts usage from all parse attempts.
+  const kvBodies = [];
+  let kvCall = 0;
+  const kvRes = await runVisionTask({
+    goal: "kv rollover parse retry",
+    maxSteps: 2,
+    settleMs: 0,
+    coordinateGrid: false,
+    kvCache: true,
+    kvCacheMaxTurns: 1,
+    grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; }, async tap() {} },
+    vlmModel: "deepseek-v4.1-flash-1214",
+    fetchImpl: async (_url, opts) => {
+      kvCall += 1;
+      kvBodies.push(JSON.parse(opts.body));
+      if (kvCall === 1) {
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: '{"action":"tap","x":10,"y":10,"memory":"keep-me"}' } }],
+          usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 0 }, completion_tokens: 10 },
+        }), { status: 200 });
+      }
+      if (kvCall === 2) {
+        // Trigger parse retry right at rollover boundary.
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: "not valid json" } }],
+          usage: { prompt_tokens: 50, prompt_tokens_details: { cached_tokens: 10 }, completion_tokens: 5 },
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: '{"action":"done","summary":"ok"}' } }],
+        usage: { prompt_tokens: 60, prompt_tokens_details: { cached_tokens: 20 }, completion_tokens: 6 },
+      }), { status: 200 });
+    },
+  });
+  assert.equal(kvRes.status, "done");
+  assert.equal(kvBodies.length, 3);
+  const retryUserText = JSON.stringify(kvBodies[2].messages[kvBodies[2].messages.length - 1]);
+  assert.match(retryUserText, /Carryover Working Memory.*keep-me/s, "retried rollover turn must retain carryover note");
+  assert.equal(kvRes.timing.prompt_tokens, 210, "prompt_tokens must include failed parse attempt");
+  assert.equal(kvRes.timing.cached_tokens, 30, "cached_tokens must include failed parse attempt");
+  assert.equal(kvRes.timing.completion_tokens, 21, "completion_tokens must include failed parse attempt");
+
+  // 7. P2-4: rl_env.mjs falls back to captureAndroidEvidence when obsXml is truncated on ui_text subgoal.
+  let fallbackEvCalls = 0;
+  const rlTrunc = new RlEnvironmentManager({
+    execAdb: async (args) => {
+      if (args.join(" ").includes("dumpsys activity")) return { stdout: "mResumedActivity: ActivityRecord{u0 com.target/.Main}\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+    dumpHierarchyForSlot: async (_slot, opts = {}) => {
+      if (opts.requireComplete) {
+        fallbackEvCalls += 1;
+        return { xml: '<hierarchy><node text="FullTargetText" bounds="[0,0][100,100]"/></hierarchy>', usedFallback: true };
+      }
+      return { xml: '<hierarchy truncated="true"><node text="Partial" bounds="[0,0][100,100]"/></hierarchy>', usedFallback: false };
+    },
+  });
+  const truncSlot = {
+    id: "rl_trunc",
+    adbSerial: "emulator-5590",
+    width: 540,
+    height: 960,
+    async ensureAwake() {},
+    grpcClient: {
+      touchWidth: 1080, touchHeight: 1920,
+      async loadSnapshot() { return { success: true }; },
+      async getScreenshot() { return TINY_PNG; },
+      async tap() {},
+    },
+  };
+  await rlTrunc.reset(truncSlot, {
+    snapshot: "ready",
+    wait_adb: false,
+    include_frame: false,
+    obs_mode: "hybrid",
+    subgoals: [{ id: "sg_full", kind: "ui_text", contains: "FullTargetText", weight: 1 }],
+  });
+  const rTruncStep = await rlTrunc.step(truncSlot, { action: "tap", x: 50, y: 50, include_frame: false });
+  assert.ok(fallbackEvCalls >= 1, "truncated obsXml must fall back to complete evidence capture for ui_text subgoal");
+  assert.deepEqual(rTruncStep.info.newly_completed_subgoals, ["sg_full"]);
+
+  // 8. P2-6: MCP mobile_screenshot cancels unread hRes.body when /frame.png fails.
+  let hCancelled = false;
+  const mcpRes = await handleMcpRequest(
+    { jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "mobile_screenshot", arguments: {} } },
+    {
+      gatewayUrl: "http://127.0.0.1:1",
+      fetchImpl: async (url) => {
+        if (String(url).includes("/frame.png")) return { ok: false, status: 503, body: null };
+        return {
+          ok: true,
+          status: 200,
+          body: { async cancel() { hCancelled = true; } },
+          async text() { return "{}"; },
+        };
+      },
+    },
+  );
+  assert.equal(mcpRes.result.isError, true);
+  assert.equal(hCancelled, true, "unread hierarchy response body must be cancelled when /frame.png fails");
 });

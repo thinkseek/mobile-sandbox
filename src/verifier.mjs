@@ -266,11 +266,6 @@ function parseJudgeJson(raw) {
   if (!text) return null;
   const direct = parseTagged(text);
   if (direct.parsed) return direct.obj;
-  const wholeFence = text.match(/^```(?:json)?\s*([\s\S]*?)```$/i);
-  if (wholeFence) {
-    const inner = parseTagged(wholeFence[1].trim());
-    if (inner.parsed) return inner.obj;
-  }
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenced) {
     const inner = parseTagged(fenced[1].trim());

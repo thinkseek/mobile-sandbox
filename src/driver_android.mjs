@@ -104,7 +104,7 @@ export function resolveJailedHostPath(raw, rootDir, { allowMissing = false } = {
   }
 }
 
-async function which(cmd) {
+export async function which(cmd) {
   try {
     const { stdout } = await execFileAsync("which", [cmd], { timeout: 2000 });
     return stdout.trim() || null;
@@ -246,12 +246,14 @@ export async function injectSms({ sender, message, grpc = null, adbBin = findAdb
  * Reads recent SMS inbox entries via Android ContentProvider so test harnesses
  * can verify OTP extraction without external carrier gateways.
  */
-export async function readSmsInbox({ limit = 10, adbBin = findAdbBin(), serial = "", execAdb = runAdb, timeoutMs = 15_000 } = {}) {
+export async function readSmsInbox({ limit = 10, adbBin = findAdbBin(), serial = "", execAdb = runAdb, adbShell = null, timeoutMs = 15_000 } = {}) {
   const max = Math.max(1, Math.min(50, Math.trunc(Number(limit) || 10)));
-  const { stdout } = await execAdb(
-    ["shell", "content", "query", "--uri", "content://sms/inbox", "--projection", "address:body:date", "--sort", "'date DESC'"],
-    { adbBin, serial, timeoutMs },
-  );
+  const { stdout } = adbShell
+    ? await adbShell.exec("content query --uri content://sms/inbox --projection address:body:date --sort 'date DESC'", { serial, timeoutMs })
+    : await execAdb(
+        ["shell", "content", "query", "--uri", "content://sms/inbox", "--projection", "address:body:date", "--sort", "'date DESC'"],
+        { adbBin, serial, timeoutMs },
+      );
   if (/\[ERROR\]|Unsupported argument/i.test(String(stdout || ""))) {
     throw new Error(`SMS inbox query failed: ${String(stdout).trim().slice(0, 160)}`);
   }
@@ -347,10 +349,11 @@ export function parseResumedActivity(dumpsysOut) {
   return "";
 }
 
-export async function waitForAdbReady({ adbBin = findAdbBin(), serial = "", timeoutMs = 15_000, pollMs = 250, execAdb = runAdb } = {}) {
+export async function waitForAdbReady({ adbBin = findAdbBin(), serial = "", timeoutMs = 15_000, pollMs = 80, execAdb = runAdb } = {}) {
   const t0 = Date.now();
   const deadline = t0 + Math.max(500, Number(timeoutMs) || 15_000);
-  const gap = Math.max(50, Math.min(2000, Number(pollMs) || 250));
+  let gap = Math.max(40, Math.min(2000, Number(pollMs) || 80));
+  const maxGap = Math.max(gap, 250);
   let reconnected = false;
   let attempts = 0;
   while (Date.now() < deadline) {
@@ -370,21 +373,54 @@ export async function waitForAdbReady({ adbBin = findAdbBin(), serial = "", time
         }
       }
       await sleep(gap);
+      gap = Math.min(maxGap, Math.round(gap * 1.5));
     }
   }
   return { ok: false, attempts, reconnected, elapsed_ms: Date.now() - t0 };
 }
 
-export async function listPackages({ scope = "third-party", adbBin = findAdbBin(), serial = "", execAdb = runAdb } = {}) {
+export async function listPackages({ scope = "third-party", adbBin = findAdbBin(), serial = "", execAdb = runAdb, adbShell = null, timeoutMs = 8000 } = {}) {
   const flag = scope === "system" ? "-s" : scope === "all" ? "" : "-3";
-  const args = flag ? ["shell", "pm", "list", "packages", flag] : ["shell", "pm", "list", "packages"];
-  const { stdout } = await execAdb(args, { adbBin, serial, timeoutMs: 8000 });
+  const { stdout } = adbShell
+    ? await adbShell.exec(flag ? `pm list packages ${flag}` : "pm list packages", { serial, timeoutMs })
+    : await execAdb(flag ? ["shell", "pm", "list", "packages", flag] : ["shell", "pm", "list", "packages"], { adbBin, serial, timeoutMs });
   const packages = String(stdout || "")
     .split(/\r?\n/)
     .map((l) => l.trim().replace(/^package:/, ""))
     .filter((p) => PKG_RE.test(p))
     .sort();
   return { ok: true, scope: scope === "system" ? "system" : scope === "all" ? "all" : "third-party", count: packages.length, packages };
+}
+
+export async function openAndroidUrl(url, { adbBin = findAdbBin(), serial = "", execAdb = runAdb, adbShell = null, timeoutMs = 15_000 } = {}) {
+  const quoted = posixSingleQuote(url);
+  if (adbShell) return adbShell.exec(`am start -a android.intent.action.VIEW -d ${quoted}`, { serial, timeoutMs });
+  return execAdb(["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", quoted], { adbBin, serial, timeoutMs });
+}
+
+export async function clearFocusedText({ adbBin = findAdbBin(), serial = "", execAdb = runAdb, adbShell = null, knownLength = -1, timeoutMs = 25_000 } = {}) {
+  const runShell = async (cmd) => {
+    const res = adbShell
+      ? await adbShell.exec(cmd, { serial, timeoutMs })
+      : await execAdb(["shell", cmd], { adbBin, serial, timeoutMs });
+    if ((res?.exitCode ?? 0) !== 0) {
+      throw new Error(`clearFocusedText shell command exited with code ${res.exitCode}`);
+    }
+    return res;
+  };
+  try {
+    await runShell("input keycombination 113 29 && input keyevent 67");
+    return;
+  } catch {}
+  if (Number.isInteger(knownLength) && knownLength >= 0 && knownLength <= 48) {
+    try {
+      const delCount = Math.max(1, knownLength + 4);
+      const dels = Array(delCount).fill("67").join(" ");
+      await runShell(`input keyevent 123 ${dels}`);
+      return;
+    } catch {}
+  }
+  throw Object.assign(new Error("clear_text_failed: unable to clear focused text field"), { code: "clear_text_failed" });
 }
 
 function assertPkg(pkg) {
@@ -562,8 +598,10 @@ export function parseNotifications(dumpsysOut, limit = 20) {
   return out;
 }
 
-export async function listNotifications({ limit = 20, adbBin = findAdbBin(), serial = "", execAdb = runAdb } = {}) {
-  const { stdout } = await execAdb(["shell", "dumpsys", "notification", "--noredact"], { adbBin, serial, timeoutMs: 10_000 });
+export async function listNotifications({ limit = 20, adbBin = findAdbBin(), serial = "", execAdb = runAdb, adbShell = null } = {}) {
+  const { stdout } = adbShell
+    ? await adbShell.exec("dumpsys notification --noredact", { serial, timeoutMs: 10_000 })
+    : await execAdb(["shell", "dumpsys", "notification", "--noredact"], { adbBin, serial, timeoutMs: 10_000 });
   const notifications = parseNotifications(stdout, limit);
   return { ok: true, count: notifications.length, notifications };
 }
@@ -642,7 +680,7 @@ export async function pullFile({ remotePath, localPath, filesDir = "", adbBin = 
   return { ok: true, remote_path: remote, local_path: check.path };
 }
 
-export async function statRemoteFile({ remotePath, sha256 = false, readTextMaxBytes = 0, adbBin = findAdbBin(), serial = "", execAdb = runAdb } = {}) {
+export async function statRemoteFile({ remotePath, sha256 = false, readTextMaxBytes = 0, adbBin = findAdbBin(), serial = "", execAdb = runAdb, adbShell = null } = {}) {
   const remote = validateRemotePath(remotePath);
   if (!remote) throw Object.assign(new Error("remotePath must stay inside /sdcard/ or /data/local/tmp/"), { status: 400, code: "invalid_remote_path" });
   const qr = posixSingleQuote(remote);
@@ -650,7 +688,10 @@ export async function statRemoteFile({ remotePath, sha256 = false, readTextMaxBy
   if (sha256) parts.push(`if [ -f ${qr} ]; then sha256sum ${qr} 2>/dev/null | awk '{print "SHA256="$1}'; fi`);
   const maxBytes = Math.max(0, Math.min(16_384, Math.trunc(Number(readTextMaxBytes) || 0)));
   if (maxBytes > 0) parts.push(`if [ -f ${qr} ]; then echo "__MS_CONTENT__"; head -c ${maxBytes} ${qr} 2>/dev/null; fi`);
-  const { stdout } = await execAdb(["shell", parts.join("; ")], { adbBin, serial, timeoutMs: 8000 });
+  const cmd = parts.join("; ");
+  const { stdout } = adbShell
+    ? await adbShell.exec(cmd, { serial, timeoutMs: 8000 })
+    : await execAdb(["shell", cmd], { adbBin, serial, timeoutMs: 8000 });
   const text = String(stdout || "");
   const [metaPart, contentPart] = text.split("__MS_CONTENT__\n");
   const lines = metaPart.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -667,14 +708,16 @@ export async function statRemoteFile({ remotePath, sha256 = false, readTextMaxBy
   };
 }
 
-export async function queryContentProvider({ uri, projection = [], where = "", limit = 50, adbBin = findAdbBin(), serial = "", execAdb = runAdb } = {}) {
+export async function queryContentProvider({ uri, projection = [], where = "", limit = 50, adbBin = findAdbBin(), serial = "", execAdb = runAdb, adbShell = null } = {}) {
   const cleanUri = String(uri || "").trim();
   if (!CONTENT_URI_RE.test(cleanUri)) throw Object.assign(new Error(`invalid content URI: ${cleanUri}`), { status: 400, code: "invalid_uri" });
-  const args = ["shell", "content", "query", "--uri", cleanUri];
+  const cmdParts = ["content", "query", "--uri", cleanUri];
   const proj = Array.isArray(projection) ? projection.map((p) => String(p || "").trim()).filter((p) => /^[A-Za-z0-9_]+$/.test(p)) : [];
-  if (proj.length) args.push("--projection", proj.join(":"));
-  if (where) args.push("--where", posixSingleQuote(String(where)));
-  const { stdout } = await execAdb(args, { adbBin, serial, timeoutMs: 12_000 });
+  if (proj.length) cmdParts.push("--projection", proj.join(":"));
+  if (where) cmdParts.push("--where", posixSingleQuote(String(where)));
+  const { stdout } = adbShell
+    ? await adbShell.exec(cmdParts.join(" "), { serial, timeoutMs: 12_000 })
+    : await execAdb(["shell", ...cmdParts], { adbBin, serial, timeoutMs: 12_000 });
   if (/\[ERROR\]|Unsupported argument/i.test(String(stdout || ""))) {
     throw new Error(`content query failed: ${String(stdout).trim().slice(0, 160)}`);
   }
