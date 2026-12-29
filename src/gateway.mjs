@@ -469,7 +469,7 @@ export function createSandboxGateway({
       grpcClient: client, uiDaemon, adbShell, execAdb,
       broadcaster: new FrameBroadcaster({ grpc: client, width, height }),
       lastPngFrame: null, lastPngAt: 0, lastActivityAt: Date.now(), autoPaused: false, knownRunning: false, panelSynced: false, lastResumeMs: 0,
-      agentRunning: false, inFlightWrites: 0, activeWriteOwner: null, exclusiveOwner: null, exclusiveExpiresAt: 0, leaseTimer: null, clearOnDrain: false,
+      agentRunning: false, inFlightWrites: 0, activeWriteOwner: null, exclusiveOwner: null, exclusiveExpiresAt: 0, leaseTimer: null, clearOnDrain: false, clipboardDirty: false,
       lastTask: null, vmState: MobileSandboxVmState.Paused, vmEpoch: 0, frameEpoch: 0, leaseEpoch: 0,
       invalidateFrameCache() {
         slot.frameEpoch += 1;
@@ -731,7 +731,7 @@ export function createSandboxGateway({
     };
   };
 
-  const verifyAndroid = async (slot, { goal, cfg, beforePng = null, afterPng = null, beforeSms = null }) => {
+  const verifyAndroid = async (slot, { goal, cfg, beforePng = null, afterPng = null, beforeSms = null, beforeSmsFailed = false }) => {
     const captured = await captureAndroidEvidence({
       grpc: slot.grpcClient, adbBin, serial: slot.adbSerial, execAdb, adbShell: slot.adbShell,
       dumpHierarchy: (dOpts) => dumpHierarchyForSlot(slot, dOpts),
@@ -752,6 +752,7 @@ export function createSandboxGateway({
       smsLimit: cfg.smsLimit,
       minSmsDateMs: cfg.minSmsDateMs,
       beforeSms,
+      beforeSmsFailed,
       settingsKeys: cfg.settingsKeys,
       beforePng,
       afterPng,
@@ -776,15 +777,54 @@ export function createSandboxGateway({
     }
   };
 
-  const clearSlotTenantState = (slot) => {
+  const clearSlotClipboard = async (slot) => {
+    if (typeof slot.grpcClient?.setClipboard !== "function") {
+      slot.clipboardDirty = false;
+      return { ok: true };
+    }
+    const epoch = slot.leaseEpoch;
+    try {
+      await slot.grpcClient.setClipboard("");
+      if (slot.leaseEpoch === epoch) slot.clipboardDirty = false;
+      return { ok: true };
+    } catch (err) {
+      if (slot.leaseEpoch === epoch) slot.clipboardDirty = true;
+      return { ok: false, error: String(err?.message || err).slice(0, 200) };
+    }
+  };
+
+  const scheduleTrackedClipboardClear = (slot) => {
+    if (typeof slot.grpcClient?.setClipboard !== "function") {
+      slot.clipboardDirty = false;
+      return;
+    }
+    slot.inFlightWrites += 1;
+    clearSlotClipboard(slot)
+      .catch(() => {})
+      .finally(() => {
+        releaseAssignWriteGuard(slot);
+      });
+  };
+
+  const clearSlotTenantState = (slot, { clearClipboard = true } = {}) => {
     slot.leaseEpoch += 1;
     slot.broadcaster?.stop?.();
     slot.invalidateFrameCache();
-    rlEnv.clearSlotState(slot);
+    rlEnv.clearSlotState(slot, { resetStats: true });
     slot.lastTask = null;
+    slot.clipboardDirty = true;
+    if (clearClipboard) scheduleTrackedClipboardClear(slot);
   };
 
-  const expireSlotLease = (slot) => {
+  const releaseAssignWriteGuard = (slot) => {
+    slot.inFlightWrites = Math.max(0, slot.inFlightWrites - 1);
+    if (slot.inFlightWrites === 0 && !slot.agentRunning && slot.clearOnDrain) {
+      slot.clearOnDrain = false;
+      clearSlotTenantState(slot, { clearClipboard: false });
+    }
+  };
+
+  const expireSlotLease = (slot, { clearClipboard = true } = {}) => {
     slot.leaseEpoch += 1;
     clearLeaseTimer(slot);
     const prevOwner = slot.exclusiveOwner;
@@ -793,12 +833,14 @@ export function createSandboxGateway({
     if (prevOwner && userBindings.get(prevOwner) === slot.id) userBindings.delete(prevOwner);
     slot.broadcaster?.stop?.();
     slot.invalidateFrameCache();
+    slot.clipboardDirty = true;
     if (slot.inFlightWrites > 0 || slot.agentRunning) {
       slot.clearOnDrain = true;
     } else {
       slot.clearOnDrain = false;
-      rlEnv.clearSlotState(slot);
+      rlEnv.clearSlotState(slot, { resetStats: true });
       slot.lastTask = null;
+      if (clearClipboard) scheduleTrackedClipboardClear(slot);
     }
   };
 
@@ -813,10 +855,10 @@ export function createSandboxGateway({
     slot.leaseTimer.unref?.();
   };
 
-  const checkSlotLeaseActive = (slot, now = Date.now()) => {
+  const checkSlotLeaseActive = (slot, now = Date.now(), { clearClipboard = true } = {}) => {
     if (!slot.exclusiveOwner) return false;
     if (slot.exclusiveExpiresAt > 0 && now >= slot.exclusiveExpiresAt) {
-      expireSlotLease(slot);
+      expireSlotLease(slot, { clearClipboard });
       return false;
     }
     return true;
@@ -827,13 +869,19 @@ export function createSandboxGateway({
   }
 
   const checkLeaseAccess = (slot, owner) => {
+    const dirtyFence = () => (slot.inFlightWrites > 0
+      ? { status: 409, body: { ok: false, error: "slot_busy", phone_id: slot.id, in_flight_writes: slot.inFlightWrites } }
+      : { status: 503, body: { ok: false, error: "clipboard_cleanup_failed", phone_id: slot.id } });
     if (checkSlotLeaseActive(slot)) {
-      if (owner && owner === slot.exclusiveOwner) return null;
+      if (owner && owner === slot.exclusiveOwner) {
+        return slot.clipboardDirty ? dirtyFence() : null;
+      }
       return { status: 409, body: { ok: false, error: "slot_reserved", phone_id: slot.id, owner: slot.exclusiveOwner, expires_at: slot.exclusiveExpiresAt } };
     }
     if (slot.clearOnDrain) {
       return { status: 409, body: { ok: false, error: "slot_busy", phone_id: slot.id, in_flight_writes: slot.inFlightWrites } };
     }
+    if (slot.clipboardDirty) return dirtyFence();
     return null;
   };
 
@@ -964,22 +1012,43 @@ export function createSandboxGateway({
           let target = hintId ? slots.get(hintId) : null;
           if (hintId && !target) return sendJson(res, 404, { ok: false, error: "phone_not_found" });
           if (target) {
-            if (checkSlotLeaseActive(target, now) && target.exclusiveOwner !== uid && !forceReclaim) {
+            if (checkSlotLeaseActive(target, now, { clearClipboard: false }) && target.exclusiveOwner !== uid && !forceReclaim) {
               return sendJson(res, 409, { ok: false, error: "slot_reserved", phone_id: target.id, owner: target.exclusiveOwner, expires_at: target.exclusiveExpiresAt });
             }
           } else {
-            const owned = Array.from(slots.values()).find((s) => checkSlotLeaseActive(s, now) && s.exclusiveOwner === uid);
-            target = owned || Array.from(slots.values()).find((s) => !checkSlotLeaseActive(s, now) && !s.agentRunning && s.inFlightWrites === 0 && !s.clearOnDrain);
+            const owned = Array.from(slots.values()).find((s) => checkSlotLeaseActive(s, now, { clearClipboard: false }) && s.exclusiveOwner === uid);
+            target = owned || Array.from(slots.values()).find((s) => !checkSlotLeaseActive(s, now, { clearClipboard: false }) && !s.agentRunning && s.inFlightWrites === 0 && !s.clearOnDrain);
             if (!target) return sendJson(res, 409, { ok: false, error: "no_free_slot" });
           }
           if (target.agentRunning || target.inFlightWrites > 0 || target.clearOnDrain) {
             return sendJson(res, 409, { ok: false, error: "slot_busy", phone_id: target.id, in_flight_writes: target.inFlightWrites });
           }
-          const wasActive = checkSlotLeaseActive(target, now);
-          if (!wasActive || target.exclusiveOwner !== uid) {
-            clearSlotTenantState(target);
-            for (const [k, v] of userBindings.entries()) {
-              if (v === target.id && k !== uid) userBindings.delete(k);
+          const wasActive = checkSlotLeaseActive(target, now, { clearClipboard: false });
+          const switchingOwner = !wasActive || target.exclusiveOwner !== uid;
+          const needsCleanup = switchingOwner || Boolean(target.clipboardDirty);
+          if (needsCleanup) {
+            if (switchingOwner) {
+              clearLeaseTimer(target);
+              target.exclusiveOwner = null;
+              target.exclusiveExpiresAt = 0;
+              for (const [k, v] of userBindings.entries()) {
+                if (v === target.id && k !== uid) userBindings.delete(k);
+              }
+              clearSlotTenantState(target, { clearClipboard: false });
+            }
+            const assignEpoch = target.leaseEpoch;
+            target.inFlightWrites += 1;
+            let clipRes = { ok: false };
+            try {
+              clipRes = await clearSlotClipboard(target);
+            } finally {
+              releaseAssignWriteGuard(target);
+            }
+            if (!clipRes.ok) {
+              return sendJson(res, 503, { ok: false, error: "clipboard_cleanup_failed", phone_id: target.id });
+            }
+            if (target.leaseEpoch !== assignEpoch || target.clearOnDrain) {
+              return sendJson(res, 409, { ok: false, error: "lease_changed", phone_id: target.id });
             }
           }
           target.exclusiveOwner = uid;
@@ -989,15 +1058,34 @@ export function createSandboxGateway({
           return sendJson(res, 200, { ok: true, user_id: uid, phone_id: target.id, exclusive: true, expires_at: target.exclusiveExpiresAt, shared: false });
         }
 
-        for (const s of slots.values()) checkSlotLeaseActive(s, now);
+        for (const s of slots.values()) checkSlotLeaseActive(s, now, { clearClipboard: false });
         const existing = userBindings.get(uid);
         if (existing && slots.has(existing)) {
           const ex = slots.get(existing);
-          if (!checkSlotLeaseActive(ex, now) || ex.exclusiveOwner === uid) {
+          if (!checkSlotLeaseActive(ex, now, { clearClipboard: false }) || ex.exclusiveOwner === uid) {
+            if (ex.agentRunning || ex.inFlightWrites > 0 || ex.clearOnDrain) {
+              return sendJson(res, 409, { ok: false, error: "slot_busy", phone_id: ex.id, in_flight_writes: ex.inFlightWrites });
+            }
+            if (ex.clipboardDirty) {
+              const assignEpoch = ex.leaseEpoch;
+              ex.inFlightWrites += 1;
+              let clipRes = { ok: false };
+              try {
+                clipRes = await clearSlotClipboard(ex);
+              } finally {
+                releaseAssignWriteGuard(ex);
+              }
+              if (!clipRes.ok) {
+                return sendJson(res, 503, { ok: false, error: "clipboard_cleanup_failed", phone_id: ex.id });
+              }
+              if (ex.leaseEpoch !== assignEpoch || ex.clearOnDrain) {
+                return sendJson(res, 409, { ok: false, error: "lease_changed", phone_id: ex.id });
+              }
+            }
             return sendJson(res, 200, { ok: true, user_id: uid, phone_id: existing, shared: false });
           }
         }
-        const unlocked = Array.from(slots.values()).filter((s) => !checkSlotLeaseActive(s, now));
+        const unlocked = Array.from(slots.values()).filter((s) => !checkSlotLeaseActive(s, now, { clearClipboard: false }));
         if (!unlocked.length) return sendJson(res, 409, { ok: false, error: "no_free_slot" });
         const used = new Set(userBindings.values());
         const isIdle = (s) => !s.agentRunning && s.inFlightWrites === 0 && !s.clearOnDrain;
@@ -1005,9 +1093,23 @@ export function createSandboxGateway({
         const fallback = unlocked.find(isIdle);
         const chosen = free || fallback;
         if (!chosen) return sendJson(res, 409, { ok: false, error: "slot_busy" });
-        clearSlotTenantState(chosen);
         for (const [k, v] of userBindings.entries()) {
           if (v === chosen.id && k !== uid) userBindings.delete(k);
+        }
+        clearSlotTenantState(chosen, { clearClipboard: false });
+        const assignEpoch = chosen.leaseEpoch;
+        chosen.inFlightWrites += 1;
+        let clipRes = { ok: false };
+        try {
+          clipRes = await clearSlotClipboard(chosen);
+        } finally {
+          releaseAssignWriteGuard(chosen);
+        }
+        if (!clipRes.ok) {
+          return sendJson(res, 503, { ok: false, error: "clipboard_cleanup_failed", phone_id: chosen.id });
+        }
+        if (chosen.leaseEpoch !== assignEpoch || chosen.clearOnDrain) {
+          return sendJson(res, 409, { ok: false, error: "lease_changed", phone_id: chosen.id });
         }
         userBindings.set(uid, chosen.id);
         return sendJson(res, 200, { ok: true, user_id: uid, phone_id: chosen.id, shared: !free });
@@ -1018,12 +1120,22 @@ export function createSandboxGateway({
         const pid = String(b.phone_id || b.phone || "").trim();
         const target = pid ? slots.get(pid) : Array.from(slots.values()).find((s) => uid && s.exclusiveOwner === uid);
         if (!target) return sendJson(res, 404, { ok: false, error: "phone_not_found" });
-        if (checkSlotLeaseActive(target) && !b.force && (!uid || target.exclusiveOwner !== uid)) {
+        if (checkSlotLeaseActive(target, Date.now(), { clearClipboard: false }) && !b.force && (!uid || target.exclusiveOwner !== uid)) {
           return sendJson(res, 409, { ok: false, error: "slot_reserved", phone_id: target.id, owner: target.exclusiveOwner });
         }
-        expireSlotLease(target);
+        expireSlotLease(target, { clearClipboard: false });
         if (uid && userBindings.get(uid) === target.id) userBindings.delete(uid);
-        return sendJson(res, 200, { ok: true, phone_id: target.id, released: true });
+        if (target.clearOnDrain) {
+          return sendJson(res, 200, { ok: true, phone_id: target.id, released: true, clipboard_cleared: false });
+        }
+        target.inFlightWrites += 1;
+        let clipRes = { ok: false };
+        try {
+          clipRes = await clearSlotClipboard(target);
+        } finally {
+          releaseAssignWriteGuard(target);
+        }
+        return sendJson(res, 200, { ok: true, phone_id: target.id, released: true, clipboard_cleared: clipRes.ok });
       }
       if (method === "GET" && pathname === "/host/probe") {
         return sendJson(res, 200, { ok: true, host: await probeAndroidHost() });
@@ -1529,9 +1641,16 @@ export function createSandboxGateway({
         slot.activeWriteOwner = reqOwner || null;
         try {
           await slot.ensureAwake();
-          const beforeSms = verifyCfg?.checkSms
-            ? await readSmsInbox({ limit: verifyCfg.smsLimit, adbBin, serial: slot.adbSerial, execAdb }).catch(() => [])
-            : null;
+          let beforeSms = null;
+          let beforeSmsFailed = false;
+          if (verifyCfg?.checkSms) {
+            try {
+              beforeSms = await readSmsInbox({ limit: verifyCfg.smsLimit, adbBin, serial: slot.adbSerial, execAdb });
+            } catch {
+              beforeSms = null;
+              beforeSmsFailed = true;
+            }
+          }
           const slotDump = (dOpts) => dumpHierarchyForSlot(slot, dOpts);
           const result = verifyCfg
             ? await runVerifiedLoop({
@@ -1540,7 +1659,7 @@ export function createSandboxGateway({
                 width: slot.width, height: slot.height, settleMs: b.settle_ms ?? 500,
                 kvCache: b.kv_cache, fetchImpl, execAdb, dumpHierarchy: slotDump,
                 ...(vlmUrl ? { vlmUrl } : {}), ...(vlmModel ? { vlmModel } : {}),
-                verifyAttempt: ({ beforePng, afterPng }) => verifyAndroid(slot, { goal: b.goal, cfg: verifyCfg, beforePng, afterPng, beforeSms }),
+                verifyAttempt: ({ beforePng, afterPng }) => verifyAndroid(slot, { goal: b.goal, cfg: verifyCfg, beforePng, afterPng, beforeSms, beforeSmsFailed }),
               })
             : await runVisionTask({
                 goal: b.goal, maxSteps: b.max_steps || 8, perception: b.perception || "hybrid",

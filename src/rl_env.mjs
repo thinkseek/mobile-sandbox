@@ -150,6 +150,7 @@ export class RlEnvironmentManager {
         detectCrashes: false,
         lastFrameHash: "",
         lastElements: [],
+        lastUiXml: "",
         trajectory: [],
         rewardConfig: { stepPenalty: -0.01, stalePenalty: -0.05, crashPenalty: -1.0, terminalReward: 1.0, subgoalScale: 0.25 },
         totalResets: 0,
@@ -164,7 +165,7 @@ export class RlEnvironmentManager {
     return st;
   }
 
-  clearSlotState(slot) {
+  clearSlotState(slot, { resetStats = false } = {}) {
     const st = this.states.get(slot?.id);
     if (!st) return;
     Object.assign(st, {
@@ -184,8 +185,17 @@ export class RlEnvironmentManager {
       detectCrashes: false,
       lastFrameHash: "",
       lastElements: [],
+      lastUiXml: "",
       trajectory: [],
       rewardConfig: { stepPenalty: -0.01, stalePenalty: -0.05, crashPenalty: -1.0, terminalReward: 1.0, subgoalScale: 0.25 },
+      ...(resetStats ? {
+        totalResets: 0,
+        totalSteps: 0,
+        totalCrashes: 0,
+        resetMsSamples: [],
+        stepMsSamples: [],
+        obsMsSamples: [],
+      } : {}),
     });
   }
 
@@ -253,6 +263,9 @@ export class RlEnvironmentManager {
     if (st.obsMsSamples.length > 200) st.obsMsSamples.shift();
     if (wantTree && width === st.width && height === st.height) {
       st.lastElements = elements;
+      st.lastUiXml = xml || "";
+    } else if (!wantTree) {
+      st.lastUiXml = "";
     }
 
     return {
@@ -326,18 +339,31 @@ export class RlEnvironmentManager {
   async _resetLocked(slot, opts = {}) {
     const t0 = Date.now();
     const st = this._getState(slot);
+    // Validate all caller-supplied parameters BEFORE any device I/O or state mutation.
+    const snapshot = String(opts.snapshot || "").trim();
+    if (snapshot && !SNAPSHOT_NAME_RE.test(snapshot)) {
+      throw Object.assign(new Error("invalid snapshot name"), { status: 400, code: "invalid_snapshot_name" });
+    }
+    const launchPkg = opts.launch_package ? validatePackageName(opts.launch_package) : "";
+    if (opts.launch_package && !launchPkg) {
+      throw Object.assign(new Error("invalid launch_package"), { status: 400, code: "invalid_package" });
+    }
+    const launchUrl = !opts.launch_package && opts.launch_url ? validateHttpUrl(opts.launch_url) : "";
+    if (!opts.launch_package && opts.launch_url && !launchUrl) {
+      throw Object.assign(new Error("invalid launch_url"), { status: 400, code: "invalid_url" });
+    }
+    const verifyCfg = opts.verify !== undefined && opts.verify !== null
+      ? (this.verifyConfigValidator ? this.verifyConfigValidator(opts.verify) : opts.verify)
+      : null;
+
     if (opts.auto_recover !== false && slot.vmState === MobileSandboxVmState.Faulted) {
       slot.transitionVm(MobileSandboxVmEvent.Recover);
       slot.autoPaused = true;
       slot.knownRunning = false;
     }
-    const snapshot = String(opts.snapshot || "").trim();
     let adbReady = null;
     let snapshotMs = 0;
     if (snapshot) {
-      if (!SNAPSHOT_NAME_RE.test(snapshot)) {
-        throw Object.assign(new Error("invalid snapshot name"), { status: 400, code: "invalid_snapshot_name" });
-      }
       await slot.uiDaemon?.stop?.();
       await slot.adbShell?.stop?.();
       slot.invalidateFrameCache?.();
@@ -361,14 +387,10 @@ export class RlEnvironmentManager {
     if (opts.persona && typeof opts.persona === "object") {
       await applyPersona({ ...opts.persona, grpc: slot.grpcClient, adbBin: this.adbBin, serial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb });
     }
-    if (opts.launch_package) {
-      const pkg = validatePackageName(opts.launch_package);
-      if (!pkg) throw Object.assign(new Error("invalid launch_package"), { status: 400, code: "invalid_package" });
-      await launchAndroidPackage(pkg, { adbBin: this.adbBin, adbSerial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb });
-    } else if (opts.launch_url) {
-      const url = validateHttpUrl(opts.launch_url);
-      if (!url) throw Object.assign(new Error("invalid launch_url"), { status: 400, code: "invalid_url" });
-      await (slot.execAdb || this.execAdb)(["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", posixSingleQuote(url)], { adbBin: this.adbBin, serial: slot.adbSerial, timeoutMs: 12_000 });
+    if (launchPkg) {
+      await launchAndroidPackage(launchPkg, { adbBin: this.adbBin, adbSerial: slot.adbSerial, execAdb: slot.execAdb || this.execAdb });
+    } else if (launchUrl) {
+      await (slot.execAdb || this.execAdb)(["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", posixSingleQuote(launchUrl)], { adbBin: this.adbBin, serial: slot.adbSerial, timeoutMs: 12_000 });
     }
 
     const detectCrashes = opts.detect_crashes !== undefined ? Boolean(opts.detect_crashes) : false;
@@ -379,7 +401,6 @@ export class RlEnvironmentManager {
     const obsMode = OBS_MODES.has(opts.obs_mode) ? opts.obs_mode : "hybrid";
     const width = Math.max(64, Math.min(2160, Math.trunc(Number(opts.width) || slot.width)));
     const height = Math.max(64, Math.min(2160, Math.trunc(Number(opts.height) || slot.height)));
-    const verifyCfg = opts.verify ? (this.verifyConfigValidator ? this.verifyConfigValidator(opts.verify) : opts.verify) : null;
     const rc = opts.reward_config && typeof opts.reward_config === "object" ? opts.reward_config : {};
 
     Object.assign(st, {
@@ -399,6 +420,7 @@ export class RlEnvironmentManager {
       detectCrashes,
       lastFrameHash: "",
       lastElements: [],
+      lastUiXml: "",
       trajectory: [],
       rewardConfig: {
         stepPenalty: Number.isFinite(Number(rc.step_penalty)) ? Number(rc.step_penalty) : -0.01,
@@ -566,6 +588,7 @@ export class RlEnvironmentManager {
         } : {}),
         settingsKeys: mergedSettingsKeys,
         subgoals: st.subgoals,
+        uiXml: st.lastUiXml || "",
         uiNodes: obs.elements,
       });
       evidence = captured.bundle;

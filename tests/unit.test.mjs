@@ -3479,3 +3479,633 @@ test("Wave 2 hardening: AccountVault preserves concurrent writes across independ
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("Audit hardening: full untruncated forbidden UI text, capture error metadata, and SMS baseline fail-closed", async () => {
+  const { captureAndroidEvidence } = await import("../src/evidence_collector.mjs");
+  const { extractAllUiText } = await import("../src/hybrid_perception.mjs");
+  const { verifyTask } = await import("../src/verifier.mjs");
+
+  // P1-10: forbidden text past char 64 and past node 120 must still fail forbidden_ui_text_absent.
+  const longPrefix = "A".repeat(80);
+  const fillerNodes = Array.from({ length: 125 }, (_, i) =>
+    `<node text="row-${i}" content-desc="" resource-id="" bounds="[0,${i * 10}][100,${i * 10 + 9}]" />`,
+  ).join("");
+  const xml = `<hierarchy><node text="${longPrefix} FORBIDDEN_MARKER" content-desc="" resource-id="" bounds="[0,0][100,20]" />${fillerNodes}<node text="TAIL_BAN" content-desc="" resource-id="" bounds="[0,0][100,20]" /></hierarchy>`;
+  const extracted = extractAllUiText(xml);
+  assert.equal(extracted.truncated, false);
+  assert.ok(extracted.text.includes("FORBIDDEN_MARKER"));
+  assert.ok(extracted.text.includes("TAIL_BAN"));
+
+  const ev1 = await captureAndroidEvidence({
+    forbiddenUiText: ["FORBIDDEN_MARKER"],
+    dumpHierarchy: async () => xml,
+    execAdb: async () => ({ stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n" }),
+  });
+  assert.equal(ev1.bundle.l0_ok, false);
+  assert.ok(ev1.bundle.failed_l0.includes("forbidden_ui_text_absent"));
+  assert.equal(ev1.meta.ui_capture_ok, true);
+  assert.equal(ev1.meta.ui_capture_complete, true);
+  assert.equal((await verifyTask({ goal: "check", rubric: {}, bundle: ev1.bundle })).verdict, "fail");
+
+  const evTail = await captureAndroidEvidence({
+    forbiddenUiText: ["TAIL_BAN"],
+    dumpHierarchy: async () => xml,
+    execAdb: async () => ({ stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n" }),
+  });
+  assert.equal(evTail.bundle.l0_ok, false);
+  assert.ok(evTail.bundle.failed_l0.includes("forbidden_ui_text_absent"));
+
+  // Truncated hierarchy fails closed on forbidden_ui_text_absent.
+  const huge = `<hierarchy><node text="${"B".repeat(512 * 1024 * 4 + 10)}" bounds="[0,0][10,10]" /></hierarchy>`;
+  const evTrunc = await captureAndroidEvidence({
+    forbiddenUiText: ["NOPE"],
+    dumpHierarchy: async () => huge,
+    execAdb: async () => ({ stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n" }),
+  });
+  assert.equal(evTrunc.bundle.l0_ok, false);
+  assert.equal(evTrunc.meta.ui_capture_complete, false);
+  assert.equal(evTrunc.meta.ui_capture_error, "ui_hierarchy_truncated");
+
+  // Capture error is surfaced in meta instead of silently swallowed.
+  const evErr = await captureAndroidEvidence({
+    expectedUiText: ["Display"],
+    dumpHierarchy: async () => { throw new Error("uiautomator wedged"); },
+    execAdb: async () => ({ stdout: "topResumedActivity=ActivityRecord{1 u0 com.android.settings/.Display}\n" }),
+  });
+  assert.equal(evErr.bundle.l0_ok, false);
+  assert.equal(evErr.meta.ui_capture_ok, false);
+  assert.match(evErr.meta.ui_capture_error, /uiautomator wedged/);
+
+  // P1-11: failed pre-action SMS baseline fails closed even when matching nonce exists later.
+  const evSms = await captureAndroidEvidence({
+    checkSms: true,
+    nonce: "nonce-123",
+    beforeSms: null,
+    beforeSmsFailed: true,
+    execAdb: async (args) => {
+      if (args.includes("content")) {
+        return { stdout: "Row: 0 _id=1, address=Bank, body=code nonce-123, date=1000\n" };
+      }
+      return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n" };
+    },
+  });
+  assert.equal(evSms.bundle.l0_ok, false);
+  assert.ok(evSms.bundle.failed_l0.includes("sms_baseline_available"));
+  assert.equal(evSms.bundle.nonce_verified, false);
+});
+
+test("Audit hardening: verifier rejects array-wrapped judge JSON and stringified bools", async () => {
+  const { decideVerifiedOutcome, evaluateRubricPacked, verifyTask } = await import("../src/verifier.mjs");
+
+  // P2-05: array-wrapped verdict with prose prefix must not promote element to verdict object.
+  const rubric = { essential: [{ id: "e1", text: "saved" }] };
+  const bundle = { l0_ok: true, evidence_grounded: true, persistence_ok: true };
+  for (const raw of ['[{"e1":true}]', 'Result: [{"e1":true}]']) {
+    const res = await evaluateRubricPacked({ goal: "check", rubric, bundle, callJudge: async () => raw, swapCheck: false });
+    assert.equal(res.judge_confident, false, `must reject array-wrapped verdict: ${raw}`);
+    assert.equal(res.essential_missing, 1);
+  }
+  const okBracket = await evaluateRubricPacked({ goal: "check", rubric, bundle, callJudge: async () => '[INFO] {"e1":true}', swapCheck: false });
+  assert.equal(okBracket.judge_confident, true);
+  assert.equal(okBracket.essential_missing, 0);
+
+  // P2-06: string "false" must never pass boolean gate checks.
+  const bad = decideVerifiedOutcome({
+    l0_ok: true,
+    evidence_grounded: true,
+    persistence_ok: "false",
+    pitfall_hit: false,
+    honeypot_tripped: false,
+    essential_missing: 0,
+    judge_confident: true,
+    rollouts_agree: true,
+  });
+  assert.equal(bad.verdict, "fail");
+  assert.equal(bad.score, 0);
+
+  const badTrap = decideVerifiedOutcome({
+    l0_ok: true,
+    evidence_grounded: true,
+    persistence_ok: true,
+    pitfall_hit: "false",
+    honeypot_tripped: false,
+    essential_missing: 0,
+    judge_confident: true,
+    rollouts_agree: true,
+  });
+  assert.equal(badTrap.verdict, "fail");
+
+  const vRes = await verifyTask({
+    goal: "check",
+    rubric: {},
+    bundle: { l0_ok: true, evidence_grounded: true, persistence_ok: "false" },
+  });
+  assert.equal(vRes.verdict, "fail");
+  assert.equal(vRes.short_circuited, true);
+});
+
+test("Audit hardening: RL resetStats clears tenant stats, reset validates before device I/O, and gateway fences dirty clipboard", async () => {
+  const { RlEnvironmentManager } = await import("../src/rl_env.mjs");
+  const { createSandboxGateway } = await import("../src/gateway.mjs");
+
+  // P2-04: invalid / falsey non-null verify rejects BEFORE loadSnapshot or ensureAwake.
+  let ioCalls = 0;
+  const env = new RlEnvironmentManager({
+    adbBin: "adb",
+    execAdb: async () => { ioCalls += 1; return { stdout: "" }; },
+    verifyConfigValidator: (v) => {
+      if (typeof v !== "object" || v === null) throw Object.assign(new Error("bad verify"), { status: 400 });
+      return v;
+    },
+  });
+  const fakeSlot = {
+    id: "r1",
+    width: 540,
+    height: 960,
+    adbSerial: "emu-r1",
+    vmState: 1,
+    ensureAwake: async () => { ioCalls += 1; },
+    grpcClient: {
+      loadSnapshot: async () => { ioCalls += 1; return { success: true }; },
+    },
+  };
+  await assert.rejects(() => env.reset(fakeSlot, { snapshot: "pa_ready", verify: "" }), /bad verify/);
+  assert.equal(ioCalls, 0);
+  await assert.rejects(() => env.reset(fakeSlot, { snapshot: "pa_ready", launch_package: "bad pkg!" }), /invalid launch_package/);
+  assert.equal(ioCalls, 0);
+
+  // P2-02: clearSlotState({ resetStats: true }) zeroes cumulative RL counters & latency samples.
+  const st = env._getState(fakeSlot);
+  st.totalResets = 3;
+  st.totalSteps = 9;
+  st.totalCrashes = 1;
+  st.resetMsSamples = [100];
+  st.stepMsSamples = [20];
+  st.obsMsSamples = [10];
+  env.clearSlotState(fakeSlot);
+  assert.equal(st.totalSteps, 9);
+  env.clearSlotState(fakeSlot, { resetStats: true });
+  assert.equal(st.totalResets, 0);
+  assert.equal(st.totalSteps, 0);
+  assert.equal(st.totalCrashes, 0);
+  assert.deepEqual(st.stepMsSamples, []);
+
+  // P1-08: gateway fences /fleet/assign with 503 when clipboard clear fails and admits once it succeeds.
+  let clipShouldFail = true;
+  let clipClears = 0;
+  const mockGrpc = {
+    width: 540,
+    height: 960,
+    async getVmState() { return { state: "RUNNING" }; },
+    async setVmState() { return { state: "RUNNING" }; },
+    async getScreenshot() { return Buffer.from("png"); },
+    async setClipboard(text) {
+      if (text === "") {
+        clipClears += 1;
+        if (clipShouldFail) throw new Error("clipboard rpc unavailable");
+      }
+    },
+    async getClipboard() { return ""; },
+    close() {},
+  };
+  const gw = createSandboxGateway({
+    host: "127.0.0.1",
+    port: 0,
+    idlePauseMs: 0,
+    fleet: [{ id: "c1", avd: "c1", adbSerial: "emu-c1", width: 540, height: 960, grpcClient: mockGrpc }],
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    const rFail = await fetch(`${base}/fleet/assign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: "alice", phone_id: "c1", exclusive: true }),
+    });
+    assert.equal(rFail.status, 503);
+    assert.equal((await rFail.json()).error, "clipboard_cleanup_failed");
+    assert.ok(clipClears >= 1);
+
+    clipShouldFail = false;
+    const rOk = await fetch(`${base}/fleet/assign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: "alice", phone_id: "c1", exclusive: true }),
+    });
+    assert.equal(rOk.status, 200);
+    const rRel = await fetch(`${base}/fleet/release`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "alice" },
+      body: JSON.stringify({ phone_id: "c1" }),
+    });
+    assert.equal(rRel.status, 200);
+    assert.equal((await rRel.json()).clipboard_cleared, true);
+  } finally {
+    await gw.close();
+  }
+});
+
+test("R2 hardening: RL full uiXml, XML quote/entity safety, gateway drain fencing, and judge JSON bypass closure", async () => {
+  const { extractAllUiText } = await import("../src/hybrid_perception.mjs");
+  const { captureAndroidEvidence } = await import("../src/evidence_collector.mjs");
+  const { RlEnvironmentManager } = await import("../src/rl_env.mjs");
+  const { createSandboxGateway } = await import("../src/gateway.mjs");
+
+  // 1) extractAllUiText handles unescaped '>' inside quotes, unclosed tags, single-pass entities, and out-of-range code points.
+  const quotedGtXml = '<hierarchy><node text="Price > $10" content-desc="FORBIDDEN_SECRET" bounds="[0,0][100,100]" /></hierarchy>';
+  const extracted = extractAllUiText(quotedGtXml);
+  assert.equal(extracted.truncated, false);
+  assert.match(extracted.text, /FORBIDDEN_SECRET/);
+  const evForbidden = await captureAndroidEvidence({
+    adbBin: "adb",
+    serial: "emu-xml",
+    uiXml: quotedGtXml,
+    forbiddenUiText: ["FORBIDDEN_SECRET"],
+    execAdb: async (args) => {
+      if (args.includes("dumpsys")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(evForbidden.bundle.l0_ok, false);
+  assert.ok(evForbidden.bundle.failed_l0.includes("forbidden_ui_text_absent"));
+
+  assert.equal(extractAllUiText('<hierarchy><node text="ok"').truncated, true);
+  assert.equal(extractAllUiText('<hierarchy><node text="&amp;#65;" bounds="[0,0][10,10]" /></hierarchy>').text, "&#65;");
+  assert.equal(extractAllUiText('<hierarchy><node text="&#99999999;" bounds="[0,0][10,10]" /></hierarchy>').text, "&#99999999;");
+
+  // 2) RL hybrid mode forwards full untruncated uiXml past the 64-char node view.
+  const longPad = "A".repeat(80);
+  let rlXml = `<hierarchy><node text="${longPad}TAIL_OK_TOKEN" bounds="[0,0][540,960]" /></hierarchy>`;
+  let rlDumpCalls = 0;
+  const env = new RlEnvironmentManager({
+    adbBin: "adb",
+    verifyConfigValidator: (v) => v,
+    dumpHierarchyForSlot: async () => { rlDumpCalls += 1; return rlXml; },
+    execAdb: async (args) => {
+      if (args.includes("dumpsys")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  const rlSlot = {
+    id: "rl-xml",
+    width: 540,
+    height: 960,
+    adbSerial: "emu-rl-xml",
+    vmState: 1,
+    ensureAwake: async () => {},
+    grpcClient: {
+      loadSnapshot: async () => ({ success: true }),
+      getScreenshot: async () => Buffer.from("png"),
+    },
+  };
+  await env.reset(rlSlot, {
+    obs_mode: "hybrid",
+    verify: {
+      expectedPackage: "com.demo",
+      expectedUiText: ["TAIL_OK_TOKEN"],
+      forbiddenUiText: ["NEVER_PRESENT"],
+      requireNoCrash: false,
+      requireNoAnr: false,
+    },
+  });
+  const cleanDone = await env.step(rlSlot, { action: "done", obs_mode: "hybrid" });
+  assert.equal(cleanDone.info?.verification?.verdict, "pass");
+  assert.equal(rlDumpCalls, 2);
+
+  rlXml = `<hierarchy><node text="${longPad}SECRET_PAST_64" bounds="[0,0][540,960]" /></hierarchy>`;
+  await env.reset(rlSlot, {
+    obs_mode: "hybrid",
+    verify: {
+      expectedPackage: "com.demo",
+      forbiddenUiText: ["SECRET_PAST_64"],
+      requireNoCrash: false,
+      requireNoAnr: false,
+    },
+  });
+  const badDone = await env.step(rlSlot, { action: "done", obs_mode: "hybrid" });
+  assert.equal(badDone.info?.verification?.verdict, "fail");
+  assert.ok(badDone.info?.evidence?.failed_l0?.includes("forbidden_ui_text_absent"));
+
+  // 3) Gateway drains clearOnDrain after failed takeover assign, avoids double clipboard clear, and guards shared existing assign.
+  let clipClears = 0;
+  let clipBehavior = "ok";
+  let releaseDeferred = null;
+  let enteredDeferred = null;
+  const mockGrpc = {
+    width: 540,
+    height: 960,
+    async getVmState() { return { state: "RUNNING" }; },
+    async setVmState() { return { state: "RUNNING" }; },
+    async getScreenshot() { return Buffer.from("png"); },
+    async getClipboard() { return ""; },
+    async setClipboard(text) {
+      if (text !== "") return;
+      clipClears += 1;
+      if (clipBehavior === "defer-fail") {
+        await new Promise((resolve, reject) => {
+          enteredDeferred?.();
+          releaseDeferred = () => reject(new Error("deferred clipboard error"));
+        });
+      } else if (clipBehavior === "defer-ok") {
+        await new Promise((resolve) => {
+          enteredDeferred?.();
+          releaseDeferred = resolve;
+        });
+      }
+    },
+    close() {},
+  };
+  const gw = createSandboxGateway({
+    host: "127.0.0.1",
+    port: 0,
+    idlePauseMs: 0,
+    fleet: [{ id: "g1", avd: "g1", adbSerial: "emu-g1", width: 540, height: 960, grpcClient: mockGrpc }],
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    const rAlice = await fetch(`${base}/fleet/assign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: "alice", phone_id: "g1", exclusive: true }),
+    });
+    assert.equal(rAlice.status, 200);
+
+    // Trigger deferred failing takeover + concurrent release.
+    clipBehavior = "defer-fail";
+    const clearsBefore = clipClears;
+    const deferredEntered = new Promise((r) => { enteredDeferred = r; });
+    const bobPromise = fetch(`${base}/fleet/assign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: "bob", phone_id: "g1", exclusive: true, force_reclaim: true }),
+    });
+    await deferredEntered;
+    const relRes = await fetch(`${base}/fleet/release`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "alice" },
+      body: JSON.stringify({ phone_id: "g1", force: true }),
+    });
+    assert.equal(relRes.status, 200);
+    assert.equal((await relRes.json()).clipboard_cleared, false);
+    assert.equal(clipClears - clearsBefore, 1);
+    releaseDeferred();
+    const bobRes = await bobPromise;
+    assert.equal(bobRes.status, 503);
+
+    // Slot must NOT be wedged in 409 slot_busy.
+    clipBehavior = "ok";
+    const carolRes = await fetch(`${base}/fleet/assign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: "carol", phone_id: "g1", exclusive: true }),
+    });
+    assert.equal(carolRes.status, 200);
+
+    // Idle single release clears clipboard exactly once.
+    const idleClearsBefore = clipClears;
+    const carolRel = await fetch(`${base}/fleet/release`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "carol" },
+      body: JSON.stringify({ phone_id: "g1" }),
+    });
+    assert.equal(carolRel.status, 200);
+    assert.equal((await carolRel.json()).clipboard_cleared, true);
+    assert.equal(clipClears - idleClearsBefore, 1);
+
+    // Shared existing binding rejects concurrent assign while inFlightWrites > 0.
+    const daveInit = await fetch(`${base}/fleet/assign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: "dave" }),
+    });
+    assert.equal(daveInit.status, 200);
+    gw.slots.get("g1").clipboardDirty = true;
+    clipBehavior = "defer-ok";
+    const daveEntered = new Promise((r) => { enteredDeferred = r; });
+    const daveFirst = fetch(`${base}/fleet/assign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: "dave" }),
+    });
+    await daveEntered;
+    const daveConcurrent = await fetch(`${base}/fleet/assign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: "dave" }),
+    });
+    assert.equal(daveConcurrent.status, 409);
+    assert.equal((await daveConcurrent.json()).error, "slot_busy");
+    releaseDeferred();
+    assert.equal((await daveFirst).status, 200);
+  } finally {
+    await gw.close();
+  }
+
+  // 4) parseJudgeJson rejects bracket-prefix, fenced-array, and truncated-array bypasses; verifyTask tolerates null bundle.
+  const rubric = { essential: [{ id: "e1", text: "ok" }] };
+  const badJudgeOutputs = [
+    '[INFO] [{"e1":true}]',
+    '[INFO] Result: [{"e1":true}]',
+    '[1] ```json\n[{"e1":true}]\n```',
+    'Result: [{"e1":true}, truncated',
+    '[{"e1":true}',
+    '[1] [{"e1":true}]',
+  ];
+  for (const raw of badJudgeOutputs) {
+    const res = await evaluateRubricPacked({
+      goal: "g",
+      rubric,
+      bundle: {},
+      callJudge: async () => raw,
+      swapCheck: false,
+    });
+    assert.equal(res.judge_confident, false, `expected reject for ${raw}`);
+  }
+  const okJudge = await evaluateRubricPacked({
+    goal: "g",
+    rubric,
+    bundle: {},
+    callJudge: async () => '[INFO] {"e1":true}',
+    swapCheck: false,
+  });
+  assert.equal(okJudge.judge_confident, true);
+  assert.equal(okJudge.essential_missing, 0);
+
+  const nullBundleShort = await verifyTask({ goal: "x", rubric: {}, bundle: null });
+  assert.equal(nullBundleShort.verdict, "fail");
+  assert.equal(nullBundleShort.short_circuited, true);
+  const nullBundleBypass = await verifyTask({ goal: "x", rubric: {}, bundle: null, bypassL0ShortCircuit: true });
+  assert.equal(nullBundleBypass.verdict, "fail");
+});
+
+test("R3 hardening: dirty clipboard fenced on per-slot routes, drain clear tracked, and fallback dump clears ui_capture_error", async () => {
+  const { captureAndroidEvidence } = await import("../src/evidence_collector.mjs");
+  const { createSandboxGateway } = await import("../src/gateway.mjs");
+
+  // 1) Fallback complete dump clears stale ui_hierarchy_truncated from truncated caller uiXml.
+  const fallbackEv = await captureAndroidEvidence({
+    adbBin: "adb",
+    serial: "emu-fallback",
+    uiXml: '<hierarchy><node text="partial"',
+    forbiddenUiText: ["SECRET"],
+    dumpHierarchy: async () => '<hierarchy><node text="Clean Screen" bounds="[0,0][100,100]" /></hierarchy>',
+    execAdb: async (args) => {
+      if (args.includes("dumpsys")) return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.demo/.Main}\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(fallbackEv.bundle.l0_ok, true);
+  assert.equal(fallbackEv.meta.ui_capture_complete, true);
+  assert.equal(fallbackEv.meta.ui_capture_error, "");
+
+  // 2) checkLeaseAccess fences dirty clipboard during in-flight takeover (409) & after failed clear (503),
+  //    and drain clear holds inFlightWrites so a stale drain cannot overwrite a new tenant's clipboard.
+  let clipText = "";
+  let clearMode = "ok";
+  let releaseWrite = null;
+  let enteredWrite = null;
+  let releaseClear = null;
+  let enteredClear = null;
+  const mockGrpc = {
+    width: 540,
+    height: 960,
+    async getVmState() { return { state: "RUNNING" }; },
+    async setVmState() { return { state: "RUNNING" }; },
+    async getScreenshot() { return Buffer.from("png"); },
+    async getClipboard() { return clipText; },
+    async setClipboard(text) {
+      if (text !== "") {
+        if (clearMode === "defer-write") {
+          await new Promise((resolve) => {
+            enteredWrite?.();
+            releaseWrite = () => { clipText = text; resolve(); };
+          });
+          return;
+        }
+        clipText = text;
+        return;
+      }
+      if (clearMode === "fail") throw new Error("clipboard rpc down");
+      if (clearMode === "defer-clear") {
+        await new Promise((resolve) => {
+          enteredClear?.();
+          releaseClear = () => { clipText = ""; resolve(); };
+        });
+        return;
+      }
+      clipText = "";
+    },
+    close() {},
+  };
+  const gw = createSandboxGateway({
+    host: "127.0.0.1",
+    port: 0,
+    idlePauseMs: 0,
+    fleet: [{ id: "f1", avd: "f1", adbSerial: "emu-f1", width: 540, height: 960, grpcClient: mockGrpc }],
+  });
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.server.address().port}`;
+  try {
+    // Alice assigns and writes a secret OTP.
+    assert.equal((await fetch(`${base}/fleet/assign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: "alice", phone_id: "f1", exclusive: true }),
+    })).status, 200);
+    assert.equal((await fetch(`${base}/clipboard`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "alice" },
+      body: JSON.stringify({ phone: "f1", text: "ALICE_OTP_999111" }),
+    })).status, 200);
+
+    // Probe N2: during in-flight takeover clear, Eve GET /clipboard is fenced with 409 slot_busy.
+    clearMode = "defer-clear";
+    const clearStarted = new Promise((r) => { enteredClear = r; });
+    const bobTakeover = fetch(`${base}/fleet/assign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: "bob", phone_id: "f1", exclusive: true, force_reclaim: true }),
+    });
+    await clearStarted;
+    const eveDuring = await fetch(`${base}/clipboard?phone=f1&owner=eve`);
+    assert.equal(eveDuring.status, 409);
+    assert.equal((await eveDuring.json()).error, "slot_busy");
+    releaseClear();
+    assert.equal((await bobTakeover).status, 200);
+
+    // Probe N1: after failed release clear, Eve GET /clipboard and POST /verify are fenced with 503.
+    clearMode = "ok";
+    assert.equal((await fetch(`${base}/clipboard`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "bob" },
+      body: JSON.stringify({ phone: "f1", text: "BOB_OTP_777222" }),
+    })).status, 200);
+    clearMode = "fail";
+    const bobRel = await fetch(`${base}/fleet/release`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "bob" },
+      body: JSON.stringify({ phone_id: "f1" }),
+    });
+    assert.equal(bobRel.status, 200);
+    assert.equal((await bobRel.json()).clipboard_cleared, false);
+    const eveAfterFail = await fetch(`${base}/clipboard?phone=f1&owner=eve`);
+    assert.equal(eveAfterFail.status, 503);
+    assert.equal((await eveAfterFail.json()).error, "clipboard_cleanup_failed");
+    const eveVerifyAfterFail = await fetch(`${base}/verify?phone=f1&owner=eve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ expected_clipboard: "BOB_OTP_777222" }),
+    });
+    assert.equal(eveVerifyAfterFail.status, 503);
+    assert.equal((await eveVerifyAfterFail.json()).error, "clipboard_cleanup_failed");
+
+    // Once gRPC recovers, /fleet/assign clears clipboard and admits Carol cleanly.
+    clearMode = "ok";
+    assert.equal((await fetch(`${base}/fleet/assign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: "carol", phone_id: "f1", exclusive: true }),
+    })).status, 200);
+    const carolClip = await (await fetch(`${base}/clipboard?phone=f1&owner=carol`)).json();
+    assert.equal(carolClip.text, "");
+
+    // Seed P2-1: drain clear holds inFlightWrites so Dave cannot assign until drain clear finishes.
+    clearMode = "defer-write";
+    const writeStarted = new Promise((r) => { enteredWrite = r; });
+    const carolWrite = fetch(`${base}/clipboard`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "carol" },
+      body: JSON.stringify({ phone: "f1", text: "CAROL_OLD" }),
+    });
+    await writeStarted;
+    const carolRel = await fetch(`${base}/fleet/release`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "carol" },
+      body: JSON.stringify({ phone_id: "f1" }),
+    });
+    assert.equal((await carolRel.json()).clipboard_cleared, false);
+    clearMode = "defer-clear";
+    const drainStarted = new Promise((r) => { enteredClear = r; });
+    releaseWrite();
+    assert.equal((await carolWrite).status, 200);
+    await drainStarted;
+    const daveBlocked = await fetch(`${base}/fleet/assign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: "dave", phone_id: "f1", exclusive: true }),
+    });
+    assert.equal(daveBlocked.status, 409);
+    assert.equal((await daveBlocked.json()).error, "slot_busy");
+    releaseClear();
+    clearMode = "ok";
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal((await fetch(`${base}/fleet/assign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: "dave", phone_id: "f1", exclusive: true }),
+    })).status, 200);
+  } finally {
+    await gw.close();
+  }
+});
