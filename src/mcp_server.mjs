@@ -36,7 +36,55 @@ export const MCP_TOOLS = Object.freeze([
   { name: "mobile_logcat", description: "Read logcat, clear logcat, or scan for crashes and ANRs.", inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["read", "clear", "crashes"] }, lines: { type: "number" }, filter: { type: "string" }, priority: { type: "string" }, phone: { type: "string" } } } },
   { name: "mobile_env", description: "Gymnasium-style RL environment interface: reset, step, observe, trajectory, stats.", inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["reset", "step", "observe", "trajectory", "stats"] }, params: { type: "object" }, phone: { type: "string" } } } },
   { name: "sandbox_vm_fleet", description: "Inspect 5-platform VM fleet status/usage (Android, iOS, macOS, Windows, Linux) or claim/release a slot lease.", inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["status", "claim", "release"] }, slot: { type: "string" }, by: { type: "string" }, purpose: { type: "string" }, ttl_min: { type: "number" }, force: { type: "boolean" } } } },
-  { name: "sandbox_vm_control", description: "Capture screenshot (PNG/JPEG) or execute an action/batch on any 5-platform VM slot (Android, iOS, macOS, Windows, Linux).", inputSchema: { type: "object", required: ["slot", "action"], properties: { slot: { type: "string" }, action: { type: "string", enum: ["screenshot", "snapshot", "tap", "click", "type", "key", "exec", "batch"] }, target: { type: "string" }, x: { type: "number" }, y: { type: "number" }, width: { type: "number" }, height: { type: "number" }, format: { type: "string", enum: ["png", "jpeg"] }, fresh: { type: "boolean" }, after: { type: "string", enum: ["none", "diff", "full"] }, text: { type: "string" }, key: { type: "string" }, command: { type: "string" }, button: { type: "string", enum: ["left", "right", "middle"] }, steps: { type: "array", items: { type: "object" } } } } },
+  {
+    name: "sandbox_vm_control",
+    description: "Unified 5-platform control & observation (Android, iOS, macOS, Windows, Linux): screenshot, UI tree snapshot, foreground, tap/click/double_click/right_click/swipe/scroll/drag, type/key/hotkey/button, launch app/URL, clipboard, location, logs/crashes, processes, apps, network, exec, batch.",
+    inputSchema: {
+      type: "object",
+      required: ["slot", "action"],
+      properties: {
+        slot: { type: "string" },
+        action: {
+          type: "string",
+          enum: [
+            "screenshot", "snapshot", "foreground",
+            "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
+            "type", "key", "hotkey", "button", "launch", "clipboard", "location",
+            "logs", "processes", "apps", "network", "exec", "batch",
+          ],
+        },
+        target: { type: "string" },
+        x: { type: "number" },
+        y: { type: "number" },
+        x2: { type: "number" },
+        y2: { type: "number" },
+        width: { type: "number" },
+        height: { type: "number" },
+        direction: { type: "string", enum: ["up", "down", "left", "right"] },
+        amount: { type: "number" },
+        format: { type: "string", enum: ["png", "jpeg"] },
+        fresh: { type: "boolean" },
+        after: { type: "string", enum: ["none", "diff", "full"] },
+        text: { type: "string" },
+        key: { type: "string" },
+        keys: { type: "string" },
+        name: { type: "string" },
+        app: { type: "string" },
+        package: { type: "string" },
+        bundle_id: { type: "string" },
+        url: { type: "string" },
+        subaction: { type: "string" },
+        lat: { type: "number" },
+        lon: { type: "number" },
+        lines: { type: "number" },
+        filter: { type: "string" },
+        max: { type: "number" },
+        command: { type: "string" },
+        button: { type: "string", enum: ["left", "right", "middle"] },
+        steps: { type: "array", items: { type: "object" } },
+      },
+    },
+  },
 ]);
 
 export async function handleMcpRequest(msg, {
@@ -112,7 +160,12 @@ export async function handleMcpRequest(msg, {
   const GESTURE_ACTIONS = new Set(["double_tap", "long_press", "drag", "pinch"]);
   const SNAPSHOT_ACTIONS = new Set(["list", "save", "load", "delete"]);
   const APP_POST_ACTIONS = new Set(["launch", "force_stop", "clear_data", "uninstall", "grant_permissions", "revoke_permissions", "intent"]);
-  const VM_CONTROL_ACTIONS = new Set(["screenshot", "snapshot", "tap", "click", "type", "key", "exec", "batch"]);
+  const VM_CONTROL_ACTIONS = new Set([
+    "screenshot", "snapshot", "foreground",
+    "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
+    "type", "key", "hotkey", "button", "launch", "clipboard", "location",
+    "logs", "processes", "apps", "network", "exec", "batch",
+  ]);
   const VM_SLOT_RE = /^[a-z0-9][a-z0-9_-]{1,40}$/;
   const invalidAction = (action) => textOut({ ok: false, error: "invalid_action", tool: name, action: action ?? "" }, true);
 

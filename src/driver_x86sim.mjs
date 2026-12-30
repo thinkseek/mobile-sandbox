@@ -2,19 +2,39 @@
 // Dual-plane transport:
 // - Fast Plane: Direct HTTP/1.1 Keep-Alive REST (/api/phones) + Streamable HTTP MCP (/mcp) to x86Sim Hub
 //   (32-55ms screenshot/snapshot/pool_status vs 440-1370ms cold SSH CLI — 8x-30x faster!)
-// - Fallback Plane: Local or SSH-proxied `x86sim` CLI when Hub or token is unavailable.
+// - Fallback Plane: Local or SSH-proxied `x86sim` CLI when Hub or token is unavailable, plus
+//   honest OCR+processes snapshot and HID key-synthesis fallbacks for retail macOS where AX/type
+//   are not yet exposed upstream.
 
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { buildSshArgs } from "./driver_desktop.mjs";
 
 const execFileAsync = promisify(execFile);
-const SAFE_TOKEN_RE = /^[A-Za-z0-9._:@/-]{1,96}$/;
+const SAFE_KEY_RE = /^[A-Za-z0-9._:@/+ -]{1,96}$|^[!@#$%^&*()_+=[\]{}\\|;:'",.<>?`~-]$/;
+const RETAIL_UNSUPPORTED_RE = /not on a retail device yet|not supported on retail/i;
+
+const KEY_ALIAS_MAP = Object.freeze({
+  command: "cmd",
+  meta: "cmd",
+  super: "cmd",
+  win: "cmd",
+  control: "ctrl",
+  option: "alt",
+  opt: "alt",
+  esc: "escape",
+  enter: "return",
+  ret: "return",
+  bksp: "delete",
+  backspace: "delete",
+  spc: "space",
+  del: "forwarddelete",
+});
 
 export function shellQuote(s) {
   return `'${String(s).replace(/'/g, "'\\''")}'`;
@@ -24,6 +44,44 @@ export function validatePhoneName(name) {
   const s = String(name || "").trim();
   if (!/^[A-Za-z0-9._-]{1,64}$/.test(s)) throw new Error(`invalid x86sim device name: ${name}`);
   return s;
+}
+
+export function mapX86SimKey(k) {
+  const raw = String(k ?? "");
+  if (raw.length === 1 && raw !== " " && raw !== "\n" && raw !== "\t") return raw;
+  const low = raw.trim().toLowerCase();
+  if (low.includes("+")) {
+    return low.split("+").map((p) => KEY_ALIAS_MAP[p.trim()] || p.trim()).filter(Boolean).join("+");
+  }
+  return KEY_ALIAS_MAP[low] || low;
+}
+
+export function parseTsvOcr(tsvText, { minConf = 35, maxElements = 80 } = {}) {
+  const lines = String(tsvText || "").split(/\r?\n/);
+  if (lines.length < 2) return [];
+  const elements = [];
+  for (let i = 1; i < lines.length && elements.length < maxElements; i++) {
+    const cols = lines[i].split("\t");
+    if (cols.length < 12) continue;
+    const text = cols[11].trim();
+    const conf = Number(cols[10]);
+    if (!text || !Number.isFinite(conf) || conf < minConf) continue;
+    const x = Number(cols[6]), y = Number(cols[7]), w = Number(cols[8]), h = Number(cols[9]);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || w <= 0 || h <= 0) continue;
+    elements.push({
+      ref: `@o${elements.length + 1}`,
+      role: "ocr_text",
+      name: text.slice(0, 96),
+      conf: Math.round(conf),
+      x,
+      y,
+      w,
+      h,
+      cx: Math.round(x + w / 2),
+      cy: Math.round(y + h / 2),
+    });
+  }
+  return elements;
 }
 
 export function readHubControlToken(tokenPath) {
@@ -52,6 +110,10 @@ function parseSseOrJson(raw) {
     }
   }
   return JSON.parse(text || "{}");
+}
+
+function tryJson(text) {
+  try { return JSON.parse(String(text || "")); } catch { return null; }
 }
 
 function createKeepAliveHttpClient(baseUrl, token) {
@@ -85,6 +147,37 @@ function createKeepAliveHttpClient(baseUrl, token) {
   return { request, close: () => agent.destroy() };
 }
 
+function spawnPipe(bin, args, inputBuf, { timeoutMs = 12_000, spawnImpl = spawn } = {}) {
+  return new Promise((resolve, reject) => {
+    const p = spawnImpl(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const outChunks = [];
+    const errChunks = [];
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { p.kill(); } catch {}
+      reject(new Error(`${bin} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    p.stdout.on("data", (c) => outChunks.push(c));
+    p.stderr.on("data", (c) => errChunks.push(c));
+    p.stdin.on("error", () => {});
+    p.on("error", (err) => {
+      if (!settled) { settled = true; clearTimeout(timer); reject(err); }
+    });
+    p.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const stdout = Buffer.concat(outChunks).toString("utf8");
+      const stderr = Buffer.concat(errChunks).toString("utf8");
+      if (code === 0) resolve({ stdout, stderr });
+      else reject(new Error(`${bin} exited ${code}: ${stderr.slice(0, 200)}`));
+    });
+    p.stdin.end(inputBuf);
+  });
+}
+
 export function createX86SimDriver({
   sshHost = "127.0.0.1",
   sshPort = 0,
@@ -95,9 +188,14 @@ export function createX86SimDriver({
   hubTokenPath = "",
   preferHub = true,
   x86simBin = "x86sim",
+  defaultWidth = 1280,
+  defaultHeight = 800,
   env = {},
   execFileImpl = execFileAsync,
+  spawnImpl = spawn,
   fetchImpl = fetch,
+  mcpCallOverride = null,
+  ocrImpl = null,
 } = {}) {
   let resolvedToken = String(hubToken || "").trim() || readHubControlToken(hubTokenPath);
   const httpClient = (preferHub && hubUrl && resolvedToken) ? createKeepAliveHttpClient(hubUrl, resolvedToken) : null;
@@ -126,6 +224,7 @@ export function createX86SimDriver({
   };
 
   const mcpCall = async (toolName, toolArgs = {}, { timeoutMs = 20_000 } = {}) => {
+    if (mcpCallOverride) return await mcpCallOverride(toolName, toolArgs, { timeoutMs });
     if (!httpClient) return null;
     for (let attempt = 0; attempt < 2; attempt++) {
       const sid = await ensureMcpSession();
@@ -145,6 +244,8 @@ export function createX86SimDriver({
     }
     return null;
   };
+
+  const hasMcp = () => Boolean(mcpCallOverride || httpClient);
 
   const run = async (args, { timeoutMs = 20_000 } = {}) => {
     if (sshPort > 0) {
@@ -170,8 +271,39 @@ export function createX86SimDriver({
     return String(item?.text || "");
   };
 
-  return {
-    get hubFastPath() { return Boolean(httpClient); },
+  const ocrImageBuffer = async (imgBuf, { maxElements = 80 } = {}) => {
+    if (ocrImpl) return parseTsvOcr(await ocrImpl(imgBuf), { maxElements });
+    const cmd = "tesseract stdin stdout --psm 11 tsv 2>/dev/null";
+    if (sshPort > 0) {
+      const sshArgs = [...buildSshArgs({ host: sshHost, port: sshPort, user: sshUser, keyPath: sshKeyPath }), cmd];
+      const { stdout } = await spawnPipe("ssh", sshArgs, imgBuf, { timeoutMs: 12_000, spawnImpl });
+      return parseTsvOcr(stdout, { maxElements });
+    }
+    const { stdout } = await spawnPipe("tesseract", ["stdin", "stdout", "--psm", "11", "tsv"], imgBuf, { timeoutMs: 12_000, spawnImpl });
+    return parseTsvOcr(stdout, { maxElements });
+  };
+
+  const sendKeyAction = async (clean, k, action = "press", { after = "none" } = {}) => {
+    const mapped = mapX86SimKey(k);
+    if (!mapped || !SAFE_KEY_RE.test(mapped)) throw new Error(`invalid key: ${k}`);
+    if (hasMcp()) {
+      const r = await mcpCall("key", { phone: clean, key: mapped, action, after }, { timeoutMs: 10_000 });
+      if (r && !r.isError) return { ok: true, phone: clean, key: mapped, action, output: extractText(r).trim(), transport: "hub-mcp" };
+      if (r?.isError) throw new Error(extractText(r).trim() || `key ${mapped} failed`);
+    }
+    const { stdout } = await run(["--phone", clean, "key", mapped]);
+    return { ok: true, phone: clean, key: mapped, action, output: stdout.trim(), transport: "cli" };
+  };
+
+  const normCoord = (val, dim) => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) throw new Error(`invalid coordinate: ${val}`);
+    if (n >= 0 && n <= 1) return n;
+    return Math.max(0, Math.min(1, n / Math.max(1, Number(dim) || 1)));
+  };
+
+  const driver = {
+    get hubFastPath() { return hasMcp(); },
 
     async listDevices() {
       if (httpClient) {
@@ -192,7 +324,7 @@ export function createX86SimDriver({
 
     async poolStatus(pool = "ios") {
       const cleanPool = validatePhoneName(pool);
-      if (httpClient) {
+      if (hasMcp()) {
         try {
           const r = await mcpCall("pool_status", { pool: cleanPool }, { timeoutMs: 8000 });
           if (r && !r.isError) {
@@ -209,7 +341,7 @@ export function createX86SimDriver({
     async poolTake(pool = "ios", { ttlSec = 600 } = {}) {
       const cleanPool = validatePhoneName(pool);
       const ttl = Math.max(30, Math.min(86_400, Math.trunc(Number(ttlSec) || 600)));
-      if (httpClient) {
+      if (hasMcp()) {
         try {
           const r = await mcpCall("phone_take", { pool: cleanPool, ttl }, { timeoutMs: 10_000 });
           if (r && !r.isError) {
@@ -229,7 +361,7 @@ export function createX86SimDriver({
 
     async poolRelease(phone) {
       const clean = validatePhoneName(phone);
-      if (httpClient) {
+      if (hasMcp()) {
         try {
           const r = await mcpCall("phone_release", { phone: clean }, { timeoutMs: 10_000 });
           if (r && !r.isError) return { ok: true, phone: clean, output: extractText(r).trim(), transport: "hub-mcp" };
@@ -239,26 +371,67 @@ export function createX86SimDriver({
       return { ok: true, phone: clean, output: stdout.trim(), transport: "cli" };
     },
 
-    async snapshot(phone, { compact = true, diff = false } = {}) {
+    async snapshot(phone, { compact = true, diff = false, ocr = false, maxElements = 80 } = {}) {
       const clean = validatePhoneName(phone);
-      if (httpClient) {
+      let retailErr = "";
+      if (hasMcp()) {
         try {
-          const r = await mcpCall("snapshot", { phone: clean, compact: Boolean(compact), ...(diff ? { diff: true } : {}) }, { timeoutMs: 15_000 });
-          if (r && !r.isError) return { ok: true, phone: clean, snapshot: extractText(r).trim(), transport: "hub-mcp" };
+          const r = await mcpCall("snapshot", {
+            phone: clean,
+            compact: Boolean(compact),
+            ...(diff ? { diff: true } : {}),
+            ...(ocr ? { ocr: true } : {}),
+          }, { timeoutMs: 15_000 });
+          if (r && !r.isError) {
+            const snapText = extractText(r).trim();
+            return { ok: true, phone: clean, method: ocr ? "x86sim-ocr" : "ax-tree", snapshot: snapText, transport: "hub-mcp" };
+          }
+          if (r?.isError) {
+            const errTxt = extractText(r).trim();
+            if (RETAIL_UNSUPPORTED_RE.test(errTxt)) retailErr = errTxt;
+          }
         } catch {}
+      }
+      if (retailErr) {
+        // Retail macOS honest fallback: 1:1 1280x800 OCR + running GUI processes
+        const [imgBuf, procRes] = await Promise.all([
+          driver.screenshot(clean, { format: "jpeg" }),
+          driver.processes(clean).catch(() => ({ ok: false, processes: [] })),
+        ]);
+        const elements = await ocrImageBuffer(imgBuf, { maxElements }).catch(() => []);
+        const snapLines = elements.map((e) => `${e.ref} [${e.role}] "${e.name}" (${e.cx},${e.cy})`);
+        const apps = (procRes.processes || [])
+          .filter((p) => /\.app\/|Finder|Dock|WindowServer|SystemUIServer|Safari|Terminal|TextEdit|oge-native/i.test(`${p.name || ""} ${p.path || ""}`))
+          .slice(0, 25);
+        return {
+          ok: true,
+          phone: clean,
+          method: "ocr+processes",
+          limitation: "native_ax_unavailable_on_retail_macos",
+          count: elements.length,
+          elements,
+          apps,
+          snapshot: snapLines.join("\n"),
+          transport: "hub-mcp+ocr",
+        };
       }
       const args = ["--phone", clean, "snapshot", ...(compact ? ["--compact"] : [])];
       const { stdout } = await run(args, { timeoutMs: 25_000 });
-      return { ok: true, phone: clean, snapshot: stdout.trim(), transport: "cli" };
+      return { ok: true, phone: clean, method: "ax-tree", snapshot: stdout.trim(), transport: "cli" };
     },
 
-    async screenshot(phone, { format = "png", waitFreshMs = 0 } = {}) {
+    async screenshot(phone, { format = "png", waitFreshMs = 0, settle = false } = {}) {
       const clean = validatePhoneName(phone);
       const fmt = format === "jpeg" ? "jpeg" : "png";
-      if (httpClient) {
+      if (hasMcp()) {
         try {
           const wms = Number(waitFreshMs) > 0 ? Math.min(5000, Math.trunc(Number(waitFreshMs))) : 0;
-          const r = await mcpCall("screenshot", { phone: clean, format: fmt, ...(wms > 0 ? { fresh: wms } : {}) }, { timeoutMs: 15_000 });
+          const r = await mcpCall("screenshot", {
+            phone: clean,
+            format: fmt,
+            settle: Boolean(settle),
+            ...(wms > 0 ? { fresh: wms } : {}),
+          }, { timeoutMs: 15_000 });
           const img = (r?.content || []).find((c) => c.type === "image" && c.data);
           if (img) {
             const buf = Buffer.from(img.data, "base64");
@@ -293,66 +466,323 @@ export function createX86SimDriver({
       const clean = validatePhoneName(phone);
       const t = String(target || "").trim();
       if (!t || t.length > 160) throw new Error("invalid tap target");
-      if (httpClient) {
+      if (hasMcp()) {
         try {
           const r = await mcpCall("tap", { phone: clean, target: t, after }, { timeoutMs: 15_000 });
           if (r && !r.isError) return { ok: true, phone: clean, target: t, output: extractText(r).trim(), transport: "hub-mcp" };
+          if (r?.isError) return { ok: false, phone: clean, target: t, error: extractText(r).trim(), transport: "hub-mcp" };
         } catch {}
       }
       const { stdout } = await run(["--phone", clean, "tap", t]);
       return { ok: true, phone: clean, target: t, output: stdout.trim(), transport: "cli" };
     },
 
-    async pointer(phone, { x, y, action = "click", button = "left" } = {}) {
+    async swipe(phone, { direction = "", x1, y1, x2, y2, after = "none" } = {}) {
       const clean = validatePhoneName(phone);
-      if (!["click", "move", "right-click", "double-click"].includes(action)) throw new Error(`invalid pointer action: ${action}`);
-      const nx = Math.round(Number(x)), ny = Math.round(Number(y));
-      if (!Number.isFinite(nx) || !Number.isFinite(ny)) throw new Error("invalid pointer coordinates");
-      if (httpClient) {
-        try {
-          const mcpAct = (action === "right-click" || action === "double-click") ? "click" : action;
-          const btn = action === "right-click" ? "right" : button;
-          const r = await mcpCall("sim_pointer", { phone: clean, action: mcpAct, x: nx, y: ny, button: btn }, { timeoutMs: 10_000 });
-          if (action === "double-click" && r && !r.isError) {
-            await mcpCall("sim_pointer", { phone: clean, action: "click", x: nx, y: ny, button: btn }, { timeoutMs: 10_000 });
-          }
-          if (r && !r.isError) return { ok: true, phone: clean, action, x: nx, y: ny, output: extractText(r).trim(), transport: "hub-mcp" };
-        } catch {}
+      const args = { phone: clean, after };
+      if (direction) {
+        args.direction = String(direction).toLowerCase();
+      } else if ([x1, y1, x2, y2].every((v) => Number.isFinite(Number(v)))) {
+        args.x1 = Math.round(Number(x1));
+        args.y1 = Math.round(Number(y1));
+        args.x2 = Math.round(Number(x2));
+        args.y2 = Math.round(Number(y2));
+      } else {
+        args.direction = "up";
       }
-      const { stdout } = await run(["--phone", clean, "pointer", action, String(nx), String(ny)]);
-      return { ok: true, phone: clean, action, x: nx, y: ny, output: stdout.trim(), transport: "cli" };
+      if (hasMcp()) {
+        const r = await mcpCall("swipe", args, { timeoutMs: 15_000 });
+        if (r && !r.isError) return { ok: true, phone: clean, ...args, output: extractText(r).trim(), transport: "hub-mcp" };
+        if (r?.isError) return { ok: false, phone: clean, error: extractText(r).trim(), transport: "hub-mcp" };
+      }
+      const cliArgs = args.direction
+        ? ["--phone", clean, "swipe", args.direction]
+        : ["--phone", clean, "swipe", String(args.x1), String(args.y1), String(args.x2), String(args.y2)];
+      const { stdout } = await run(cliArgs);
+      return { ok: true, phone: clean, output: stdout.trim(), transport: "cli" };
+    },
+
+    async scroll(phone, { direction = "down", amount = 3, x, y, width = defaultWidth, height = defaultHeight, after = "none" } = {}) {
+      const clean = validatePhoneName(phone);
+      const dir = String(direction || "down").toLowerCase();
+      const amt = Math.max(1, Math.min(20, Math.trunc(Number(amount) || 3)));
+      if (hasMcp()) {
+        const args = {
+          phone: clean,
+          direction: dir,
+          amount: amt,
+          ...(Number.isFinite(Number(x)) ? { x: Math.round(Number(x)) } : {}),
+          ...(Number.isFinite(Number(y)) ? { y: Math.round(Number(y)) } : {}),
+          after,
+        };
+        const r = await mcpCall("scroll", args, { timeoutMs: 15_000 });
+        if (r && !r.isError) return { ok: true, phone: clean, direction: dir, amount: amt, output: extractText(r).trim(), transport: "hub-mcp" };
+        // Fallback for macOS / pointer scroll (positive dy scrolls down the page)
+        if (Number.isFinite(Number(x)) && Number.isFinite(Number(y))) {
+          await mcpCall("sim_pointer", { phone: clean, action: "at", x: normCoord(x, width), y: normCoord(y, height) }, { timeoutMs: 10_000 });
+        }
+        const dy = dir === "down" ? amt * 3 : dir === "up" ? -amt * 3 : 0;
+        const dx = dir === "right" ? amt * 3 : dir === "left" ? -amt * 3 : 0;
+        const pr = await mcpCall("sim_pointer", { phone: clean, action: "scroll", dx, dy }, { timeoutMs: 10_000 });
+        if (pr && !pr.isError) return { ok: true, phone: clean, direction: dir, amount: amt, method: "sim_pointer-scroll", output: extractText(pr).trim(), transport: "hub-mcp" };
+        return { ok: false, phone: clean, error: extractText(r || pr).trim(), transport: "hub-mcp" };
+      }
+      const { stdout } = await run(["--phone", clean, "scroll", dir]);
+      return { ok: true, phone: clean, direction: dir, output: stdout.trim(), transport: "cli" };
+    },
+
+    async pointer(phone, { x, y, x2, y2, width = defaultWidth, height = defaultHeight, action = "click", button = "left", dx = 0, dy = 0, steps = 6 } = {}) {
+      const clean = validatePhoneName(phone);
+      const normAct = String(action || "click").replace(/_/g, "-");
+      if (!["click", "move", "at", "down", "up", "right-click", "double-click", "drag", "scroll"].includes(normAct)) {
+        throw new Error(`invalid pointer action: ${action}`);
+      }
+      if (hasMcp()) {
+        if (normAct === "move" && !Number.isFinite(Number(x))) {
+          const r = await mcpCall("sim_pointer", { phone: clean, action: "move", dx: Number(dx) || 0, dy: Number(dy) || 0 }, { timeoutMs: 10_000 });
+          return { ok: !r?.isError, phone: clean, action: "move", dx, dy, output: extractText(r).trim(), transport: "hub-mcp" };
+        }
+        const nx = normCoord(x, width);
+        const ny = normCoord(y, height);
+        if (normAct === "at" || normAct === "move") {
+          const r = await mcpCall("sim_pointer", { phone: clean, action: "at", x: nx, y: ny }, { timeoutMs: 10_000 });
+          return { ok: !r?.isError, phone: clean, action: "at", x: nx, y: ny, output: extractText(r).trim(), transport: "hub-mcp" };
+        }
+        if (normAct === "drag") {
+          const ex = normCoord(x2, width);
+          const ey = normCoord(y2, height);
+          const n = Math.max(2, Math.min(20, Math.trunc(Number(steps) || 6)));
+          await mcpCall("sim_pointer", { phone: clean, action: "at", x: nx, y: ny }, { timeoutMs: 10_000 });
+          await mcpCall("sim_pointer", { phone: clean, action: "down", button }, { timeoutMs: 10_000 });
+          for (let i = 1; i <= n; i++) {
+            await mcpCall("sim_pointer", { phone: clean, action: "at", x: nx + ((ex - nx) * i) / n, y: ny + ((ey - ny) * i) / n }, { timeoutMs: 10_000 });
+          }
+          const up = await mcpCall("sim_pointer", { phone: clean, action: "up", button }, { timeoutMs: 10_000 });
+          return { ok: !up?.isError, phone: clean, action: "drag", x: nx, y: ny, x2: ex, y2: ey, transport: "hub-mcp" };
+        }
+        if (normAct === "scroll") {
+          await mcpCall("sim_pointer", { phone: clean, action: "at", x: nx, y: ny }, { timeoutMs: 10_000 });
+          const r = await mcpCall("sim_pointer", { phone: clean, action: "scroll", dx: Number(dx) || 0, dy: Number(dy) || 3 }, { timeoutMs: 10_000 });
+          return { ok: !r?.isError, phone: clean, action: "scroll", x: nx, y: ny, dx, dy, output: extractText(r).trim(), transport: "hub-mcp" };
+        }
+        // Position cursor at normalized (0..1) screen point first, then issue button click/down/up!
+        await mcpCall("sim_pointer", { phone: clean, action: "at", x: nx, y: ny }, { timeoutMs: 10_000 });
+        const mcpAct = (normAct === "right-click" || normAct === "double-click") ? "click" : normAct;
+        const btn = normAct === "right-click" ? "right" : button;
+        const r = await mcpCall("sim_pointer", { phone: clean, action: mcpAct, button: btn }, { timeoutMs: 10_000 });
+        if (normAct === "double-click" && r && !r.isError) {
+          await mcpCall("sim_pointer", { phone: clean, action: "click", button: btn }, { timeoutMs: 10_000 });
+        }
+        if (r && !r.isError) return { ok: true, phone: clean, action: normAct, x: nx, y: ny, output: extractText(r).trim(), transport: "hub-mcp" };
+        return { ok: false, phone: clean, action: normAct, error: extractText(r).trim(), transport: "hub-mcp" };
+      }
+      const { stdout } = await run(["--phone", clean, "pointer", normAct, String(Math.round(Number(x))), String(Math.round(Number(y)))]);
+      return { ok: true, phone: clean, action: normAct, x: Number(x), y: Number(y), output: stdout.trim(), transport: "cli" };
     },
 
     async type(phone, text) {
       const clean = validatePhoneName(phone);
-      if (httpClient) {
+      const str = String(text ?? "");
+      let retailErr = "";
+      if (hasMcp()) {
         try {
-          const r = await mcpCall("type", { phone: clean, text: String(text ?? "") }, { timeoutMs: 10_000 });
-          if (r && !r.isError) return { ok: true, phone: clean, output: extractText(r).trim(), transport: "hub-mcp" };
+          const r = await mcpCall("type", { phone: clean, text: str }, { timeoutMs: 10_000 });
+          if (r && !r.isError) return { ok: true, phone: clean, method: "native-type", output: extractText(r).trim(), transport: "hub-mcp" };
+          if (r?.isError) {
+            const errTxt = extractText(r).trim();
+            if (RETAIL_UNSUPPORTED_RE.test(errTxt)) retailErr = errTxt;
+            else return { ok: false, phone: clean, error: errTxt, transport: "hub-mcp" };
+          }
         } catch {}
       }
-      const { stdout } = await run(["--phone", clean, "type", String(text ?? "")]);
+      if (retailErr) {
+        // Honest HID key synthesis fallback for retail macOS (x86Sim `key` accepts any single US ASCII char + space/return/tab).
+        let typed = 0;
+        let skippedNonAscii = 0;
+        for (const ch of str) {
+          if (ch === "\r") continue;
+          if (ch === " ") { await sendKeyAction(clean, "space", "press"); typed++; }
+          else if (ch === "\n") { await sendKeyAction(clean, "return", "press"); typed++; }
+          else if (ch === "\t") { await sendKeyAction(clean, "tab", "press"); typed++; }
+          else if (ch.charCodeAt(0) >= 33 && ch.charCodeAt(0) <= 126) {
+            await sendKeyAction(clean, ch, "press");
+            typed++;
+          } else {
+            skippedNonAscii++;
+          }
+        }
+        return {
+          ok: true,
+          phone: clean,
+          method: "hid-key-synth",
+          typed_chars: typed,
+          skipped_non_ascii: skippedNonAscii,
+          ...(skippedNonAscii > 0 ? { limitation: "hid_key_synth_ascii_only_on_retail_macos" } : {}),
+          transport: "hub-mcp",
+        };
+      }
+      const { stdout } = await run(["--phone", clean, "type", str]);
       return { ok: true, phone: clean, output: stdout.trim(), transport: "cli" };
     },
 
-    async key(phone, key) {
+    async key(phone, key, { action = "press", after = "none" } = {}) {
+      return await sendKeyAction(validatePhoneName(phone), key, action, { after });
+    },
+
+    async hotkey(phone, keys, { after = "none" } = {}) {
       const clean = validatePhoneName(phone);
-      const k = String(key || "").trim();
-      if (!SAFE_TOKEN_RE.test(k)) throw new Error(`invalid key: ${key}`);
-      if (httpClient) {
-        try {
-          const r = await mcpCall("key", { phone: clean, key: k }, { timeoutMs: 10_000 });
-          if (r && !r.isError) return { ok: true, phone: clean, key: k, output: extractText(r).trim(), transport: "hub-mcp" };
-        } catch {}
+      const combo = Array.isArray(keys)
+        ? keys.map((k) => mapX86SimKey(k)).filter(Boolean).join("+")
+        : mapX86SimKey(String(keys || "").trim().replace(/\s+/g, "+"));
+      if (!combo) throw new Error("hotkey requires non-empty keys");
+      // x86Sim Hub `key` natively supports modifier combinations like "cmd+space", "cmd+a", "shift+tab".
+      const res = await sendKeyAction(clean, combo, "press", { after });
+      return { ...res, keys: combo.split("+"), combo };
+    },
+
+    async launch(phone, { bundleId = "", url = "", args = [], after = "none" } = {}) {
+      const clean = validatePhoneName(phone);
+      if (hasMcp()) {
+        if (url) {
+          const r = await mcpCall("open_url", { phone: clean, url: String(url), after }, { timeoutMs: 15_000 });
+          return { ok: !r?.isError, phone: clean, url: String(url), output: extractText(r).trim(), transport: "hub-mcp" };
+        }
+        if (!bundleId) throw new Error("launch requires bundleId or url");
+        const r = await mcpCall("app_launch", {
+          phone: clean,
+          bundle_id: String(bundleId),
+          ...(Array.isArray(args) && args.length ? { args } : {}),
+          after,
+        }, { timeoutMs: 15_000 });
+        return { ok: !r?.isError, phone: clean, bundle_id: String(bundleId), output: extractText(r).trim(), transport: "hub-mcp" };
       }
-      const { stdout } = await run(["--phone", clean, "key", k]);
-      return { ok: true, phone: clean, key: k, output: stdout.trim(), transport: "cli" };
+      if (url) {
+        const { stdout } = await run(["--phone", clean, "open-url", String(url)]);
+        return { ok: true, phone: clean, url: String(url), output: stdout.trim(), transport: "cli" };
+      }
+      const { stdout } = await run(["--phone", clean, "app", "launch", String(bundleId)]);
+      return { ok: true, phone: clean, bundle_id: String(bundleId), output: stdout.trim(), transport: "cli" };
+    },
+
+    async button(phone, name, { ms } = {}) {
+      const clean = validatePhoneName(phone);
+      const btn = String(name || "home").trim().toLowerCase();
+      if (!SAFE_KEY_RE.test(btn)) throw new Error(`invalid button: ${name}`);
+      if (hasMcp()) {
+        const r = await mcpCall("sim_button", { phone: clean, name: btn, ...(ms ? { ms: Math.trunc(Number(ms)) } : {}) }, { timeoutMs: 10_000 });
+        return { ok: !r?.isError, phone: clean, button: btn, output: extractText(r).trim(), transport: "hub-mcp" };
+      }
+      const { stdout } = await run(["--phone", clean, "button", btn]);
+      return { ok: true, phone: clean, button: btn, output: stdout.trim(), transport: "cli" };
+    },
+
+    async clipboard(phone, { action = "get", text = "" } = {}) {
+      const clean = validatePhoneName(phone);
+      const act = action === "set" ? "set" : "get";
+      if (hasMcp()) {
+        const r = await mcpCall("sim_pasteboard", { phone: clean, action: act, ...(act === "set" ? { text: String(text ?? "") } : {}) }, { timeoutMs: 10_000 });
+        const out = extractText(r).trim();
+        if (r?.isError) return { ok: false, phone: clean, action: act, error: out, transport: "hub-mcp" };
+        const parsed = tryJson(out);
+        const resolved = act === "get" ? (parsed && typeof parsed.text === "string" ? parsed.text : out) : String(text ?? "");
+        return { ok: true, phone: clean, action: act, text: resolved, transport: "hub-mcp" };
+      }
+      throw new Error("clipboard requires x86Sim Hub MCP fast path");
+    },
+
+    async location(phone, { action = "set", lat, lon } = {}) {
+      const clean = validatePhoneName(phone);
+      if (hasMcp()) {
+        const r = await mcpCall("sim_location", {
+          phone: clean,
+          action: String(action || "set"),
+          ...(lat !== undefined ? { lat: Number(lat) } : {}),
+          ...(lon !== undefined ? { lon: Number(lon) } : {}),
+        }, { timeoutMs: 10_000 });
+        const out = extractText(r).trim();
+        return { ok: !r?.isError, phone: clean, action, lat, lon, output: out, transport: "hub-mcp" };
+      }
+      throw new Error("location requires x86Sim Hub MCP fast path");
+    },
+
+    async apps(phone) {
+      const clean = validatePhoneName(phone);
+      if (hasMcp()) {
+        const r = await mcpCall("app_list", { phone: clean }, { timeoutMs: 10_000 });
+        const out = extractText(r).trim();
+        if (r?.isError) return { ok: false, phone: clean, error: out, apps: [], transport: "hub-mcp" };
+        const parsed = tryJson(out);
+        const rawText = typeof parsed?.answer === "string" ? parsed.answer : out;
+        const apps = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((line) => {
+          const m = /^(\S+)\s+(\S+)\s+(.*)$/.exec(line);
+          return m ? { bundle_id: m[1], kind: m[2], name: m[3].trim() } : { bundle_id: line };
+        });
+        return { ok: true, phone: clean, count: apps.length, apps, transport: "hub-mcp" };
+      }
+      const { stdout } = await run(["--phone", clean, "app", "list"]);
+      const apps = stdout.trim().split(/\r?\n/).filter(Boolean).map((l) => ({ bundle_id: l.trim() }));
+      return { ok: true, phone: clean, count: apps.length, apps, transport: "cli" };
+    },
+
+    async processes(phone) {
+      const clean = validatePhoneName(phone);
+      if (hasMcp()) {
+        const r = await mcpCall("sim_processes", { phone: clean }, { timeoutMs: 10_000 });
+        const out = extractText(r).trim();
+        if (r?.isError) return { ok: false, phone: clean, error: out, processes: [], transport: "hub-mcp" };
+        const parsed = tryJson(out);
+        if (Array.isArray(parsed?.processes)) {
+          return { ok: true, phone: clean, count: parsed.processes.length, processes: parsed.processes, transport: "hub-mcp" };
+        }
+        const lines = out.split(/\r?\n/).filter((l) => l.trim());
+        const processes = lines.slice(1).map((line) => {
+          const m = /^\s*(\d+)\s+(\S+)(?:\s+(.*))?$/.exec(line);
+          return m ? { pid: Number(m[1]), name: m[2], raw: line.trim() } : { raw: line.trim() };
+        });
+        return { ok: true, phone: clean, count: processes.length, processes, transport: "hub-mcp" };
+      }
+      throw new Error("processes requires x86Sim Hub MCP fast path");
+    },
+
+    async logs(phone, { bundleId = "com.apple.Preferences", lines = 50, filter = "" } = {}) {
+      const clean = validatePhoneName(phone);
+      if (hasMcp()) {
+        const r = await mcpCall("app_logs", {
+          phone: clean,
+          bundle_id: String(bundleId || "com.apple.Preferences"),
+          lines: Math.max(1, Math.min(200, Math.trunc(Number(lines) || 50))),
+          ...(filter ? { filter: String(filter) } : {}),
+        }, { timeoutMs: 10_000 });
+        const out = extractText(r).trim();
+        if (r?.isError) return { ok: false, phone: clean, bundle_id: bundleId, error: out, transport: "hub-mcp" };
+        const parsed = tryJson(out);
+        const body = typeof parsed?.answer === "string" ? parsed.answer : out;
+        const entries = body ? body.split(/\r?\n/).filter(Boolean) : [];
+        return { ok: true, phone: clean, bundle_id: bundleId, count: entries.length, entries, transport: "hub-mcp" };
+      }
+      throw new Error("logs requires x86Sim Hub MCP fast path");
+    },
+
+    async network(phone, { lines = 50, limit = 0, filter = "" } = {}) {
+      const clean = validatePhoneName(phone);
+      if (hasMcp()) {
+        const lim = Math.max(1, Math.min(200, Math.trunc(Number(limit || lines) || 50)));
+        const r = await mcpCall("net_log", {
+          phone: clean,
+          limit: lim,
+          ...(filter ? { filter: String(filter) } : {}),
+        }, { timeoutMs: 10_000 });
+        const out = extractText(r).trim();
+        if (r?.isError) return { ok: false, phone: clean, error: out, transport: "hub-mcp" };
+        return { ok: true, phone: clean, limit: lim, output: out, transport: "hub-mcp" };
+      }
+      throw new Error("network requires x86Sim Hub MCP fast path");
     },
 
     async batch(phone, steps, { after = "none" } = {}) {
       const clean = validatePhoneName(phone);
       if (!Array.isArray(steps) || !steps.length) throw new Error("batch requires non-empty steps array");
-      if (httpClient) {
+      if (hasMcp()) {
         const r = await mcpCall("batch", { phone: clean, steps, after }, { timeoutMs: 25_000 });
         if (r && !r.isError) return { ok: true, phone: clean, output: extractText(r).trim(), transport: "hub-mcp" };
       }
@@ -363,7 +793,7 @@ export function createX86SimDriver({
       if (!hubUrl) return { configured: false, reachable: false, status: 0 };
       try {
         const res = await fetchImpl(hubUrl, { method: "GET", signal: AbortSignal.timeout(3000) });
-        return { configured: true, url: hubUrl, reachable: res.ok || res.status === 401, status: res.status, fast_path: Boolean(httpClient) };
+        return { configured: true, url: hubUrl, reachable: res.ok || res.status === 401, status: res.status, fast_path: hasMcp() };
       } catch (err) {
         return { configured: true, url: hubUrl, reachable: false, status: 0, fast_path: false, error: String(err?.message || err) };
       }
@@ -373,4 +803,5 @@ export function createX86SimDriver({
       httpClient?.close();
     },
   };
+  return driver;
 }

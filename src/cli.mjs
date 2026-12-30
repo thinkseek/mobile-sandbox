@@ -104,13 +104,20 @@ async function main() {
         console.log(JSON.stringify(await fleet.execSlotAction(argv[2], { action: "snapshot" }), null, 2));
         return;
       }
+      if (sub === "action") {
+        const slot = argv[2];
+        const raw = flag("--json", "{}");
+        const body = JSON.parse(raw);
+        console.log(JSON.stringify(await fleet.execSlotAction(slot, body), null, 2));
+        return;
+      }
       if (sub === "exec") {
         const sep = argv.indexOf("--");
         const command = sep >= 0 ? argv.slice(sep + 1).join(" ") : argv.slice(3).join(" ");
         console.log(JSON.stringify(await fleet.execSlotAction(argv[2], { action: "exec", command }), null, 2));
         return;
       }
-      throw new Error("usage: mobile-sandbox vm <status [--json] [--fresh] | claim SLOT --by WHO [--purpose DESC] [--ttl MIN] [--force] | release SLOT [--by WHO] | screenshot SLOT [--format png|jpeg] [--width W] [--height H] [--out FILE] | snapshot SLOT | exec SLOT -- CMD>");
+      throw new Error("usage: mobile-sandbox vm <status [--json] [--fresh] | claim SLOT --by WHO [--purpose DESC] [--ttl MIN] [--force] | release SLOT [--by WHO] | screenshot SLOT [--format png|jpeg] [--width W] [--height H] [--out FILE] | snapshot SLOT | action SLOT --json JSON | exec SLOT -- CMD>");
     } finally {
       fleet.close();
     }

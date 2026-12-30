@@ -7769,7 +7769,7 @@ test("5-platform x86Sim driver: SSH quoting, device/pool/input commands, and Hub
   assert.equal((await drv.tap("macos-1", "Finder")).ok, true);
   assert.equal((await drv.pointer("macos-1", { x: 100, y: 200 })).x, 100);
   assert.equal((await drv.type("macos-1", "hello")).ok, true);
-  assert.equal((await drv.key("macos-1", "Return")).key, "Return");
+  assert.equal((await drv.key("macos-1", "Return")).key, "return");
   const hub = await drv.probeHub();
   assert.equal(hub.reachable, true);
   assert.equal(hub.status, 200);
@@ -8119,4 +8119,184 @@ test("100x perf drivers: PersistentQmpClient, PersistentVncClient RFB 3.8, Persi
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("5-platform unified action/signal matrix: x86Sim tools & retail macOS fallbacks, Win/Linux/Android dispatch, and expanded MCP allowlist", async () => {
+  const { createX86SimDriver, mapX86SimKey, parseTsvOcr } = await import("../src/driver_x86sim.mjs");
+  const { createVmFleetManager, VM_CONTROL_ACTIONS } = await import("../src/vm_fleet.mjs");
+  const { handleMcpRequest, MCP_TOOLS } = await import("../src/mcp_server.mjs");
+
+  // 1. Key alias mapping & TSV OCR parser
+  assert.equal(mapX86SimKey("command"), "cmd");
+  assert.equal(mapX86SimKey("ESC"), "escape");
+  assert.equal(mapX86SimKey("enter"), "return");
+  assert.equal(mapX86SimKey("command+shift+p"), "cmd+shift+p");
+  const sampleTsv = [
+    "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext",
+    "5\t1\t1\t1\t1\t1\t10\t4\t40\t16\t92\tFinder",
+    "5\t1\t1\t1\t1\t2\t60\t4\t30\t16\t10\tNoiseLowConf",
+    "5\t1\t1\t1\t1\t3\t100\t4\t44\t16\t88\tFile",
+  ].join("\n");
+  const ocrEls = parseTsvOcr(sampleTsv);
+  assert.equal(ocrEls.length, 2);
+  assert.equal(ocrEls[0].ref, "@o1");
+  assert.equal(ocrEls[0].name, "Finder");
+  assert.equal(ocrEls[0].cx, 30);
+  assert.equal(ocrEls[0].cy, 12);
+
+  // 2. x86Sim full MCP tool wiring + retail macOS OCR snapshot & HID key-synth fallbacks
+  const calls = [];
+  const xdrv = createX86SimDriver({
+    ocrImpl: async () => sampleTsv,
+    mcpCallOverride: async (tool, args) => {
+      calls.push({ tool, args });
+      if (tool === "snapshot" && args.phone === "macos-1") {
+        return { isError: true, content: [{ type: "text", text: "snapshot: not on a retail device yet" }] };
+      }
+      if (tool === "type" && args.phone === "macos-1") {
+        return { isError: true, content: [{ type: "text", text: "type: not on a retail device yet" }] };
+      }
+      if (tool === "screenshot") {
+        return { isError: false, content: [{ type: "image", data: TINY_PNG.toString("base64"), mimeType: "image/jpeg" }] };
+      }
+      if (tool === "sim_processes") {
+        return {
+          isError: false,
+          content: [{ type: "text", text: JSON.stringify({ phone: args.phone, processes: [{ pid: 101, name: "Finder", path: "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder" }, { pid: 202, name: "Dock", path: "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock" }] }) }],
+        };
+      }
+      if (tool === "sim_pasteboard" && args.action === "get") {
+        return { isError: false, content: [{ type: "text", text: JSON.stringify({ phone: args.phone, schema: 1, text: "ios-clip-hello" }) }] };
+      }
+      if (tool === "app_list") {
+        return { isError: false, content: [{ type: "text", text: JSON.stringify({ answer: "com.apple.Preferences System Settings\ncom.apple.mobilesafari System Safari\n" }) }] };
+      }
+      return { isError: false, content: [{ type: "text", text: "ok" }] };
+    },
+  });
+  try {
+    // Retail macOS snapshot falls back honestly to OCR + sim_processes
+    const macSnap = await xdrv.snapshot("macos-1");
+    assert.equal(macSnap.ok, true);
+    assert.equal(macSnap.method, "ocr+processes");
+    assert.equal(macSnap.limitation, "native_ax_unavailable_on_retail_macos");
+    assert.equal(macSnap.count, 2);
+    assert.equal(macSnap.apps.length, 2);
+
+    // Retail macOS type falls back to HID key synthesis and reports non-ASCII honestly
+    const macType = await xdrv.type("macos-1", "Hi-1中");
+    assert.equal(macType.ok, true);
+    assert.equal(macType.method, "hid-key-synth");
+    assert.equal(macType.typed_chars, 4);
+    assert.equal(macType.skipped_non_ascii, 1);
+
+    // Hotkey sends single native combo key string ("cmd+shift+p") and pointer normalizes pixel coords to 0..1 via `at` + `click`
+    const hkBefore = calls.length;
+    await xdrv.hotkey("macos-1", "command+shift+p");
+    assert.equal(calls[hkBefore].tool, "key");
+    assert.equal(calls[hkBefore].args.key, "cmd+shift+p");
+
+    const ptrBefore = calls.length;
+    await xdrv.pointer("macos-1", { x: 640, y: 400, width: 1280, height: 800, action: "click" });
+    assert.equal(calls[ptrBefore].tool, "sim_pointer");
+    assert.equal(calls[ptrBefore].args.action, "at");
+    assert.equal(calls[ptrBefore].args.x, 0.5);
+    assert.equal(calls[ptrBefore].args.y, 0.5);
+    assert.equal(calls[ptrBefore + 1].args.action, "click");
+
+    // iOS native tools: swipe, scroll, launch app/url, button, clipboard, location, logs, apps, network
+    await xdrv.swipe("ios-1", { direction: "up" });
+    await xdrv.scroll("ios-1", { direction: "down", amount: 4 });
+    await xdrv.launch("ios-1", { bundleId: "com.apple.Preferences" });
+    await xdrv.launch("ios-1", { url: "https://example.com" });
+    await xdrv.button("ios-1", "home");
+    const clip = await xdrv.clipboard("ios-1", { action: "get" });
+    assert.equal(clip.text, "ios-clip-hello");
+    await xdrv.location("ios-1", { lat: 39.9, lon: 116.4 });
+    await xdrv.logs("ios-1", { bundleId: "com.apple.Preferences", lines: 10 });
+    const apps = await xdrv.apps("ios-1");
+    assert.equal(apps.count, 2);
+    await xdrv.network("ios-1", { lines: 10 });
+
+    assert.ok(calls.some((c) => c.tool === "sim_button" && c.args.name === "home"));
+    assert.ok(calls.some((c) => c.tool === "sim_location" && c.args.action === "set" && c.args.lat === 39.9));
+    assert.ok(calls.some((c) => c.tool === "app_launch" && c.args.bundle_id === "com.apple.Preferences"));
+    assert.ok(calls.some((c) => c.tool === "open_url" && c.args.url === "https://example.com"));
+    assert.ok(calls.some((c) => c.tool === "net_log" && c.args.limit === 10));
+  } finally {
+    xdrv.close();
+  }
+
+  // 3. vm_fleet unified dispatch for Windows (direct HTTP agent), Linux (vm-linux-ui.py JSON), and Android
+  const winReqs = [];
+  const linCmds = [];
+  const fleet = createVmFleetManager({
+    useFastPools: false,
+    iosDriver: xdrv,
+    macosDriver: xdrv,
+    fetchImpl: async (url, init) => {
+      winReqs.push({ url: String(url), method: init?.method || "GET", body: init?.body ? JSON.parse(init.body) : null });
+      if (String(url).includes("/snapshot")) return new Response(JSON.stringify({ ok: true, session: 1, count: 3, elements: [{ ref: "@e1" }] }), { status: 200 });
+      if (String(url).includes("/clipboard")) return new Response(JSON.stringify({ ok: true, text: "win-clip" }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+    execFileImpl: async (bin, args) => {
+      if (bin === "ssh") {
+        const remote = args[args.length - 1];
+        linCmds.push(remote);
+        if (remote.includes("vm-linux-ui.py")) {
+          return { stdout: JSON.stringify({ ok: true, platform: "linux", count: 5, title: "Terminal" }), stderr: "" };
+        }
+        return { stdout: "ok\n", stderr: "" };
+      }
+      return { stdout: "topResumedActivity=ActivityRecord{1 u0 com.android.settings/.Settings}\n", stderr: "" };
+    },
+  });
+  try {
+    const winSnap = await fleet.execSlotAction("win11-21", { action: "snapshot", max: 20 });
+    assert.equal(winSnap.ok, true);
+    assert.equal(winSnap.session, 1);
+    assert.equal(winSnap.transport, "win-agent-http");
+    const winClip = await fleet.execSlotAction("win11-21", { action: "clipboard", subaction: "get" });
+    assert.equal(winClip.text, "win-clip");
+    await fleet.execSlotAction("win11-21", { action: "hotkey", keys: "ctrl+a" });
+    assert.ok(winReqs.some((r) => r.url.includes("127.0.0.1:17721/input") && r.body?.action === "hotkey"));
+
+    const linSnap = await fleet.execSlotAction("linux-11", { action: "snapshot", max: 30 });
+    assert.equal(linSnap.ok, true);
+    assert.equal(linSnap.count, 5);
+    await fleet.execSlotAction("linux-11", { action: "type", text: "你好" });
+    assert.ok(linCmds.some((c) => c.includes("vm-linux-ui.py") && c.includes("--text-b64")));
+
+    const andFg = await fleet.execSlotAction("android-a1", { action: "foreground" });
+    assert.equal(andFg.ok, true);
+    assert.equal(andFg.package, "com.android.settings");
+  } finally {
+    fleet.close();
+  }
+
+  // 4. Expanded MCP sandbox_vm_control allowlist + schema parity
+  const vmCtrlTool = MCP_TOOLS.find((t) => t.name === "sandbox_vm_control");
+  assert.ok(vmCtrlTool);
+  assert.deepEqual(vmCtrlTool.inputSchema.properties.action.enum, [...VM_CONTROL_ACTIONS]);
+  const mcpCalls = [];
+  for (const act of ["foreground", "snapshot", "clipboard", "launch", "hotkey", "logs", "processes", "swipe", "scroll"]) {
+    const resp = await handleMcpRequest({
+      jsonrpc: "2.0", id: act, method: "tools/call",
+      params: { name: "sandbox_vm_control", arguments: { slot: "win11-21", action: act } },
+    }, {
+      gatewayUrl: "http://127.0.0.1:8796",
+      fetchImpl: async (url, init) => {
+        mcpCalls.push({ url: String(url), body: JSON.parse(init.body) });
+        return new Response(JSON.stringify({ ok: true, action: act }), { status: 200 });
+      },
+    });
+    assert.equal(resp.result.isError, false, `MCP action ${act} should succeed`);
+  }
+  assert.equal(mcpCalls.length, 9);
+  const badMcp = await handleMcpRequest({
+    jsonrpc: "2.0", id: "bad", method: "tools/call",
+    params: { name: "sandbox_vm_control", arguments: { slot: "win11-21", action: "format_disk" } },
+  }, { gatewayUrl: "http://127.0.0.1:8796" });
+  assert.equal(badMcp.result.isError, true);
 });
