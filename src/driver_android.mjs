@@ -567,6 +567,13 @@ export async function setAnimationScales(scale = 0, { adbBin = findAdbBin(), ser
   return { ok: true, scale: s };
 }
 
+export async function suppressImmersiveConfirmation({ adbBin = findAdbBin(), serial = "", execAdb = runAdb, adbShell = null } = {}) {
+  const cmd = "settings put secure immersive_mode_confirmations confirmed";
+  if (adbShell) await adbShell.exec(cmd, { serial, timeoutMs: 5000 });
+  else await execAdb(["shell", cmd], { adbBin, serial, timeoutMs: 6000 });
+  return { ok: true, immersive_mode_confirmations: "confirmed" };
+}
+
 export async function getForegroundActivity({ adbBin = findAdbBin(), serial = "", execAdb = runAdb, adbShell = null } = {}) {
   const cmd = "dumpsys activity activities | grep -E 'topResumedActivity=|mResumedActivity:|ResumedActivity:' | head -n 4";
   const res = adbShell

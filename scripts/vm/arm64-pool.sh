@@ -35,8 +35,9 @@ INSTANCES_DIR="${INSTANCES_DIR:-$VM_TOOLS/instances}"
 TMP_DIR="${TMP_DIR:-$VM_TOOLS/.tmp}"
 PORT_BASE="${PORT_BASE:-22300}"
 VM_DISK_SIZE="${VM_DISK_SIZE:-40G}"
-VM_CPUS="${VM_CPUS:-8}"
-VM_MEMORY="${VM_MEMORY:-8G}"
+VM_CPUS="${VM_CPUS:-16}"
+VM_MEMORY="${VM_MEMORY:-16G}"
+TCG_TB_SIZE="${TCG_TB_SIZE:-1024}"
 STOP_TIMEOUT="${STOP_TIMEOUT:-60}"
 SSH_USER="${SSH_USER:-tiger}"
 
@@ -365,13 +366,14 @@ cmd_start() {
         -name "$name" \
         -M virt \
         -cpu max \
-        -accel tcg,thread=multi \
+        -accel tcg,thread=multi,tb-size="$TCG_TB_SIZE" \
         -smp "$VM_CPUS" \
         -m "$VM_MEMORY" \
+        -object iothread,id=iothread0 \
         -drive if=pflash,format=raw,unit=0,file="$AAVMF_CODE",readonly=on \
         -drive if=pflash,format=raw,unit=1,file="$dir/vars.fd" \
         -drive file="$dir/disk.qcow2",if=none,id=hd0,format=qcow2,cache=writeback,discard=unmap \
-        -device virtio-blk-pci,drive=hd0,bootindex=1 \
+        -device virtio-blk-pci,drive=hd0,iothread=iothread0,bootindex=1 \
         -drive file="$dir/seed.iso",if=none,id=seed0,format=raw,readonly=on \
         -device virtio-blk-pci,drive=seed0,bootindex=2 \
         -netdev user,id=net0,hostfwd=tcp:127.0.0.1:${port}-:22 \
@@ -430,13 +432,14 @@ cmd_run() {
         -name "$name" \
         -M virt \
         -cpu max \
-        -accel tcg,thread=multi \
+        -accel tcg,thread=multi,tb-size="$TCG_TB_SIZE" \
         -smp "$VM_CPUS" \
         -m "$VM_MEMORY" \
+        -object iothread,id=iothread0 \
         -drive if=pflash,format=raw,unit=0,file="$AAVMF_CODE",readonly=on \
         -drive if=pflash,format=raw,unit=1,file="$dir/vars.fd" \
         -drive file="$dir/disk.qcow2",if=none,id=hd0,format=qcow2,cache=writeback,discard=unmap \
-        -device virtio-blk-pci,drive=hd0,bootindex=1 \
+        -device virtio-blk-pci,drive=hd0,iothread=iothread0,bootindex=1 \
         -drive file="$dir/seed.iso",if=none,id=seed0,format=raw,readonly=on \
         -device virtio-blk-pci,drive=seed0,bootindex=2 \
         -netdev user,id=net0,hostfwd=tcp:127.0.0.1:${port}-:22 \

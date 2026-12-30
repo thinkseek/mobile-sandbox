@@ -36,7 +36,7 @@ export const MCP_TOOLS = Object.freeze([
   { name: "mobile_logcat", description: "Read logcat, clear logcat, or scan for crashes and ANRs.", inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["read", "clear", "crashes"] }, lines: { type: "number" }, filter: { type: "string" }, priority: { type: "string" }, phone: { type: "string" } } } },
   { name: "mobile_env", description: "Gymnasium-style RL environment interface: reset, step, observe, trajectory, stats.", inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["reset", "step", "observe", "trajectory", "stats"] }, params: { type: "object" }, phone: { type: "string" } } } },
   { name: "sandbox_vm_fleet", description: "Inspect 5-platform VM fleet status/usage (Android, iOS, macOS, Windows, Linux) or claim/release a slot lease.", inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["status", "claim", "release"] }, slot: { type: "string" }, by: { type: "string" }, purpose: { type: "string" }, ttl_min: { type: "number" }, force: { type: "boolean" } } } },
-  { name: "sandbox_vm_control", description: "Capture a screenshot or execute an action on any 5-platform VM slot (Android, iOS, macOS, Windows, Linux).", inputSchema: { type: "object", required: ["slot", "action"], properties: { slot: { type: "string" }, action: { type: "string", enum: ["screenshot", "snapshot", "tap", "click", "type", "key", "exec"] }, target: { type: "string" }, x: { type: "number" }, y: { type: "number" }, text: { type: "string" }, key: { type: "string" }, command: { type: "string" }, button: { type: "string", enum: ["left", "right", "middle"] } } } },
+  { name: "sandbox_vm_control", description: "Capture screenshot (PNG/JPEG) or execute an action/batch on any 5-platform VM slot (Android, iOS, macOS, Windows, Linux).", inputSchema: { type: "object", required: ["slot", "action"], properties: { slot: { type: "string" }, action: { type: "string", enum: ["screenshot", "snapshot", "tap", "click", "type", "key", "exec", "batch"] }, target: { type: "string" }, x: { type: "number" }, y: { type: "number" }, width: { type: "number" }, height: { type: "number" }, format: { type: "string", enum: ["png", "jpeg"] }, fresh: { type: "boolean" }, after: { type: "string", enum: ["none", "diff", "full"] }, text: { type: "string" }, key: { type: "string" }, command: { type: "string" }, button: { type: "string", enum: ["left", "right", "middle"] }, steps: { type: "array", items: { type: "object" } } } } },
 ]);
 
 export async function handleMcpRequest(msg, {
@@ -112,7 +112,7 @@ export async function handleMcpRequest(msg, {
   const GESTURE_ACTIONS = new Set(["double_tap", "long_press", "drag", "pinch"]);
   const SNAPSHOT_ACTIONS = new Set(["list", "save", "load", "delete"]);
   const APP_POST_ACTIONS = new Set(["launch", "force_stop", "clear_data", "uninstall", "grant_permissions", "revoke_permissions", "intent"]);
-  const VM_CONTROL_ACTIONS = new Set(["screenshot", "snapshot", "tap", "click", "type", "key", "exec"]);
+  const VM_CONTROL_ACTIONS = new Set(["screenshot", "snapshot", "tap", "click", "type", "key", "exec", "batch"]);
   const VM_SLOT_RE = /^[a-z0-9][a-z0-9_-]{1,40}$/;
   const invalidAction = (action) => textOut({ ok: false, error: "invalid_action", tool: name, action: action ?? "" }, true);
 
@@ -202,10 +202,16 @@ export async function handleMcpRequest(msg, {
       if (!VM_SLOT_RE.test(slot)) return textOut({ ok: false, error: "invalid_slot", slot }, true);
       if (!VM_CONTROL_ACTIONS.has(args.action)) return invalidAction(args.action);
       if (args.action === "screenshot") {
-        const fRes = await fetchImpl(`${base}/vms/frame.png?slot=${encodeURIComponent(slot)}`, { headers: headers(), redirect: "error" });
+        const q = new URLSearchParams({ slot });
+        if (args.format === "jpeg") q.set("format", "jpeg");
+        if (args.width) q.set("width", String(Number(args.width)));
+        if (args.height) q.set("height", String(Number(args.height)));
+        if (args.fresh) q.set("fresh", "1");
+        const fRes = await fetchImpl(`${base}/vms/frame.png?${q.toString()}`, { headers: headers(), redirect: "error" });
         if (!fRes.ok) return textOut({ ok: false, error: `HTTP ${fRes.status}` }, true);
         const b64 = Buffer.from(await fRes.arrayBuffer()).toString("base64");
-        return { jsonrpc: "2.0", id, result: { isError: false, content: [{ type: "image", data: b64, mimeType: "image/png" }] } };
+        const mimeType = args.format === "jpeg" ? "image/jpeg" : "image/png";
+        return { jsonrpc: "2.0", id, result: { isError: false, content: [{ type: "image", data: b64, mimeType }] } };
       }
       return request("/vms/action", { method: "POST", headers: headers(true), body: JSON.stringify({ ...args, slot }) });
     }

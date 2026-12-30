@@ -44,91 +44,109 @@ const flag = (name, fallback = "") => {
 async function main() {
   if (cmd === "doctor") {
     const fleet = createVmFleetManager();
-    const [android, ios, macos, desktop] = await Promise.all([
-      probeAndroidHost(),
-      probeIosHost(),
-      fleet.macosDriver.probeHub(),
-      probeDesktopHost(),
-    ]);
-    console.log(JSON.stringify({ ok: true, platforms: VM_PLATFORMS, android, ios, macos, desktop }, null, 2));
+    try {
+      const [android, ios, macos, desktop] = await Promise.all([
+        probeAndroidHost(),
+        probeIosHost(),
+        fleet.macosDriver.probeHub(),
+        probeDesktopHost(),
+      ]);
+      console.log(JSON.stringify({ ok: true, platforms: VM_PLATFORMS, android, ios, macos, desktop }, null, 2));
+    } finally {
+      fleet.close();
+    }
     return;
   }
   if (cmd === "vm") {
     const fleet = createVmFleetManager();
-    const sub = argv[1] || "status";
-    if (sub === "status" || sub === "--json") {
-      const report = await fleet.getFleetStatus();
-      console.log((sub === "--json" || argv.includes("--json")) ? JSON.stringify(report, null, 2) : formatFleetTable(report));
-      return;
-    }
-    if (sub === "claim") {
-      const r = fleet.claimSlot(argv[2], {
-        by: flag("--by"),
-        purpose: flag("--purpose", "testing"),
-        ttlMin: Number(flag("--ttl", "120")),
-        force: argv.includes("--force"),
-      });
-      console.log(JSON.stringify(r, null, 2));
-      if (!r.ok) process.exit(1);
-      return;
-    }
-    if (sub === "release") {
-      const r = fleet.releaseSlot(argv[2], { by: flag("--by") });
-      console.log(JSON.stringify(r, null, 2));
-      if (!r.ok) process.exit(1);
-      return;
-    }
-    if (sub === "screenshot") {
-      const slot = argv[2];
-      const png = await fleet.captureSlotScreenshot(slot);
-      const out = flag("--out");
-      if (out) {
-        fs.writeFileSync(out, png);
-        console.log(JSON.stringify({ ok: true, slot, out, bytes: png.length }, null, 2));
-      } else {
-        console.log(JSON.stringify({ ok: true, slot, bytes: png.length, png_base64: png.toString("base64") }));
+    try {
+      const sub = argv[1] || "status";
+      if (sub === "status" || sub === "--json") {
+        const report = await fleet.getFleetStatus({ fresh: argv.includes("--fresh") });
+        console.log((sub === "--json" || argv.includes("--json")) ? JSON.stringify(report, null, 2) : formatFleetTable(report));
+        return;
       }
-      return;
+      if (sub === "claim") {
+        const r = fleet.claimSlot(argv[2], {
+          by: flag("--by"),
+          purpose: flag("--purpose", "testing"),
+          ttlMin: Number(flag("--ttl", "120")),
+          force: argv.includes("--force"),
+        });
+        console.log(JSON.stringify(r, null, 2));
+        if (!r.ok) process.exit(1);
+        return;
+      }
+      if (sub === "release") {
+        const r = fleet.releaseSlot(argv[2], { by: flag("--by") });
+        console.log(JSON.stringify(r, null, 2));
+        if (!r.ok) process.exit(1);
+        return;
+      }
+      if (sub === "screenshot") {
+        const slot = argv[2];
+        const frame = await fleet.captureSlotFrame(slot, {
+          format: flag("--format", "png"),
+          width: Number(flag("--width", "0")),
+          height: Number(flag("--height", "0")),
+          fresh: argv.includes("--fresh"),
+        });
+        const out = flag("--out");
+        if (out) {
+          fs.writeFileSync(out, frame.buffer);
+          console.log(JSON.stringify({ ok: true, slot, out, format: frame.format, bytes: frame.buffer.length, transport: frame.transport }, null, 2));
+        } else {
+          console.log(JSON.stringify({ ok: true, slot, format: frame.format, bytes: frame.buffer.length, transport: frame.transport, data_base64: frame.buffer.toString("base64") }));
+        }
+        return;
+      }
+      if (sub === "snapshot") {
+        console.log(JSON.stringify(await fleet.execSlotAction(argv[2], { action: "snapshot" }), null, 2));
+        return;
+      }
+      if (sub === "exec") {
+        const sep = argv.indexOf("--");
+        const command = sep >= 0 ? argv.slice(sep + 1).join(" ") : argv.slice(3).join(" ");
+        console.log(JSON.stringify(await fleet.execSlotAction(argv[2], { action: "exec", command }), null, 2));
+        return;
+      }
+      throw new Error("usage: mobile-sandbox vm <status [--json] [--fresh] | claim SLOT --by WHO [--purpose DESC] [--ttl MIN] [--force] | release SLOT [--by WHO] | screenshot SLOT [--format png|jpeg] [--width W] [--height H] [--out FILE] | snapshot SLOT | exec SLOT -- CMD>");
+    } finally {
+      fleet.close();
     }
-    if (sub === "snapshot") {
-      console.log(JSON.stringify(await fleet.execSlotAction(argv[2], { action: "snapshot" }), null, 2));
-      return;
-    }
-    if (sub === "exec") {
-      const sep = argv.indexOf("--");
-      const command = sep >= 0 ? argv.slice(sep + 1).join(" ") : argv.slice(3).join(" ");
-      console.log(JSON.stringify(await fleet.execSlotAction(argv[2], { action: "exec", command }), null, 2));
-      return;
-    }
-    throw new Error("usage: mobile-sandbox vm <status [--json] | claim SLOT --by WHO [--purpose DESC] [--ttl MIN] [--force] | release SLOT [--by WHO] | screenshot SLOT [--out FILE] | snapshot SLOT | exec SLOT -- CMD>");
   }
   if (cmd === "ios" || cmd === "macos") {
     const fleet = createVmFleetManager();
-    const drv = cmd === "ios" ? fleet.iosDriver : fleet.macosDriver;
-    const sub = argv[1] || "devices";
-    if (sub === "devices" || sub === "list") { console.log(JSON.stringify(await drv.listDevices(), null, 2)); return; }
-    if (sub === "hub") { console.log(JSON.stringify(await drv.probeHub(), null, 2)); return; }
-    if (sub === "pool-status") { console.log(JSON.stringify(await drv.poolStatus(flag("--pool", "ios")), null, 2)); return; }
-    if (sub === "pool-take") { console.log(JSON.stringify(await drv.poolTake(flag("--pool", "ios"), { ttlSec: Number(flag("--ttl", "600")) }), null, 2)); return; }
-    if (sub === "pool-release") { console.log(JSON.stringify(await drv.poolRelease(argv[2]), null, 2)); return; }
-    if (sub === "snapshot") { console.log(JSON.stringify(await drv.snapshot(argv[2]), null, 2)); return; }
-    if (sub === "screenshot") {
-      const png = await drv.screenshot(argv[2]);
-      const out = flag("--out", argv[3] || "");
-      if (out) { fs.writeFileSync(out, png); console.log(JSON.stringify({ ok: true, phone: argv[2], out, bytes: png.length }, null, 2)); }
-      else console.log(JSON.stringify({ ok: true, phone: argv[2], bytes: png.length, png_base64: png.toString("base64") }));
-      return;
+    try {
+      const drv = cmd === "ios" ? fleet.iosDriver : fleet.macosDriver;
+      const sub = argv[1] || "devices";
+      if (sub === "devices" || sub === "list") { console.log(JSON.stringify(await drv.listDevices(), null, 2)); return; }
+      if (sub === "hub") { console.log(JSON.stringify(await drv.probeHub(), null, 2)); return; }
+      if (sub === "pool-status") { console.log(JSON.stringify(await drv.poolStatus(flag("--pool", "ios")), null, 2)); return; }
+      if (sub === "pool-take") { console.log(JSON.stringify(await drv.poolTake(flag("--pool", "ios"), { ttlSec: Number(flag("--ttl", "600")) }), null, 2)); return; }
+      if (sub === "pool-release") { console.log(JSON.stringify(await drv.poolRelease(argv[2]), null, 2)); return; }
+      if (sub === "snapshot") { console.log(JSON.stringify(await drv.snapshot(argv[2]), null, 2)); return; }
+      if (sub === "screenshot") {
+        const format = flag("--format", "png");
+        const img = await drv.screenshot(argv[2], { format });
+        const out = flag("--out", "");
+        if (out) { fs.writeFileSync(out, img); console.log(JSON.stringify({ ok: true, phone: argv[2], format, out, bytes: img.length }, null, 2)); }
+        else console.log(JSON.stringify({ ok: true, phone: argv[2], format, bytes: img.length, data_base64: img.toString("base64") }));
+        return;
+      }
+      if (sub === "tap") { console.log(JSON.stringify(await drv.tap(argv[2], argv.slice(3).join(" ")), null, 2)); return; }
+      if (sub === "click") { console.log(JSON.stringify(await drv.pointer(argv[2], { x: Number(argv[3]), y: Number(argv[4]), action: "click" }), null, 2)); return; }
+      if (sub === "type") { console.log(JSON.stringify(await drv.type(argv[2], argv.slice(3).join(" ")), null, 2)); return; }
+      if (sub === "key") { console.log(JSON.stringify(await drv.key(argv[2], argv[3]), null, 2)); return; }
+      throw new Error(`usage: mobile-sandbox ${cmd} <devices | hub | pool-status | pool-take | pool-release PHONE | snapshot PHONE | screenshot PHONE [--format png|jpeg] [--out FILE] | tap PHONE TARGET | click PHONE X Y | type PHONE TEXT | key PHONE KEY>`);
+    } finally {
+      fleet.close();
     }
-    if (sub === "tap") { console.log(JSON.stringify(await drv.tap(argv[2], argv.slice(3).join(" ")), null, 2)); return; }
-    if (sub === "click") { console.log(JSON.stringify(await drv.pointer(argv[2], { x: Number(argv[3]), y: Number(argv[4]), action: "click" }), null, 2)); return; }
-    if (sub === "type") { console.log(JSON.stringify(await drv.type(argv[2], argv.slice(3).join(" ")), null, 2)); return; }
-    if (sub === "key") { console.log(JSON.stringify(await drv.key(argv[2], argv[3]), null, 2)); return; }
-    throw new Error(`usage: mobile-sandbox ${cmd} <devices | hub | pool-status | pool-take | pool-release PHONE | snapshot PHONE | screenshot PHONE [--out FILE] | tap PHONE TARGET | click PHONE X Y | type PHONE TEXT | key PHONE KEY>`);
   }
   if (cmd === "serve") {
     const host = flag("--host", process.env.MOBILE_SANDBOX_HOST || "127.0.0.1");
     const port = Number(flag("--port", process.env.MOBILE_SANDBOX_PORT || "8796"));
-    const gw = createSandboxGateway({ host, port });
+    const gw = createSandboxGateway({ host, port, vmFleetBackgroundRefreshMs: 2500 });
     await new Promise((r) => gw.server.listen(port, host, r));
     console.log(`mobile-sandbox gateway listening on http://${host}:${port}`);
     for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { gw.close().then(() => process.exit(0)); });
