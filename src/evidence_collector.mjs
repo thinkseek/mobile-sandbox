@@ -611,7 +611,7 @@ export async function captureAndroidEvidence({
 export function findChromiumBin() {
   for (const c of [
     process.env.MOBILE_SANDBOX_CHROMIUM_BIN,
-    "/home/tiger/.local/bin/chromium",
+    path.join(os.homedir(), ".local/bin/chromium"),
     "/usr/bin/chromium",
     "/usr/bin/google-chrome",
   ].filter(Boolean)) {

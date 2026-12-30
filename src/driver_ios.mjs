@@ -178,7 +178,7 @@ export async function probeIosHost({
     isMac ? which("simslim") : Promise.resolve(null),
     isMac ? which("lume") : Promise.resolve(null),
     isMac ? which("tart") : Promise.resolve(null),
-    which("swift").then((found) => found || (fs.existsSync("/data01/swift-toolchain/current/usr/bin/swift") ? "/data01/swift-toolchain/current/usr/bin/swift" : null)),
+    which("swift").then((found) => found || (process.env.MOBILE_SANDBOX_SWIFT_BIN && fs.existsSync(process.env.MOBILE_SANDBOX_SWIFT_BIN) ? process.env.MOBILE_SANDBOX_SWIFT_BIN : null)),
     !isMac ? which("x86sim") : Promise.resolve(null),
   ]);
   let x86simHubReachable = false;

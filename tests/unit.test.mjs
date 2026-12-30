@@ -9425,3 +9425,119 @@ test("Instantaneous CPU sampling avoids cumulative ps BUSY ghosts & guest agents
   assert.equal(parsed.elements[1].id, "com.apple.settings.general.about");
   assert.equal(parsed.elements[2].name, "Settings");
 });
+
+test("External readiness: multi-user token auth, allowedHosts guard, /ui Web Console, and `mobile-sandbox init`", async () => {
+  const { isAllowedHost, parseAllowedHosts, parseUserTokens, resolveRequestAuth, createSandboxGateway } = await import("../src/gateway.mjs");
+  const { renderUiConsoleHtml } = await import("../src/ui_console.mjs");
+  const { createVmFleetManager } = await import("../src/vm_fleet.mjs");
+  const { execFileSync } = await import("node:child_process");
+
+  // 1. Host allowlist strictly requires API auth for non-loopback hosts
+  const allowed = parseAllowedHosts("sandbox.team.internal:8796, 100.64.0.10");
+  assert.equal(isAllowedHost("127.0.0.1:8796", allowed, { hasAuth: false }), true);
+  assert.equal(isAllowedHost("sandbox.team.internal:8796", allowed, { hasAuth: false }), false);
+  assert.equal(isAllowedHost("sandbox.team.internal:8796", allowed, { hasAuth: true }), true);
+  assert.equal(isAllowedHost("100.64.0.10:8796", allowed, { hasAuth: true }), true);
+  assert.equal(isAllowedHost("evil.example.com", allowed, { hasAuth: true }), false);
+
+  // 2. Multi-user token parsing & role/identity resolution
+  const users = parseUserTokens({ alice: "tok-alice-secret", bob: "tok-bob-secret" });
+  assert.equal(resolveRequestAuth({ headers: { authorization: "Bearer tok-alice-secret" } }, { token: "tok-admin", userTokens: users }).user, "alice");
+  assert.equal(resolveRequestAuth({ headers: { authorization: "Bearer tok-admin" } }, { token: "tok-admin", userTokens: users }).role, "admin");
+  assert.equal(resolveRequestAuth({ headers: { authorization: "Bearer wrong" } }, { token: "tok-admin", userTokens: users }).ok, false);
+
+  // 3. Live gateway multi-user isolation: /ui open shell, /auth/whoami & /vms gated, alice cannot spoof bob or force-steal
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-ext-ready-"));
+  try {
+    const fleet = createVmFleetManager({
+      vmToolsDir: tmpDir,
+      leasesFile: path.join(tmpDir, "leases.json"),
+      execFileImpl: async () => ({ stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+      iosDriver: { listDevices: async () => ({ phones: [] }), poolStatus: async () => ({ members: [] }), probeHub: async () => ({ ok: false }) },
+      macosDriver: { listDevices: async () => ({ phones: [] }), probeHub: async () => ({ ok: false }) },
+    });
+    const mockGrpc = { width: 540, height: 960, async getVmState() { return { state: "RUNNING" }; }, close() {} };
+    const gw = createSandboxGateway({
+      host: "127.0.0.1",
+      port: 0,
+      idlePauseMs: 0,
+      grpc: mockGrpc,
+      vmFleet: fleet,
+      token: "tok-admin-master",
+      userTokens: { alice: "tok-alice-123", bob: "tok-bob-456" },
+      allowedHosts: "sandbox.team.internal",
+    });
+    await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${gw.server.address().port}`;
+    try {
+      // /ui returns static HTML shell with CSP + X-Frame-Options: DENY (no secrets)
+      const uiRes = await fetch(`${base}/ui`);
+      assert.equal(uiRes.status, 200);
+      assert.match(uiRes.headers.get("content-type") || "", /text\/html/);
+      assert.equal(uiRes.headers.get("x-frame-options"), "DENY");
+      assert.match(uiRes.headers.get("content-security-policy") || "", /frame-ancestors 'none'/);
+      const html = await uiRes.text();
+      assert.ok(html.includes("Mobile Sandbox") && !html.includes("tok-admin-master") && !html.includes("tok-alice-123"));
+      assert.ok(renderUiConsoleHtml({ title: "Custom <Title>" }).includes("Custom &lt;Title&gt;"));
+
+      // Unauthenticated /auth/whoami and /vms denied 401
+      assert.equal((await fetch(`${base}/auth/whoami`)).status, 401);
+      assert.equal((await fetch(`${base}/vms`)).status, 401);
+
+      // Alice authenticates and whoami returns role=user, user=alice
+      const who = await (await fetch(`${base}/auth/whoami`, { headers: { Authorization: "Bearer tok-alice-123" } })).json();
+      assert.equal(who.role, "user");
+      assert.equal(who.user, "alice");
+
+      // Alice claims linux-11 even if she tries passing by:"bob" — identity is locked to "alice"!
+      const clRes = await fetch(`${base}/vms/claim`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer tok-alice-123" },
+        body: JSON.stringify({ slot: "linux-11", by: "bob", purpose: "test" }),
+      });
+      assert.equal(clRes.status, 200);
+      const clBody = await clRes.json();
+      assert.equal(clBody.lease.by, "alice");
+
+      // Bob cannot release Alice's lease (409) and cannot pass force:true (403 force_requires_admin)
+      assert.equal((await fetch(`${base}/vms/release`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer tok-bob-456" },
+        body: JSON.stringify({ slot: "linux-11", by: "alice" }),
+      })).status, 409);
+      assert.equal((await fetch(`${base}/vms/release`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer tok-bob-456" },
+        body: JSON.stringify({ slot: "linux-11", force: true }),
+      })).status, 403);
+
+      // Admin token CAN force-release
+      assert.equal((await fetch(`${base}/vms/release`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer tok-admin-master" },
+        body: JSON.stringify({ slot: "linux-11", force: true }),
+      })).status, 200);
+    } finally {
+      await gw.close();
+      fleet.close();
+    }
+
+    // 4. `mobile-sandbox init` generates a clean self-hosted fleet.json with zero hardcoded lab hostnames
+    const initDir = path.join(tmpDir, "selfhost");
+    const initOut = execFileSync(process.execPath, [
+      new URL("../src/cli.mjs", import.meta.url).pathname,
+      "init", "--dir", initDir,
+    ], { encoding: "utf8" });
+    const initJson = JSON.parse(initOut);
+    assert.equal(initJson.ok, true);
+    assert.equal(initJson.wrote, true);
+    const generatedRaw = fs.readFileSync(path.join(initDir, "fleet.json"), "utf8");
+    assert.ok(!generatedRaw.includes("n252") && !generatedRaw.includes("n199") && !generatedRaw.includes("pa-phone"));
+    const generated = JSON.parse(generatedRaw);
+    assert.deepEqual(generated.androidProd, []);
+    assert.deepEqual(generated.arm64Remote, []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

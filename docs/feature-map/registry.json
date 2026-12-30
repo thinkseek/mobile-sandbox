@@ -182,6 +182,7 @@
         "src/gateway.mjs",
         "src/grpc_client.mjs",
         "src/mcp_server.mjs",
+        "src/ui_console.mjs",
         "src/vault.mjs"
       ],
       "relations": [
@@ -238,6 +239,7 @@
         "docker/docker-compose.yml",
         "docker/entrypoint.sh",
         "docs/feature-map/registry.json",
+        "docs/quickstart.md",
         "package.json",
         "scripts/android-clone.sh",
         "scripts/android-launch.sh",

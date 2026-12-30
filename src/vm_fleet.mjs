@@ -289,7 +289,13 @@ export function sumProcTreeStats(psOutput, rootPid) {
   return { cpu_pct: Math.round(cpu * 10) / 10, ram_mib: Math.round(rssKb / 1024) };
 }
 
-export function defaultFleetCatalog({ vmToolsDir = process.env.MOBILE_SANDBOX_VM_TOOLS_DIR || "/data01/vm-tools", fleetConfigPath = "" } = {}) {
+export function defaultVmToolsDir() {
+  if (process.env.MOBILE_SANDBOX_VM_TOOLS_DIR) return process.env.MOBILE_SANDBOX_VM_TOOLS_DIR;
+  if (fs.existsSync("/data01/vm-tools")) return "/data01/vm-tools";
+  return path.join(os.homedir(), ".mobile-sandbox");
+}
+
+export function defaultFleetCatalog({ vmToolsDir = defaultVmToolsDir(), fleetConfigPath = "" } = {}) {
   const cfgFile = String(fleetConfigPath || process.env.MOBILE_SANDBOX_FLEET_CONFIG || "").trim();
   const autoFile = path.join(vmToolsDir, "fleet.json");
   let external = null;
@@ -304,8 +310,9 @@ export function defaultFleetCatalog({ vmToolsDir = process.env.MOBILE_SANDBOX_VM
   }
   const effectiveDir = String(external?.vmToolsDir || vmToolsDir);
   const keyPath = String(external?.keyPath || path.join(effectiveDir, "keys/vm_ed25519"));
-  const hostName = String(external?.hostName || process.env.MOBILE_SANDBOX_HOST_NAME || "n252");
-  const sshUser = String(external?.sshUser || process.env.MOBILE_SANDBOX_SSH_USER || "tiger");
+  const defaultUser = (() => { try { return os.userInfo().username || "user"; } catch { return "user"; } })();
+  const hostName = String(external?.hostName || process.env.MOBILE_SANDBOX_HOST_NAME || os.hostname() || "localhost");
+  const sshUser = String(external?.sshUser || process.env.MOBILE_SANDBOX_SSH_USER || defaultUser);
   const winSshUser = String(external?.winSshUser || process.env.MOBILE_SANDBOX_WIN_SSH_USER || "Administrator");
   const base = {
     hostName,
