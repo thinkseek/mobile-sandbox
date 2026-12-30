@@ -10,6 +10,7 @@ import argparse
 import base64
 import collections
 import ctypes
+import hmac
 import json
 import os
 import re
@@ -469,11 +470,15 @@ def cmd_type(args):
     if is_simple_ascii:
         rc, _, err = run_out(["xdotool", "type", "--clearmodifiers", "--delay", "1", "--", text], timeout=10.0)
         return {"ok": rc == 0, "method": "xdotool", "length": len(text), **({"error": err.strip()} if rc != 0 else {})}
-    # Unicode / Chinese / multiline: paste via clipboard for 100% reliability on X11.
+    # Unicode / Chinese / multiline: paste via clipboard and restore previous clipboard content.
+    prev_clip = clipboard_get_text()
     clipboard_set_text(text)
     time.sleep(0.03)
     rc, _, err = run_out(["xdotool", "key", "--clearmodifiers", "ctrl+v"], timeout=5.0)
-    return {"ok": rc == 0, "method": "xclip-paste", "length": len(text), **({"error": err.strip()} if rc != 0 else {})}
+    if prev_clip is not None:
+        time.sleep(0.04)
+        clipboard_set_text(prev_clip)
+    return {"ok": rc == 0, "method": "xclip-paste", "length": len(text), "clipboard_restored": True, **({"error": err.strip()} if rc != 0 else {})}
 
 
 def cmd_key(args):
@@ -547,6 +552,8 @@ def cmd_serve(args):
     _load_atspi()
     _get_xtest()
 
+    agent_token = str(getattr(args, "token", "") or os.environ.get("VM_AGENT_TOKEN") or "").strip()
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -562,11 +569,16 @@ def cmd_serve(args):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _check_peer(self):
+        def _check_peer(self, path="/"):
             peer = self.client_address[0] if self.client_address else ""
             if peer not in ALLOWED_PEERS:
                 self._send(403, {"ok": False, "error": "forbidden_peer", "peer": peer})
                 return False
+            if agent_token and path not in ("/", "/health"):
+                presented = str(self.headers.get("X-Agent-Token") or "").strip()
+                if not hmac.compare_digest(presented, agent_token):
+                    self._send(401, {"ok": False, "error": "unauthorized"})
+                    return False
             return True
 
         def _read_json(self):
@@ -579,10 +591,10 @@ def cmd_serve(args):
             return json.loads(raw.decode("utf-8")) if raw else {}
 
         def do_GET(self):
-            if not self._check_peer():
-                return
             u = urlparse(self.path)
             p = u.path.rstrip("/") or "/"
+            if not self._check_peer(p):
+                return
             qs = parse_qs(u.query)
             try:
                 if p in ("/", "/health"):
@@ -605,10 +617,10 @@ def cmd_serve(args):
                 self._send(500, {"ok": False, "error": str(exc)})
 
         def do_POST(self):
-            if not self._check_peer():
-                return
             u = urlparse(self.path)
             p = u.path.rstrip("/") or "/"
+            if not self._check_peer(p):
+                return
             try:
                 body = self._read_json()
                 if p == "/clipboard":
@@ -699,6 +711,7 @@ def main():
     p = sub.add_parser("serve")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=17711)
+    p.add_argument("--token", default="")
     p.set_defaults(fn=cmd_serve)
 
     p = sub.add_parser("snapshot")

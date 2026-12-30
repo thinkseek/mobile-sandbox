@@ -41,6 +41,55 @@ const SHIFTED_US_MAP = Object.freeze({
   "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", '"': "'", "<": ",", ">": ".", "?": "/", "~": "`",
 });
 
+export function parseIosAxSnapshot(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  let viewport = null;
+  let orientation = "";
+  let frontBundleId = "";
+  const elements = [];
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (!viewport && line.startsWith("device ")) {
+      const dimM = /\b(\d+)x(\d+)\s*pt\b/i.exec(line);
+      if (dimM) viewport = { width: Number(dimM[1]), height: Number(dimM[2]), unit: "pt" };
+      const oriM = /\b(portrait|landscape)\b/i.exec(line);
+      if (oriM) orientation = oriM[1].toLowerCase();
+      const frontM = /\bfront\s+([A-Za-z0-9._-]+)/i.exec(line);
+      if (frontM) frontBundleId = frontM[1];
+      continue;
+    }
+    const elM = /^(@e\d+)\s+(\S+)\s*(.*)$/.exec(line);
+    if (!elM) continue;
+    const [, ref, role, rest] = elM;
+    const coordM = /\((-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\)\s*$/.exec(rest);
+    if (!coordM) continue;
+    const cx = Math.round(Number(coordM[1]));
+    const cy = Math.round(Number(coordM[2]));
+    const pickQuoted = (k) => {
+      const m = new RegExp(`\\b${k}="([^"]*)"`).exec(rest);
+      return m ? m[1] : "";
+    };
+    const label = pickQuoted("label");
+    const title = pickQuoted("title");
+    const value = pickQuoted("value");
+    const idM = /\bid=([^\s\[]+)/.exec(rest);
+    const id = idM ? idM[1] : "";
+    const name = label || title || value || id;
+    elements.push({
+      ref,
+      role,
+      name,
+      ...(value ? { value } : {}),
+      ...(id ? { id } : {}),
+      ...(rest.includes("[covered]") ? { covered: true } : {}),
+      cx,
+      cy,
+    });
+  }
+  return { elements, viewport, orientation, front_bundle_id: frontBundleId };
+}
+
 export function shellQuote(s) {
   return `'${String(s).replace(/'/g, "'\\''")}'`;
 }
@@ -436,7 +485,19 @@ export function createX86SimDriver({
           }, { timeoutMs: 15_000 });
           if (r && !r.isError) {
             const snapText = extractText(r).trim();
-            return { ok: true, phone: clean, method: ocr ? "x86sim-ocr" : "ax-tree", snapshot: snapText, transport: "hub-mcp" };
+            const parsed = parseIosAxSnapshot(snapText);
+            return {
+              ok: true,
+              phone: clean,
+              method: ocr ? "x86sim-ocr" : "ax-tree",
+              count: parsed.elements.length,
+              elements: parsed.elements,
+              ...(parsed.viewport ? { viewport: parsed.viewport } : {}),
+              ...(parsed.orientation ? { orientation: parsed.orientation } : {}),
+              ...(parsed.front_bundle_id ? { front_bundle_id: parsed.front_bundle_id } : {}),
+              snapshot: snapText,
+              transport: "hub-mcp",
+            };
           }
           if (r?.isError) {
             const errTxt = extractText(r).trim();
@@ -478,7 +539,20 @@ export function createX86SimDriver({
       }
       const args = ["--phone", clean, "snapshot", ...(compact ? ["--compact"] : [])];
       const { stdout } = await run(args, { timeoutMs: 25_000 });
-      return { ok: true, phone: clean, method: "ax-tree", snapshot: stdout.trim(), transport: "cli" };
+      const snapText = stdout.trim();
+      const parsed = parseIosAxSnapshot(snapText);
+      return {
+        ok: true,
+        phone: clean,
+        method: "ax-tree",
+        count: parsed.elements.length,
+        elements: parsed.elements,
+        ...(parsed.viewport ? { viewport: parsed.viewport } : {}),
+        ...(parsed.orientation ? { orientation: parsed.orientation } : {}),
+        ...(parsed.front_bundle_id ? { front_bundle_id: parsed.front_bundle_id } : {}),
+        snapshot: snapText,
+        transport: "cli",
+      };
     },
 
     async screenshot(phone, { format = "png", waitFreshMs = 0, settle = false, scale = 0 } = {}) {

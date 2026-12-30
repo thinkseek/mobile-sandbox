@@ -7,7 +7,8 @@
   mouse/scroll/hotkey events, and read foreground window, processes, and crash logs.
 #>
 param(
-    [int]$Port = 17777
+    [int]$Port = 17777,
+    [string]$Token = $env:VM_AGENT_TOKEN
 )
 
 $ErrorActionPreference = "Continue"
@@ -81,8 +82,19 @@ public static class VmDesktopWin32 {
     [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
     [DllImport("kernel32.dll")] public static extern bool FreeConsole();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+
+    public static void EnableDpiAwareness() {
+        try {
+            if (!SetProcessDpiAwarenessContext((IntPtr)(-4))) SetProcessDPIAware();
+        } catch {
+            try { SetProcessDPIAware(); } catch {}
+        }
+    }
 
     public static void HideOwnConsole() {
+        EnableDpiAwareness();
         IntPtr h = GetConsoleWindow();
         if (h != IntPtr.Zero) ShowWindow(h, 0);
         FreeConsole();
@@ -483,8 +495,19 @@ try {
             $method = $req.HttpMethod.ToUpperInvariant()
             $path = $req.Url.AbsolutePath.TrimEnd('/')
             if (-not $path) { $path = "/" }
+            if ($Token -and $path -ne "/" -and $path -ne "/health") {
+                $presented = [string]$req.Headers["X-Agent-Token"]
+                if ($presented -cne $Token) {
+                    Send-JsonResp $resp 401 ([ordered]@{ ok = $false; error = "unauthorized" })
+                    continue
+                }
+            }
             $body = $null
             if ($method -eq "POST") {
+                if ($req.ContentLength64 -gt 12582912) {
+                    Send-JsonResp $resp 413 ([ordered]@{ ok = $false; error = "body_too_large" })
+                    continue
+                }
                 $reader = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
                 $rawBody = $reader.ReadToEnd()
                 $reader.Close()
