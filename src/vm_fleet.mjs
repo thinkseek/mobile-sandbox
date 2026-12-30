@@ -10,12 +10,14 @@
 //   + PersistentSshShell (2.5ms Linux / ~5-50ms Win11 vs 1218ms cold PowerShell)
 // - Action-epoch invalidated Live Frame Cache & parallel multi-platform execBatch().
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { EmulatorGrpcClient, findAdbBin } from "./grpc_client.mjs";
 import { PersistentAdbShell } from "./adb_shell.mjs";
+import { UiHierarchyDaemon, fastHierarchyEnabled, resolveHierarchyDumper } from "./fast_hierarchy.mjs";
 import {
   listPackages,
   openAndroidUrl,
@@ -43,9 +45,18 @@ export const VM_CONTROL_ACTIONS = Object.freeze([
   "screenshot", "snapshot", "foreground",
   "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
   "type", "key", "hotkey", "button", "launch", "clipboard", "location",
-  "logs", "processes", "apps", "network", "exec", "batch",
+  "logs", "processes", "apps", "network",
+  "checkpoint", "verify", "record", "exec", "batch",
 ]);
-const READ_ONLY_ACTIONS = new Set(["snapshot", "foreground", "logs", "processes", "apps", "network"]);
+const READ_ONLY_ACTIONS = new Set(["snapshot", "foreground", "logs", "processes", "apps", "network", "verify"]);
+const CHECKPOINT_NAME_RE = /^[a-zA-Z0-9._-]{1,48}$/;
+
+function findLocalFfmpeg() {
+  for (const c of [process.env.MOBILE_SANDBOX_FFMPEG_BIN, process.env.PA_FFMPEG_BIN, "/opt/tiger/ss_bin/ffmpeg", "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"].filter(Boolean)) {
+    try { if (fs.existsSync(c)) return c; } catch {}
+  }
+  return null;
+}
 const ANDROID_BUTTON_MAP = Object.freeze({
   home: "GoHome",
   back: "GoBack",
@@ -326,10 +337,13 @@ export function createVmFleetManager(opts = {}) {
   // Persistent connection pools (zero per-call handshake / process fork overhead).
   const androidGrpcPool = new Map();
   const androidShellPool = new Map();
+  const androidUiDaemonPool = new Map();
   const qmpPool = new Map();
   const vncPool = new Map();
   const sshShellPool = new Map();
   const winDirectPortState = new Map();
+  const macDirectPortState = new Map();
+  const activeRecorders = new Map();
   const frameEpochs = new Map();
   const frameCache = new Map();
 
@@ -368,6 +382,16 @@ export function createVmFleetManager(opts = {}) {
       androidShellPool.set(slot, sh);
     }
     return sh;
+  };
+
+  const getAndroidUiDaemon = (slot) => {
+    if (!useFastPools || !fastHierarchyEnabled()) return null;
+    let d = androidUiDaemonPool.get(slot);
+    if (!d) {
+      d = new UiHierarchyDaemon({ idleTimeoutMs: 60_000 });
+      androidUiDaemonPool.set(slot, d);
+    }
+    return d;
   };
 
   const getQmpClient = (slot, sockPath) => {
@@ -599,7 +623,17 @@ export function createVmFleetManager(opts = {}) {
     const s = String(slot || "").trim();
     if (!SLOT_ID_RE.test(s)) throw Object.assign(new Error(`invalid slot: ${slot}`), { status: 400, code: "invalid_slot" });
     if (s.startsWith("ios-")) return { platform: "ios", phone: s, driver: iosDriver };
-    if (s.startsWith("macos-")) return { platform: "macos", phone: s, driver: macosDriver };
+    const macM = /^macos-(\d+)$/.exec(s);
+    if (macM) {
+      return {
+        platform: "macos",
+        phone: s,
+        driver: macosDriver,
+        agentPort: 17780 + Number(macM[1]),
+        hostSshPort: cfg.macosHost.sshPort,
+      };
+    }
+    if (s.startsWith("macos-")) return { platform: "macos", phone: s, driver: macosDriver, agentPort: 0, hostSshPort: cfg.macosHost.sshPort };
     const winM = /^win11-(\d+)$/.exec(s);
     if (winM) {
       const id = Number(winM[1]);
@@ -734,13 +768,16 @@ export function createVmFleetManager(opts = {}) {
         const res = await fetchImpl(`http://127.0.0.1:${directPort}${route}`, {
           method,
           ...(body !== null ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
-          signal: AbortSignal.timeout(winDirectPortState.has(slot) ? timeoutMs : 350),
+          signal: AbortSignal.timeout(timeoutMs),
         });
         winDirectPortState.set(slot, true);
         const parsed = await res.json();
         return { ...parsed, transport: "win-agent-http" };
-      } catch {
-        if (!winDirectPortState.has(slot)) winDirectPortState.set(slot, false);
+      } catch (err) {
+        const code = err?.cause?.code || err?.code || "";
+        if (!winDirectPortState.has(slot) && (code === "ECONNREFUSED" || code === "ECONNRESET" || /fetch failed/i.test(String(err?.message || "")))) {
+          winDirectPortState.set(slot, false);
+        }
       }
     }
     const bodyB64 = body !== null ? Buffer.from(JSON.stringify(body), "utf8").toString("base64") : "";
@@ -778,6 +815,254 @@ export function createVmFleetManager(opts = {}) {
     return { ...parsed, transport: "linux-ui-ssh" };
   };
 
+  const macosDesktopCall = async (slot, target, method, route, body = null, { timeoutMs = 10_000 } = {}) => {
+    const port = Number(target.agentPort || 0);
+    if (!port) throw new Error(`no macOS agent port configured for ${slot}`);
+    if (macDirectPortState.get(slot) !== false) {
+      try {
+        const res = await fetchImpl(`http://127.0.0.1:${port}${route}`, {
+          method,
+          ...(body !== null ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        macDirectPortState.set(slot, true);
+        const parsed = await res.json();
+        return { ...parsed, transport: "macos-agent-http" };
+      } catch (err) {
+        const code = err?.cause?.code || err?.code || "";
+        if (!macDirectPortState.has(slot) && (code === "ECONNREFUSED" || code === "ECONNRESET" || /fetch failed/i.test(String(err?.message || "")))) {
+          macDirectPortState.set(slot, false);
+        }
+      }
+    }
+    if (!useFastPools && !opts.macosAgentPreferSsh) throw new Error("macos agent unavailable in non-pool mode");
+    const hostTarget = { sshPort: target.hostSshPort || cfg.macosHost.sshPort, sshUser: "tiger", platform: "linux" };
+    const urlStr = `http://127.0.0.1:${port}${route}`;
+    const cmd = body !== null
+      ? `printf '%s' ${shellQuote(Buffer.from(JSON.stringify(body), "utf8").toString("base64"))} | base64 -d | curl -sS --max-time ${Math.max(3, Math.ceil(timeoutMs / 1000))} -X ${method} -H 'Content-Type: application/json' --data-binary @- ${shellQuote(urlStr)}`
+      : `curl -sS --max-time ${Math.max(3, Math.ceil(timeoutMs / 1000))} -X ${method} ${shellQuote(urlStr)}`;
+    const out = useFastPools
+      ? await getSshShell("macos-host", hostTarget).exec(cmd, { timeoutMs: timeoutMs + 3000 })
+      : await sshExec({ host: "127.0.0.1", port: hostTarget.sshPort, user: "tiger", keyPath: cfg.keyPath, command: cmd, timeoutMs: timeoutMs + 3000, execFileImpl });
+    const txt = String(out.stdout || "").trim();
+    const jStart = txt.indexOf("{");
+    if (jStart < 0) throw new Error(`macOS Desktop Agent unreachable on ${slot}:${port}`);
+    const parsed = JSON.parse(txt.slice(jStart));
+    return { ...parsed, transport: "macos-agent-ssh" };
+  };
+
+  const stopRecorder = async (slot) => {
+    const rec = activeRecorders.get(slot);
+    if (!rec) return { ok: true, slot, recording: false, already_stopped: true };
+    rec.stopped = true;
+    if (rec.timer) { clearInterval(rec.timer); rec.timer = null; }
+    if (rec.maxTimer) { clearTimeout(rec.maxTimer); rec.maxTimer = null; }
+    activeRecorders.delete(slot);
+    try { rec.proc.stdin.end(); } catch {}
+    await new Promise((resolve) => {
+      let done = false;
+      const fin = () => { if (!done) { done = true; clearTimeout(killT); resolve(); } };
+      const killT = setTimeout(() => { try { rec.proc.kill("SIGKILL"); } catch {} fin(); }, 5000);
+      rec.proc.once("close", fin);
+      rec.proc.once("error", fin);
+      if (rec.proc.exitCode !== null) fin();
+    });
+    let bytes = 0;
+    try { bytes = fs.statSync(rec.outPath).size; } catch {}
+    return {
+      ok: bytes > 0,
+      slot,
+      recording: false,
+      path: rec.outPath,
+      frames: rec.frames,
+      fps: rec.fps,
+      duration_ms: Date.now() - rec.startedAt,
+      bytes,
+    };
+  };
+
+  const handleRecord = async (slot, { subaction = "status", out = "", fps = 5, max_secs = 30 } = {}) => {
+    const sub = String(subaction || "status").toLowerCase();
+    if (sub === "status") {
+      const rec = activeRecorders.get(slot);
+      if (!rec) return { ok: true, slot, recording: false };
+      return { ok: true, slot, recording: true, path: rec.outPath, frames: rec.frames, fps: rec.fps, elapsed_ms: Date.now() - rec.startedAt };
+    }
+    if (sub === "stop") return await stopRecorder(slot);
+    if (sub !== "start") throw Object.assign(new Error(`invalid record subaction: ${subaction}`), { status: 400, code: "invalid_action" });
+    if (activeRecorders.has(slot)) await stopRecorder(slot);
+    const ffmpegBin = opts.ffmpegBin || findLocalFfmpeg();
+    if (!ffmpegBin) throw Object.assign(new Error("ffmpeg binary not found on host"), { status: 503, code: "ffmpeg_unavailable" });
+    const cleanFps = Math.max(1, Math.min(15, Math.trunc(Number(fps) || 5)));
+    const maxSec = Math.max(2, Math.min(120, Math.trunc(Number(max_secs) || 30)));
+    const artifactsDir = path.join(cfg.vmToolsDir, "artifacts");
+    fs.mkdirSync(artifactsDir, { recursive: true });
+    const outPath = out
+      ? path.resolve(String(out))
+      : path.join(artifactsDir, `rec-${slot}-${Date.now()}.mp4`);
+    if (!outPath.endsWith(".mp4")) throw Object.assign(new Error("record output must end with .mp4"), { status: 400, code: "invalid_path" });
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    const firstFrame = await captureSlotFrame(slot, { format: "png", fresh: false });
+    const proc = (opts.spawnImpl || spawn)(ffmpegBin, [
+      "-y", "-loglevel", "error",
+      "-f", "image2pipe", "-vcodec", "png", "-r", String(cleanFps), "-i", "pipe:0",
+      "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+      outPath,
+    ], { stdio: ["pipe", "ignore", "pipe"] });
+    proc.stdin.on("error", () => {});
+    const rec = {
+      slot, proc, outPath, fps: cleanFps, frames: 0, startedAt: Date.now(), stopped: false, busy: false, timer: null, maxTimer: null,
+    };
+    const pushFrame = async (buf) => {
+      if (rec.stopped || proc.exitCode !== null || proc.stdin.destroyed) return;
+      try {
+        proc.stdin.write(buf);
+        rec.frames += 1;
+      } catch {}
+    };
+    await pushFrame(firstFrame.buffer);
+    rec.timer = setInterval(async () => {
+      if (rec.stopped || rec.busy || closed) return;
+      rec.busy = true;
+      try {
+        const f = await captureSlotFrame(slot, { format: "png", fresh: false });
+        await pushFrame(f.buffer);
+      } catch {} finally {
+        rec.busy = false;
+      }
+    }, Math.max(50, Math.round(1000 / cleanFps)));
+    rec.timer.unref?.();
+    rec.maxTimer = setTimeout(() => { stopRecorder(slot).catch(() => {}); }, maxSec * 1000);
+    rec.maxTimer.unref?.();
+    activeRecorders.set(slot, rec);
+    return { ok: true, slot, recording: true, path: outPath, fps: cleanFps, max_secs: maxSec };
+  };
+
+  const handleDesktopCheckpoint = async (slot, target, { subaction = "list", name = "" } = {}) => {
+    const act = String(subaction || "list").toLowerCase();
+    const instDir = path.join(cfg.vmToolsDir, `instances/vm-${target.vmid}`);
+    const cpRoot = path.join(instDir, "checkpoints");
+    if (act === "list") {
+      if (!fs.existsSync(cpRoot)) return { ok: true, slot, platform: target.platform, checkpoints: [] };
+      const names = fs.readdirSync(cpRoot).filter((d) => fs.statSync(path.join(cpRoot, d)).isDirectory()).sort();
+      const checkpoints = names.map((n) => {
+        const dir = path.join(cpRoot, n);
+        let meta = {};
+        try { meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8")); } catch {}
+        let bytes = 0;
+        try { bytes = fs.statSync(path.join(dir, "disk.qcow2")).size; } catch {}
+        return { name: n, bytes, created_at: meta.created_at || null };
+      });
+      return { ok: true, slot, platform: target.platform, count: checkpoints.length, checkpoints };
+    }
+    const cleanName = String(name || "").trim();
+    if (!CHECKPOINT_NAME_RE.test(cleanName)) throw Object.assign(new Error(`invalid checkpoint name: ${name}`), { status: 400, code: "invalid_checkpoint_name" });
+    const cpDir = path.join(cpRoot, cleanName);
+    if (act === "delete") {
+      const existed = fs.existsSync(cpDir);
+      if (existed) fs.rmSync(cpDir, { recursive: true, force: true });
+      return { ok: true, slot, platform: target.platform, action: "delete", name: cleanName, deleted: existed };
+    }
+    if (act === "save") {
+      // Flush guest filesystem buffers before copying the CoW overlay disk
+      const flushCmd = target.platform === "windows" ? "Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue" : "sync";
+      await execSlotAction(slot, { action: "exec", command: flushCmd }).catch(() => {});
+      fs.mkdirSync(cpDir, { recursive: true });
+      const srcDisk = path.join(instDir, "disk.qcow2");
+      const srcVars = path.join(instDir, "vars.fd");
+      await fs.promises.copyFile(srcDisk, path.join(cpDir, "disk.qcow2"));
+      if (fs.existsSync(srcVars)) await fs.promises.copyFile(srcVars, path.join(cpDir, "vars.fd"));
+      const bytes = fs.statSync(path.join(cpDir, "disk.qcow2")).size;
+      fs.writeFileSync(path.join(cpDir, "meta.json"), `${JSON.stringify({ slot, platform: target.platform, name: cleanName, bytes, created_at: nowIso() }, null, 2)}\n`);
+      return { ok: true, slot, platform: target.platform, action: "save", name: cleanName, bytes };
+    }
+    if (act === "restore") {
+      const cpDisk = path.join(cpDir, "disk.qcow2");
+      if (!fs.existsSync(cpDisk)) throw Object.assign(new Error(`checkpoint not found: ${cleanName}`), { status: 404, code: "checkpoint_not_found" });
+      const unit = `vm-pool@${target.vmid}.service`;
+      // Release pooled connections before stopping VM
+      qmpPool.get(slot)?.close(); qmpPool.delete(slot);
+      vncPool.get(slot)?.close(); vncPool.delete(slot);
+      sshShellPool.get(slot)?.close(); sshShellPool.delete(slot);
+      winDirectPortState.delete(slot);
+      await runCmd("systemctl", ["--user", "stop", unit], { timeoutMs: 45_000, execFileImpl });
+      await fs.promises.copyFile(cpDisk, path.join(instDir, "disk.qcow2"));
+      if (fs.existsSync(path.join(cpDir, "vars.fd"))) {
+        await fs.promises.copyFile(path.join(cpDir, "vars.fd"), path.join(instDir, "vars.fd"));
+      }
+      await runCmd("systemctl", ["--user", "start", unit], { timeoutMs: 30_000, execFileImpl });
+      return { ok: true, slot, platform: target.platform, action: "restore", name: cleanName, unit };
+    }
+    throw Object.assign(new Error(`invalid checkpoint subaction: ${subaction}`), { status: 400, code: "invalid_action" });
+  };
+
+  const handleVerify = async (slot, target, payload = {}) => {
+    const expFg = String(payload.expected_foreground || "").trim();
+    const expUi = Array.isArray(payload.expected_ui_text) ? payload.expected_ui_text.map(String).filter(Boolean) : [];
+    const forbUi = Array.isArray(payload.forbidden_ui_text) ? payload.forbidden_ui_text.map(String).filter(Boolean) : [];
+    const expClip = payload.expected_clipboard !== undefined ? String(payload.expected_clipboard) : null;
+    const reqNoCrash = payload.require_no_crash !== false;
+    const beforeHash = String(payload.before_frame_hash || "").trim();
+
+    const [fgRes, snapRes, clipRes, logRes, frameRes] = await Promise.all([
+      expFg ? execSlotAction(slot, { action: "foreground" }).catch((e) => ({ ok: false, error: e.message })) : Promise.resolve(null),
+      (expUi.length || forbUi.length) ? execSlotAction(slot, { action: "snapshot", max: 80 }).catch((e) => ({ ok: false, error: e.message })) : Promise.resolve(null),
+      expClip !== null ? execSlotAction(slot, { action: "clipboard", subaction: "get" }).catch((e) => ({ ok: false, error: e.message })) : Promise.resolve(null),
+      reqNoCrash ? execSlotAction(slot, { action: "logs", lines: 30 }).catch((e) => ({ ok: false, error: e.message })) : Promise.resolve(null),
+      beforeHash ? captureSlotFrame(slot, { format: "png", fresh: true }).catch((e) => ({ error: e.message })) : Promise.resolve(null),
+    ]);
+
+    const checks = {};
+    const failed = [];
+    const mark = (k, passed, detail = {}) => {
+      checks[k] = { ok: Boolean(passed), ...detail };
+      if (!passed) failed.push(k);
+    };
+
+    if (expFg) {
+      const fgHay = [fgRes?.package, fgRes?.activity, fgRes?.process, fgRes?.title, fgRes?.app, fgRes?.bundle_id, fgRes?.wm_class, fgRes?.header]
+        .filter(Boolean).join(" ").toLowerCase();
+      mark("expected_foreground", Boolean(fgRes?.ok && fgHay.includes(expFg.toLowerCase())), { expected: expFg, actual: fgHay.slice(0, 160) });
+    }
+    if (expUi.length || forbUi.length) {
+      const uiHay = [
+        String(snapRes?.snapshot || ""),
+        ...(snapRes?.elements || []).map((e) => `${e.name || ""} ${e.text || ""} ${e.desc || ""} ${e.value || ""}`),
+      ].join("\n").toLowerCase();
+      if (expUi.length) {
+        const missing = expUi.filter((t) => !uiHay.includes(t.toLowerCase()));
+        mark("expected_ui_text", Boolean(snapRes?.ok && missing.length === 0), { expected: expUi, missing });
+      }
+      if (forbUi.length) {
+        const present = forbUi.filter((t) => uiHay.includes(t.toLowerCase()));
+        mark("forbidden_ui_text_absent", Boolean(snapRes?.ok && present.length === 0), { forbidden: forbUi, present });
+      }
+    }
+    if (expClip !== null) {
+      const actualClip = String(clipRes?.text ?? "");
+      mark("expected_clipboard", Boolean(clipRes?.ok && actualClip.includes(expClip)), { expected: expClip, actual: actualClip.slice(0, 160) });
+    }
+    if (reqNoCrash) {
+      const crashes = Number(logRes?.crashes || 0);
+      const anrs = Number(logRes?.anrs || 0);
+      mark("no_crash", Boolean(logRes?.ok !== false && crashes === 0 && anrs === 0), { crashes, anrs });
+    }
+    if (beforeHash) {
+      const afterHash = frameRes?.buffer ? crypto.createHash("sha256").update(frameRes.buffer).digest("hex").slice(0, 16) : "";
+      mark("pixel_changed", Boolean(afterHash && afterHash !== beforeHash), { before: beforeHash, after: afterHash });
+    }
+
+    return {
+      ok: true,
+      verdict: failed.length === 0 ? "pass" : "fail",
+      platform: target.platform,
+      slot,
+      checks,
+      failed_checks: failed,
+    };
+  };
+
   const execSlotAction = async (slot, payload = {}) => {
     const {
       action, target, x, y, x2, y2, width, height, text, key, keys, command,
@@ -787,13 +1072,29 @@ export function createVmFleetManager(opts = {}) {
     } = payload || {};
     const pkgName = payload?.package || bundle_id || bundleId || app || "";
     const t = resolveSlotTarget(slot);
-    const isReadOnly = READ_ONLY_ACTIONS.has(action) || (action === "clipboard" && (subaction === "get" || mode === "get" || (subaction !== "set" && mode !== "set" && text === undefined)));
+    const isReadOnly = READ_ONLY_ACTIONS.has(action)
+      || (action === "clipboard" && (subaction === "get" || mode === "get" || (subaction !== "set" && mode !== "set" && text === undefined)))
+      || (action === "checkpoint" && (subaction === "list" || !subaction))
+      || action === "record";
     if (!isReadOnly) bumpEpoch(slot);
+
+    if (action === "verify") return await handleVerify(slot, t, payload);
+    if (action === "record") return await handleRecord(slot, { subaction: subaction || mode || "status", out: payload?.out, fps: payload?.fps, max_secs: payload?.max_secs });
 
     if (t.platform === "ios" || t.platform === "macos") {
       const pW = width || (t.platform === "macos" ? 1280 : 402);
       const pH = height || (t.platform === "macos" ? 800 : 874);
-      if (action === "snapshot") return await t.driver.snapshot(t.phone, { compact: compact !== false, diff: Boolean(diff), ocr: Boolean(ocr), maxElements: Number(max) || 80 });
+      if (action === "checkpoint") {
+        return await t.driver.saved(t.phone, { action: subaction || mode || "list", name: payload?.name || "", newPhone: payload?.new_phone || t.phone, replace: payload?.replace !== false });
+      }
+      if (action === "snapshot") {
+        const snap = await t.driver.snapshot(t.phone, { compact: compact !== false, diff: Boolean(diff), ocr: Boolean(ocr), maxElements: Number(max) || 80 });
+        if (t.platform === "macos") {
+          const fg = await macosDesktopCall(slot, t, "GET", "/foreground").catch(() => null);
+          if (fg?.ok) return { ...snap, foreground: fg };
+        }
+        return snap;
+      }
       if (action === "foreground") {
         if (t.platform === "ios") {
           const [snap, procs] = await Promise.all([
@@ -803,6 +1104,10 @@ export function createVmFleetManager(opts = {}) {
           const firstLine = String(snap?.snapshot || "").split(/\r?\n/).find((l) => l.trim()) || "";
           return { ok: true, platform: "ios", phone: t.phone, header: firstLine, process_count: (procs.processes || []).length, transport: snap?.transport || "hub-mcp" };
         }
+        try {
+          const fg = await macosDesktopCall(slot, t, "GET", "/foreground");
+          if (fg?.ok) return fg;
+        } catch {}
         const procs = await t.driver.processes(t.phone);
         const apps = (procs.processes || [])
           .filter((p) => /\.app\/|Finder|Dock|Safari|Terminal|TextEdit|System Settings|oge-native/i.test(`${p.name || ""} ${p.path || ""}`))
@@ -824,25 +1129,74 @@ export function createVmFleetManager(opts = {}) {
       if (action === "drag") return await t.driver.pointer(t.phone, { x, y, x2, y2, width: pW, height: pH, action: "drag", button, steps });
       if (action === "swipe") return await t.driver.swipe(t.phone, { direction, x1: payload?.x1 ?? x, y1: payload?.y1 ?? y, x2, y2, after });
       if (action === "scroll") return await t.driver.scroll(t.phone, { direction: direction || "down", amount: amount || 3, x, y, width: pW, height: pH, after });
-      if (action === "type") return await t.driver.type(t.phone, text);
+      if (action === "type") {
+        const str = String(text ?? "");
+        // On macOS, if text has non-ASCII/Chinese characters, use native pbcopy + cmd+v via Desktop Agent for lossless UTF-8 typing!
+        if (t.platform === "macos" && /[^\x20-\x7e\n\t\r]/.test(str)) {
+          try {
+            const setR = await macosDesktopCall(slot, t, "POST", "/clipboard", { text: str });
+            if (setR?.ok) {
+              await t.driver.hotkey(t.phone, "cmd+v");
+              return { ok: true, phone: t.phone, method: "macos-agent-paste", length: str.length, transport: setR.transport };
+            }
+          } catch {}
+        }
+        return await t.driver.type(t.phone, str);
+      }
       if (action === "key") return await t.driver.key(t.phone, key);
       if (action === "hotkey") return await t.driver.hotkey(t.phone, keys || key);
       if (action === "button") return await t.driver.button(t.phone, payload?.name || key || "home", { ms: payload?.ms });
-      if (action === "launch") return await t.driver.launch(t.phone, { bundleId: pkgName, url, args, after });
+      if (action === "launch") {
+        if (t.platform === "macos") {
+          try {
+            const r = await macosDesktopCall(slot, t, "POST", "/launch", { app: app || "", bundle_id: bundle_id || bundleId || payload?.package || "", url: url || "" });
+            if (r?.ok) return r;
+          } catch {}
+        }
+        return await t.driver.launch(t.phone, { bundleId: pkgName, url, args, after });
+      }
       if (action === "clipboard") {
         const cAct = subaction || mode || (text !== undefined ? "set" : "get");
+        if (t.platform === "macos") {
+          try {
+            return cAct === "set"
+              ? await macosDesktopCall(slot, t, "POST", "/clipboard", { text: String(text ?? "") })
+              : await macosDesktopCall(slot, t, "GET", "/clipboard");
+          } catch {}
+        }
         return await t.driver.clipboard(t.phone, { action: cAct, text });
       }
       if (action === "location") return await t.driver.location(t.phone, { action: subaction || "set", lat, lon });
-      if (action === "logs") return await t.driver.logs(t.phone, { bundleId: pkgName || "com.apple.Preferences", lines: lines || 50, filter });
+      if (action === "logs") {
+        if (t.platform === "macos") {
+          try {
+            return await macosDesktopCall(slot, t, "GET", `/logs?lines=${Math.max(1, Math.min(100, Math.trunc(Number(lines) || 25)))}`);
+          } catch {}
+        }
+        return await t.driver.logs(t.phone, { bundleId: pkgName || "com.apple.Preferences", lines: lines || 50, filter });
+      }
       if (action === "processes") return await t.driver.processes(t.phone);
-      if (action === "apps") return await t.driver.apps(t.phone);
-      if (action === "network") return await t.driver.network(t.phone, { lines: lines || 50 });
+      if (action === "apps") {
+        if (t.platform === "macos") {
+          try { return await macosDesktopCall(slot, t, "GET", "/apps"); } catch {}
+        }
+        return await t.driver.apps(t.phone);
+      }
+      if (action === "network") {
+        if (t.platform === "macos") {
+          try { return await macosDesktopCall(slot, t, "GET", "/network"); } catch {}
+        }
+        return await t.driver.network(t.phone, { lines: lines || 50 });
+      }
+      if (action === "exec" && t.platform === "macos") {
+        return await macosDesktopCall(slot, t, "POST", "/exec", { command: String(command || "") });
+      }
       if (action === "batch") return await t.driver.batch(t.phone, steps, { after });
       throw Object.assign(new Error(`unsupported x86sim action: ${action}`), { status: 400, code: "invalid_action" });
     }
 
     if (t.platform === "windows") {
+      if (action === "checkpoint") return await handleDesktopCheckpoint(slot, t, { subaction: subaction || mode || "list", name: payload?.name });
       if (action === "exec") {
         return useFastPools
           ? await getSshShell(slot, t).exec(command)
@@ -903,6 +1257,7 @@ export function createVmFleetManager(opts = {}) {
     }
 
     if (t.platform === "linux") {
+      if (action === "checkpoint") return await handleDesktopCheckpoint(slot, t, { subaction: subaction || mode || "list", name: payload?.name });
       if (action === "exec") {
         return useFastPools
           ? await getSshShell(slot, t).exec(command)
@@ -1001,9 +1356,34 @@ export function createVmFleetManager(opts = {}) {
         const { stdout, stderr } = await execFileImpl(cfg.adbBin, ["-s", t.serial, "shell", String(cmd || "")], { timeout: timeoutMs });
         return { ok: true, serial: t.serial, stdout: String(stdout || ""), stderr: String(stderr || ""), transport: "adb" };
       };
+      if (action === "checkpoint" && useFastPools && t.grpcPort) {
+        const act = String(subaction || mode || "list").toLowerCase();
+        const grpc = getAndroidGrpc(slot, t);
+        if (act === "list") return { ok: true, platform: "android", serial: t.serial, checkpoints: await grpc.listSnapshots(), transport: "android-grpc" };
+        const cleanName = String(payload?.name || "").trim();
+        if (!CHECKPOINT_NAME_RE.test(cleanName)) throw Object.assign(new Error(`invalid checkpoint name: ${payload?.name}`), { status: 400, code: "invalid_checkpoint_name" });
+        if (act === "save") return { ok: true, platform: "android", serial: t.serial, action: "save", name: cleanName, ...(await grpc.saveSnapshot(cleanName)), transport: "android-grpc" };
+        if (act === "restore") {
+          await androidUiDaemonPool.get(slot)?.stop?.().catch?.(() => {});
+          await androidShellPool.get(slot)?.stop?.().catch?.(() => {});
+          return { ok: true, platform: "android", serial: t.serial, action: "restore", name: cleanName, ...(await grpc.loadSnapshot(cleanName)), transport: "android-grpc" };
+        }
+        if (act === "delete") return { ok: true, platform: "android", serial: t.serial, action: "delete", name: cleanName, ...(await grpc.deleteSnapshot(cleanName)), transport: "android-grpc" };
+        throw Object.assign(new Error(`invalid checkpoint subaction: ${subaction}`), { status: 400, code: "invalid_action" });
+      }
       if (action === "exec") return await runShell(command);
       if (action === "snapshot") {
-        const xml = await dumpAndroidHierarchy({ adbBin: cfg.adbBin, serial: t.serial, adbShell });
+        const daemon = getAndroidUiDaemon(slot);
+        let xml = "";
+        let transport = adbShell ? "persistent-adb" : "adb";
+        if (daemon) {
+          const dumper = resolveHierarchyDumper({ daemon, adbBin: cfg.adbBin, serial: t.serial });
+          const res = await dumper.dump({ adbBin: cfg.adbBin, serial: t.serial });
+          xml = typeof res === "string" ? res : String(res?.xml || "");
+          transport = res?.usedFallback ? "adb-fallback" : "ms-ui-daemon";
+        } else {
+          xml = await dumpAndroidHierarchy({ adbBin: cfg.adbBin, serial: t.serial, adbShell });
+        }
         const elements = parseUiHierarchy(xml, { maxElements: Math.max(5, Math.min(200, Math.trunc(Number(max) || 60))) });
         return {
           ok: true,
@@ -1012,7 +1392,7 @@ export function createVmFleetManager(opts = {}) {
           count: elements.length,
           elements,
           snapshot: formatElementTable(elements),
-          transport: adbShell ? "persistent-adb" : "adb",
+          transport,
         };
       }
       if (action === "foreground") {
@@ -1157,15 +1537,18 @@ export function createVmFleetManager(opts = {}) {
   const close = () => {
     closed = true;
     if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+    for (const s of Array.from(activeRecorders.keys())) stopRecorder(s).catch(() => {});
     iosDriver?.close?.();
     macosDriver?.close?.();
     for (const c of androidGrpcPool.values()) c.close();
     for (const s of androidShellPool.values()) s.stop?.().catch?.(() => {});
+    for (const d of androidUiDaemonPool.values()) d.stop?.().catch?.(() => {});
     for (const q of qmpPool.values()) q.close();
     for (const v of vncPool.values()) v.close();
     for (const sh of sshShellPool.values()) sh.close();
     androidGrpcPool.clear();
     androidShellPool.clear();
+    androidUiDaemonPool.clear();
     qmpPool.clear();
     vncPool.clear();
     sshShellPool.clear();

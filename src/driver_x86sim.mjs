@@ -16,7 +16,7 @@ import { promisify } from "node:util";
 import { buildSshArgs } from "./driver_desktop.mjs";
 
 const execFileAsync = promisify(execFile);
-const SAFE_KEY_RE = /^[A-Za-z0-9._:@/+ -]{1,96}$|^[!@#$%^&*()_+=[\]{}\\|;:'",.<>?`~-]$/;
+const SAFE_KEY_RE = /^(?:(?:cmd|ctrl|alt|shift)\+){0,3}(?:[A-Za-z0-9._:@/-]{1,32}|[!@#$%^&*()_+=[\]{}\\|;:'",.<>?`~-])$/;
 const RETAIL_UNSUPPORTED_RE = /not on a retail device yet|not supported on retail/i;
 
 const KEY_ALIAS_MAP = Object.freeze({
@@ -34,6 +34,11 @@ const KEY_ALIAS_MAP = Object.freeze({
   backspace: "delete",
   spc: "space",
   del: "forwarddelete",
+});
+
+const SHIFTED_US_MAP = Object.freeze({
+  "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+  "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", '"': "'", "<": ",", ">": ".", "?": "/", "~": "`",
 });
 
 export function shellQuote(s) {
@@ -56,9 +61,10 @@ export function mapX86SimKey(k) {
   return KEY_ALIAS_MAP[low] || low;
 }
 
-export function parseTsvOcr(tsvText, { minConf = 35, maxElements = 80 } = {}) {
+export function parseTsvOcr(tsvText, { minConf = 35, maxElements = 80, coordScale = 1 } = {}) {
   const lines = String(tsvText || "").split(/\r?\n/);
   if (lines.length < 2) return [];
+  const cs = Number(coordScale) > 0 ? Number(coordScale) : 1;
   const elements = [];
   for (let i = 1; i < lines.length && elements.length < maxElements; i++) {
     const cols = lines[i].split("\t");
@@ -66,8 +72,12 @@ export function parseTsvOcr(tsvText, { minConf = 35, maxElements = 80 } = {}) {
     const text = cols[11].trim();
     const conf = Number(cols[10]);
     if (!text || !Number.isFinite(conf) || conf < minConf) continue;
-    const x = Number(cols[6]), y = Number(cols[7]), w = Number(cols[8]), h = Number(cols[9]);
-    if (!Number.isFinite(x) || !Number.isFinite(y) || w <= 0 || h <= 0) continue;
+    const rawX = Number(cols[6]), rawY = Number(cols[7]), rawW = Number(cols[8]), rawH = Number(cols[9]);
+    if (!Number.isFinite(rawX) || !Number.isFinite(rawY) || rawW <= 0 || rawH <= 0) continue;
+    const x = Math.round(rawX * cs);
+    const y = Math.round(rawY * cs);
+    const w = Math.round(rawW * cs);
+    const h = Math.round(rawH * cs);
     elements.push({
       ref: `@o${elements.length + 1}`,
       role: "ocr_text",
@@ -271,16 +281,29 @@ export function createX86SimDriver({
     return String(item?.text || "");
   };
 
-  const ocrImageBuffer = async (imgBuf, { maxElements = 80 } = {}) => {
-    if (ocrImpl) return parseTsvOcr(await ocrImpl(imgBuf), { maxElements });
-    const cmd = "tesseract stdin stdout --psm 11 tsv 2>/dev/null";
-    if (sshPort > 0) {
-      const sshArgs = [...buildSshArgs({ host: sshHost, port: sshPort, user: sshUser, keyPath: sshKeyPath }), cmd];
-      const { stdout } = await spawnPipe("ssh", sshArgs, imgBuf, { timeoutMs: 12_000, spawnImpl });
-      return parseTsvOcr(stdout, { maxElements });
+  const ocrCache = new Map();
+  const ocrImageBuffer = async (imgBuf, { maxElements = 80, coordScale = 1 } = {}) => {
+    const hash = crypto.createHash("sha256").update(imgBuf).digest("hex").slice(0, 16);
+    const cacheKey = `${hash}:${maxElements}:${coordScale}`;
+    const hit = ocrCache.get(cacheKey);
+    if (hit) return hit;
+    let els;
+    if (ocrImpl) {
+      els = parseTsvOcr(await ocrImpl(imgBuf), { maxElements, coordScale });
+    } else {
+      const cmd = "OMP_THREAD_LIMIT=1 tesseract stdin stdout --psm 11 tsv 2>/dev/null";
+      if (sshPort > 0) {
+        const sshArgs = [...buildSshArgs({ host: sshHost, port: sshPort, user: sshUser, keyPath: sshKeyPath }), cmd];
+        const { stdout } = await spawnPipe("ssh", sshArgs, imgBuf, { timeoutMs: 12_000, spawnImpl });
+        els = parseTsvOcr(stdout, { maxElements, coordScale });
+      } else {
+        const { stdout } = await spawnPipe("tesseract", ["stdin", "stdout", "--psm", "11", "tsv"], imgBuf, { timeoutMs: 12_000, spawnImpl });
+        els = parseTsvOcr(stdout, { maxElements, coordScale });
+      }
     }
-    const { stdout } = await spawnPipe("tesseract", ["stdin", "stdout", "--psm", "11", "tsv"], imgBuf, { timeoutMs: 12_000, spawnImpl });
-    return parseTsvOcr(stdout, { maxElements });
+    if (ocrCache.size > 16) ocrCache.clear();
+    ocrCache.set(cacheKey, els);
+    return els;
   };
 
   const sendKeyAction = async (clean, k, action = "press", { after = "none" } = {}) => {
@@ -393,12 +416,12 @@ export function createX86SimDriver({
         } catch {}
       }
       if (retailErr) {
-        // Retail macOS honest fallback: 1:1 1280x800 OCR + running GUI processes
+        // Retail macOS fast fallback: scale=3 (853x533 JPEG, 2.25x fewer pixels, scaled x1.5 back to 1280x800) + frame-hash cache + running GUI processes
         const [imgBuf, procRes] = await Promise.all([
-          driver.screenshot(clean, { format: "jpeg" }),
+          driver.screenshot(clean, { format: "jpeg", scale: 3 }),
           driver.processes(clean).catch(() => ({ ok: false, processes: [] })),
         ]);
-        const elements = await ocrImageBuffer(imgBuf, { maxElements }).catch(() => []);
+        const elements = await ocrImageBuffer(imgBuf, { maxElements, coordScale: 1.5 }).catch(() => []);
         const snapLines = elements.map((e) => `${e.ref} [${e.role}] "${e.name}" (${e.cx},${e.cy})`);
         const apps = (procRes.processes || [])
           .filter((p) => /\.app\/|Finder|Dock|WindowServer|SystemUIServer|Safari|Terminal|TextEdit|oge-native/i.test(`${p.name || ""} ${p.path || ""}`))
@@ -420,17 +443,19 @@ export function createX86SimDriver({
       return { ok: true, phone: clean, method: "ax-tree", snapshot: stdout.trim(), transport: "cli" };
     },
 
-    async screenshot(phone, { format = "png", waitFreshMs = 0, settle = false } = {}) {
+    async screenshot(phone, { format = "png", waitFreshMs = 0, settle = false, scale = 0 } = {}) {
       const clean = validatePhoneName(phone);
       const fmt = format === "jpeg" ? "jpeg" : "png";
       if (hasMcp()) {
         try {
           const wms = Number(waitFreshMs) > 0 ? Math.min(5000, Math.trunc(Number(waitFreshMs))) : 0;
+          const sc = Number(scale) >= 1 ? Math.min(8, Math.trunc(Number(scale))) : 0;
           const r = await mcpCall("screenshot", {
             phone: clean,
             format: fmt,
             settle: Boolean(settle),
             ...(wms > 0 ? { fresh: wms } : {}),
+            ...(sc > 0 ? { scale: sc } : {}),
           }, { timeoutMs: 15_000 });
           const img = (r?.content || []).find((c) => c.type === "image" && c.data);
           if (img) {
@@ -596,17 +621,22 @@ export function createX86SimDriver({
         } catch {}
       }
       if (retailErr) {
-        // Honest HID key synthesis fallback for retail macOS (x86Sim `key` accepts any single US ASCII char + space/return/tab).
+        // Honest HID key synthesis fallback for retail macOS: explicitly uses shift+<base> for shifted US chars
+        // and paces keys by 18ms so macOS HID queue never drops or un-shifts characters.
+        const pace = () => (mcpCallOverride ? Promise.resolve() : new Promise((r) => setTimeout(r, 18)));
         let typed = 0;
         let skippedNonAscii = 0;
         for (const ch of str) {
           if (ch === "\r") continue;
-          if (ch === " ") { await sendKeyAction(clean, "space", "press"); typed++; }
-          else if (ch === "\n") { await sendKeyAction(clean, "return", "press"); typed++; }
-          else if (ch === "\t") { await sendKeyAction(clean, "tab", "press"); typed++; }
+          if (ch === " ") { await sendKeyAction(clean, "space", "press"); typed++; await pace(); }
+          else if (ch === "\n") { await sendKeyAction(clean, "return", "press"); typed++; await pace(); }
+          else if (ch === "\t") { await sendKeyAction(clean, "tab", "press"); typed++; await pace(); }
+          else if (/^[A-Z]$/.test(ch)) { await sendKeyAction(clean, `shift+${ch.toLowerCase()}`, "press"); typed++; await pace(); }
+          else if (Object.hasOwn(SHIFTED_US_MAP, ch)) { await sendKeyAction(clean, `shift+${SHIFTED_US_MAP[ch]}`, "press"); typed++; await pace(); }
           else if (ch.charCodeAt(0) >= 33 && ch.charCodeAt(0) <= 126) {
             await sendKeyAction(clean, ch, "press");
             typed++;
+            await pace();
           } else {
             skippedNonAscii++;
           }
@@ -777,6 +807,54 @@ export function createX86SimDriver({
         return { ok: true, phone: clean, limit: lim, output: out, transport: "hub-mcp" };
       }
       throw new Error("network requires x86Sim Hub MCP fast path");
+    },
+
+    async saved(phone, { action = "list", name = "", newPhone = "", replace = true } = {}) {
+      const clean = validatePhoneName(phone);
+      const act = String(action || "list").toLowerCase();
+      if (!["list", "save", "restore", "delete"].includes(act)) throw new Error(`invalid saved action: ${action}`);
+      if (hasMcp()) {
+        const args = {
+          action: act,
+          ...(act === "save" || act === "restore" ? { phone: clean } : {}),
+          ...(name ? { name: String(name) } : {}),
+          ...(act === "restore" ? { new_phone: String(newPhone || clean), replace: Boolean(replace) } : {}),
+          ...(act === "save" && replace ? { replace: true } : {}),
+        };
+        const r = await mcpCall("sim_saved", args, { timeoutMs: 45_000 });
+        const out = extractText(r).trim();
+        if (r?.isError) return { ok: false, phone: clean, action: act, name, error: out, transport: "hub-mcp" };
+        const parsed = tryJson(out);
+        return { ok: true, phone: clean, action: act, name, data: parsed || out, transport: "hub-mcp" };
+      }
+      const cliArgs = act === "list"
+        ? ["saved", "list", "--json"]
+        : act === "save"
+          ? ["saved", "save", clean, String(name), ...(replace ? ["--replace"] : [])]
+          : act === "restore"
+            ? ["saved", "restore", String(name), String(newPhone || clean), ...(replace ? ["--replace"] : [])]
+            : ["saved", "delete", String(name)];
+      const { stdout } = await run(cliArgs, { timeoutMs: 45_000 });
+      return { ok: true, phone: clean, action: act, name, data: tryJson(stdout.trim()) || stdout.trim(), transport: "cli" };
+    },
+
+    async recordVideo(phone, { action = "status", path: outPath = "", secs = 0, maxSecs = 60, codec = "h264" } = {}) {
+      const clean = validatePhoneName(phone);
+      const act = String(action || "status").toLowerCase();
+      if (!["start", "stop", "status"].includes(act)) throw new Error(`invalid recordVideo action: ${action}`);
+      if (hasMcp()) {
+        const r = await mcpCall("sim_record_video", {
+          phone: clean,
+          action: act,
+          ...(outPath ? { path: String(outPath) } : {}),
+          ...(secs > 0 ? { secs: Math.min(120, Number(secs)) } : {}),
+          ...(act === "start" ? { max_secs: Math.min(120, Number(maxSecs) || 60), codec } : {}),
+        }, { timeoutMs: 20_000 });
+        const out = extractText(r).trim();
+        if (r?.isError) return { ok: false, phone: clean, action: act, error: out, transport: "hub-mcp" };
+        return { ok: true, phone: clean, action: act, data: tryJson(out) || out, transport: "hub-mcp" };
+      }
+      throw new Error("recordVideo requires x86Sim Hub MCP fast path");
     },
 
     async batch(phone, steps, { after = "none" } = {}) {

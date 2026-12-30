@@ -307,6 +307,7 @@
         "scripts/vm/arm64-pool.sh",
         "scripts/vm/build-win11-unattend.py",
         "scripts/vm/linux-ui.py",
+        "scripts/vm/macos-desktop-agent.pl",
         "scripts/vm/qmp-ctl.py",
         "scripts/vm/setup-5platforms.sh",
         "scripts/vm/systemd/arm64-vm@.service",

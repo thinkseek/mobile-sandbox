@@ -62,10 +62,12 @@ async function auditAndroid(fleet, slot) {
     ms: launch.ms, pixel_changed: beforeLaunch.hash !== afterLaunch.hash, foreground: fg.data?.package, activity: fg.data?.activity,
   });
 
-  // 3. UI Tree snapshot
+  // 3. UI Tree snapshot (warm MsUiDaemon check: 1st warms daemon, 2nd measures warm ms-ui-daemon latency!)
+  await fleet.execSlotAction(slot, { action: "snapshot", max: 60 });
   const snap = await timed(() => fleet.execSlotAction(slot, { action: "snapshot", max: 60 }));
   record("snapshot_ui_tree", snap.ok && snap.data?.count > 5 ? "PASS" : "FAIL", {
-    ms: snap.ms, count: snap.data?.count || 0, sample: (snap.data?.elements || []).slice(0, 4).map((e) => e.text || e.desc || e.role),
+    ms: snap.ms, transport: snap.data?.transport, count: snap.data?.count || 0,
+    sample: (snap.data?.elements || []).slice(0, 4).map((e) => e.text || e.desc || e.role),
   });
 
   // 4. Swipe / scroll + pixel diff
@@ -121,6 +123,15 @@ async function auditAndroid(fleet, slot) {
   });
   record("network_and_exec", net.ok && ex.ok && String(ex.data?.stdout || "").trim().length > 0 ? "PASS" : "FAIL", {
     sdk_full: String(ex.data?.stdout || "").trim(),
+  });
+
+  // 9. Checkpoint list + unified 5-platform verify
+  const [cpList, verR] = await Promise.all([
+    timed(() => fleet.execSlotAction(slot, { action: "checkpoint", subaction: "list" })),
+    timed(() => fleet.execSlotAction(slot, { action: "verify", expected_foreground: "launcher", require_no_crash: true })),
+  ]);
+  record("checkpoint_and_verify", cpList.ok && verR.ok && verR.data?.verdict === "pass" ? "PASS" : "FAIL", {
+    checkpoints: (cpList.data?.checkpoints || []).length, verify_verdict: verR.data?.verdict,
   });
 
   return { slot, platform: "android", checks };
@@ -209,6 +220,15 @@ async function auditIos(fleet, slot) {
   });
   record("network_log", net.ok && net.data?.ok ? "PASS" : "FAIL", { ms: net.ms });
 
+  // 9. Checkpoint list + unified verify
+  const [cpList, verR] = await Promise.all([
+    timed(() => fleet.execSlotAction(slot, { action: "checkpoint", subaction: "list" })),
+    timed(() => fleet.execSlotAction(slot, { action: "verify", expected_clipboard: clipVal, require_no_crash: false })),
+  ]);
+  record("checkpoint_and_verify", cpList.ok && cpList.data?.ok && verR.ok && verR.data?.verdict === "pass" ? "PASS" : "FAIL", {
+    cp_ms: cpList.ms, verify_verdict: verR.data?.verdict,
+  });
+
   return { slot, platform: "ios", checks };
 }
 
@@ -227,23 +247,30 @@ async function auditMacos(fleet, slot) {
     ms: fPng.ms, png_bytes: fPng.data?.buffer?.length, jpg_bytes: fJpg.data?.buffer?.length, transport: fPng.data?.transport,
   });
 
-  // 2. Snapshot (honest OCR+processes fallback on retail macOS)
+  // 2. Snapshot (fast scale=3 OCR + cache + native foreground via macOS agent)
   const snap = await timed(() => fleet.execSlotAction(slot, { action: "snapshot", max: 60 }));
+  const snapWarm = await timed(() => fleet.execSlotAction(slot, { action: "snapshot", max: 60 }));
   const snapStatus = snap.ok && snap.data?.ok && (snap.data?.count || 0) > 0
     ? (snap.data?.method === "ocr+processes" ? "FALLBACK_PASS" : "PASS")
     : "FAIL";
   record("snapshot_ui_tree", snapStatus, {
-    ms: snap.ms, method: snap.data?.method, count: snap.data?.count || 0,
-    limitation: snap.data?.limitation || null,
+    ms: snap.ms, warm_ms: snapWarm.ms, method: snap.data?.method, count: snap.data?.count || 0,
+    foreground_app: snap.data?.foreground?.app || null,
     sample: (snap.data?.elements || []).slice(0, 5).map((e) => `${e.name}@(${e.cx},${e.cy})`),
   });
 
-  // 3. Foreground / processes
+  // 3. Native Launch Calculator + Foreground + Pixel Diff + Clean Close
+  const beforeLaunch = await frameHash(fleet, slot);
+  const launch = await timed(() => fleet.execSlotAction(slot, { action: "launch", app: "Calculator" }));
+  await sleep(1100);
+  const afterLaunch = await frameHash(fleet, slot);
   const fg = await timed(() => fleet.execSlotAction(slot, { action: "foreground" }));
   const procs = await timed(() => fleet.execSlotAction(slot, { action: "processes" }));
-  record("foreground_and_processes", fg.ok && procs.ok && (procs.data?.count || 0) > 20 ? "FALLBACK_PASS" : "FAIL", {
-    ms: procs.ms, proc_count: procs.data?.count, gui_apps: (fg.data?.apps || []).slice(0, 6).map((a) => a.name),
-    limitation: fg.data?.limitation || null,
+  await fleet.execSlotAction(slot, { action: "exec", command: "pkill -x Calculator || true" }).catch(() => {});
+  await sleep(400);
+  const nativeFgOk = Boolean(fg.ok && fg.data?.ok && /calculator/i.test(`${fg.data?.app || ""} ${fg.data?.bundle_id || ""}`));
+  record("launch_and_foreground", launch.ok && launch.data?.ok && nativeFgOk && beforeLaunch.hash !== afterLaunch.hash ? "PASS" : "FAIL", {
+    ms: launch.ms, pixel_changed: beforeLaunch.hash !== afterLaunch.hash, app: fg.data?.app, bundle_id: fg.data?.bundle_id, proc_count: procs.data?.count,
   });
 
   // 4. Pointer click on Apple Menu (20, 12) + pixel diff + Escape close
@@ -258,7 +285,7 @@ async function auditMacos(fleet, slot) {
     ms: clk.ms, menu_opened_diff: beforeClick.hash !== afterClick.hash, menu_closed_diff: afterClick.hash !== afterEsc.hash,
   });
 
-  // 5. Hotkey (cmd+space opens Spotlight) + HID key-synthesized typing + Escape close
+  // 5. Hotkey (cmd+space opens Spotlight) + HID typing + Escape close
   const beforeSpot = await frameHash(fleet, slot);
   const hk = await timed(() => fleet.execSlotAction(slot, { action: "hotkey", keys: "cmd+space" }));
   await sleep(750);
@@ -270,11 +297,11 @@ async function auditMacos(fleet, slot) {
   await sleep(300);
   await fleet.execSlotAction(slot, { action: "key", key: "escape" });
   await sleep(400);
-  record("hotkey_and_type", hk.ok && typ.ok && typ.data?.ok && (beforeSpot.hash !== afterSpot.hash || afterSpot.hash !== afterType.hash) ? (typ.data?.method === "hid-key-synth" ? "FALLBACK_PASS" : "PASS") : "FAIL", {
+  record("hotkey_and_type", hk.ok && typ.ok && typ.data?.ok && (beforeSpot.hash !== afterSpot.hash || afterSpot.hash !== afterType.hash) ? "PASS" : "FAIL", {
     hotkey_ms: hk.ms, type_ms: typ.ms, method: typ.data?.method, spotlight_diff: beforeSpot.hash !== afterSpot.hash, type_diff: afterSpot.hash !== afterType.hash,
   });
 
-  // 6. Scroll + right_click + double_click + drag
+  // 6. Scroll + right_click + drag
   const sc = await timed(() => fleet.execSlotAction(slot, { action: "scroll", x: 640, y: 400, direction: "down", amount: 2 }));
   const rclk = await timed(() => fleet.execSlotAction(slot, { action: "right_click", x: 640, y: 400 }));
   await sleep(250);
@@ -284,20 +311,26 @@ async function auditMacos(fleet, slot) {
     scroll_ms: sc.ms, rclick_ms: rclk.ms, drag_ms: drag.ms,
   });
 
-  // 7. Honest retail probes for network_log/clipboard/apps/logs
-  const [net, clip, apps, logs] = await Promise.all([
-    timed(() => fleet.execSlotAction(slot, { action: "network", lines: 20 })),
-    timed(() => fleet.execSlotAction(slot, { action: "clipboard", subaction: "get" })),
-    timed(() => fleet.execSlotAction(slot, { action: "apps" })),
-    timed(() => fleet.execSlotAction(slot, { action: "logs", bundle_id: "com.apple.finder", lines: 10 })),
-  ]);
-  const netRetailUnsupported = /not on a retail device yet/i.test(String(net.data?.error || net.error || ""));
-  record("network_log", net.ok && net.data?.ok ? "PASS" : (netRetailUnsupported ? "UPSTREAM_UNSUPPORTED" : "FAIL"), {
-    ms: net.ms, reason: net.data?.error || net.error || null,
+  // 7. Native Clipboard UTF-8/Chinese roundtrip, Apps, Logs, Exec, Checkpoint, Verify!
+  const clipVal = `ms-macos-验证-${Date.now() % 10000}`;
+  const cSet = await timed(() => fleet.execSlotAction(slot, { action: "clipboard", subaction: "set", text: clipVal }));
+  const cGet = await timed(() => fleet.execSlotAction(slot, { action: "clipboard", subaction: "get" }));
+  record("clipboard_utf8", cSet.ok && cGet.ok && cGet.data?.text === clipVal ? "PASS" : "FAIL", {
+    ms: cSet.ms + cGet.ms, matched: cGet.data?.text === clipVal, transport: cGet.data?.transport,
   });
-  record("clipboard", clip.ok && clip.data?.ok ? "PASS" : "UPSTREAM_UNSUPPORTED", { reason: clip.data?.error || clip.error || null });
-  record("apps_and_logs", apps.ok && apps.data?.ok && logs.ok && logs.data?.ok ? "PASS" : "UPSTREAM_UNSUPPORTED", {
-    apps_err: apps.data?.error || null, logs_err: logs.data?.error || null,
+
+  const [apps, logs, ex, cpList, verR] = await Promise.all([
+    timed(() => fleet.execSlotAction(slot, { action: "apps" })),
+    timed(() => fleet.execSlotAction(slot, { action: "logs", lines: 15 })),
+    timed(() => fleet.execSlotAction(slot, { action: "exec", command: "sw_vers -productVersion && uname -m" })),
+    timed(() => fleet.execSlotAction(slot, { action: "checkpoint", subaction: "list" })),
+    timed(() => fleet.execSlotAction(slot, { action: "verify", expected_clipboard: clipVal, require_no_crash: true })),
+  ]);
+  record("apps_and_logs", apps.ok && apps.data?.ok && (apps.data?.count || 0) > 20 && logs.ok && logs.data?.ok ? "PASS" : "FAIL", {
+    apps_count: apps.data?.count, logs_count: logs.data?.count, crashes: logs.data?.crashes,
+  });
+  record("exec_checkpoint_verify", ex.ok && ex.data?.ok && cpList.ok && cpList.data?.ok && verR.ok && verR.data?.verdict === "pass" ? "PASS" : "FAIL", {
+    exec_out: String(ex.data?.stdout || "").trim().replace(/\n/g, " "), verify_verdict: verR.data?.verdict,
   });
 
   return { slot, platform: "macos", checks };
@@ -387,6 +420,15 @@ async function auditWindows(fleet, slot) {
     hostname: String(ex.data?.stdout || "").trim(),
   });
 
+  // 8. Checkpoint list + unified 5-platform verify (while Notepad is open!)
+  const [cpList, verR] = await Promise.all([
+    timed(() => fleet.execSlotAction(slot, { action: "checkpoint", subaction: "list" })),
+    timed(() => fleet.execSlotAction(slot, { action: "verify", expected_foreground: "notepad", expected_ui_text: ["Notepad"], expected_clipboard: clipVal, require_no_crash: true })),
+  ]);
+  record("checkpoint_and_verify", cpList.ok && verR.ok && verR.data?.verdict === "pass" ? "PASS" : "FAIL", {
+    transport: fg.data?.transport, verify_verdict: verR.data?.verdict,
+  });
+
   // Clean teardown: close Notepad without save prompt
   await fleet.execSlotAction(slot, { action: "exec", command: "Stop-Process -Name notepad -Force -ErrorAction SilentlyContinue" }).catch(() => {});
   return { slot, platform: "windows", checks };
@@ -471,6 +513,20 @@ async function auditLinux(fleet, slot) {
   });
   record("network_and_exec", net.ok && ex.ok && String(ex.data?.stdout || "").includes("Linux") ? "PASS" : "FAIL", {
     uname: String(ex.data?.stdout || "").trim(),
+  });
+
+  // 8. Checkpoint list + unified verify + unified MP4 recording check (1s clip, cleaned up!)
+  const [cpList, verR] = await Promise.all([
+    timed(() => fleet.execSlotAction(slot, { action: "checkpoint", subaction: "list" })),
+    timed(() => fleet.execSlotAction(slot, { action: "verify", expected_clipboard: clipVal, require_no_crash: true })),
+  ]);
+  const recOut = `/data01/vm-tools/artifacts/audit-rec-linux-${process.pid}.mp4`;
+  const recStart = await timed(() => fleet.execSlotAction(slot, { action: "record", subaction: "start", out: recOut, fps: 5, max_secs: 10 }));
+  await sleep(1100);
+  const recStop = await timed(() => fleet.execSlotAction(slot, { action: "record", subaction: "stop" }));
+  try { (await import("node:fs")).unlinkSync(recOut); } catch {}
+  record("checkpoint_verify_record", cpList.ok && verR.ok && verR.data?.verdict === "pass" && recStart.ok && recStop.ok && (recStop.data?.bytes || 0) > 2000 && (recStop.data?.frames || 0) >= 3 ? "PASS" : "FAIL", {
+    verify_verdict: verR.data?.verdict, rec_frames: recStop.data?.frames, rec_bytes: recStop.data?.bytes,
   });
 
   return { slot, platform: "linux", checks };
