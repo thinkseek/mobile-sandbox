@@ -277,7 +277,7 @@ EOF
       drive_args=(
         -object "iothread,id=iothread0"
         -drive "file=$dir/disk.qcow2,format=qcow2,if=none,id=hd0,cache=none,aio=native,discard=unmap,detect-zeroes=unmap"
-        -device "virtio-blk-pci,drive=hd0,iothread=iothread0,num-queues=4"
+        -device "virtio-blk-pci,drive=hd0,iothread=iothread0,num-queues=4,bootindex=1"
         -object "rng-random,filename=/dev/urandom,id=rng0"
         -device "virtio-rng-pci,rng=rng0"
       )
