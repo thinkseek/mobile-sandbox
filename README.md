@@ -75,6 +75,7 @@ mobile-sandbox vm --help
 
 ```bash
 mobile-sandbox vm status [--fresh] [--json]                     # 查看全部槽位 STATE / CPU% / RAM / ACTIVE / BUSY(N% CPU) / 租约
+mobile-sandbox vm capabilities [slot]                           # 查看各平台能力矩阵、viewport 坐标单位与真实限制
 mobile-sandbox vm claim ios-1 --by agent-a --purpose "e2e" --ttl 60
 mobile-sandbox vm release ios-1 --by agent-a
 mobile-sandbox vm batch --json '[{"slot":"ios-1","op":"screenshot","format":"jpeg","fresh":true},{"slot":"win11-21","action":"foreground"}]'
@@ -84,6 +85,7 @@ mobile-sandbox vm batch --json '[{"slot":"ios-1","op":"screenshot","format":"jpe
 
 ```bash
 mobile-sandbox vm screenshot win11-21 --out ./win.png --fresh   # 绕过缓存即时抓帧（不阻塞等待动画）
+mobile-sandbox vm screenshot macos-1 --som --out ./macos-som.png # 服务端全 5 平台零依赖 Set-of-Marks 编号框叠加
 mobile-sandbox vm screenshot ios-1 --format jpeg --fresh --settle --out ./ios.jpg
 mobile-sandbox vm snapshot linux-11 --max 60 --table            # 输出编号 UI 节点表（@eN / @oN / @wN）
 mobile-sandbox vm foreground macos-1                            # 别名: fg
@@ -105,8 +107,9 @@ mobile-sandbox vm click win11-21 "Text Editor"
 mobile-sandbox vm click macos-1 @w1                             # 点原生 CGWindowList 窗口
 mobile-sandbox vm click linux-11 @e1 --right                    # 或 vm right-click / vm double-click
 
-# 像素坐标、拖拽、滑屏与滚轮
+# 像素坐标、统一 0..1000 归一化坐标、单往返动作效果信封、拖拽、滑屏与滚轮
 mobile-sandbox vm tap android-a1 270 202
+mobile-sandbox vm click macos-1 500 500 --norm --observe diff   # 0..1000 统一坐标 + 单往返返回 frame_changed / foreground / ui_diff
 mobile-sandbox vm swipe ios-1 up
 mobile-sandbox vm scroll win11-21 down --amount 3 --x 960 --y 540
 mobile-sandbox vm drag linux-11 400 300 600 300 --steps 8
@@ -159,7 +162,7 @@ mobile-sandbox vm action android-a1 --json '{"action":"foreground"}'
 ```bash
 npm run doctor              # 探测全部 5 平台（KVM / QEMU / OVMF / swtpm / ADB / x86Sim Hub / 黄金底包）
 npm run vms                 # 查看 19 槽位实时状态、CPU/内存、连接数、BUSY 负载与租约
-npm run check:ci            # 完整本地 CI（bash/python/perl 语法 + 88 单测 + Registry + Cairn Z3 校验与 lint）
+npm run check:ci            # 完整本地 CI（bash/python/perl 语法 + 89 单测 + Registry + Cairn Z3 校验与 lint）
 npm run audit:5platforms    # 5 平台 67 项全量 Action × Observation 实机矩阵验收（含语义点击/文件互传/录屏/验证）
 npm run e2e:5platforms      # 5 平台基础联调与 /vms/batch 验活
 npm run e2e:android         # Android 10 项 stdio MCP -> gRPC -> Cairn 闭环验活

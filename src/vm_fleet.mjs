@@ -40,18 +40,33 @@ import {
   sshExec,
 } from "./driver_desktop.mjs";
 import { createX86SimDriver, shellQuote } from "./driver_x86sim.mjs";
+import {
+  PLATFORM_CAPABILITIES,
+  computeFrameHash,
+  computeUiDiff,
+  getPlatformCapabilities,
+  normalizeForegroundResult,
+  normalizeSnapshotElements,
+  probeImageDimensions,
+  rankTargetCandidates,
+  renderCrossPlatformSom,
+  resolveNorm1000Coords,
+  resolveSlotViewport,
+} from "./vm_contract.mjs";
 
 const execFileAsync = promisify(execFile);
 
+export { PLATFORM_CAPABILITIES, getPlatformCapabilities };
 export const VM_PLATFORMS = Object.freeze(["android", "ios", "macos", "windows", "linux"]);
 export const VM_CONTROL_ACTIONS = Object.freeze([
-  "screenshot", "snapshot", "foreground",
+  "capabilities", "screenshot", "snapshot", "foreground",
   "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
   "type", "key", "hotkey", "button", "launch", "clipboard", "location",
   "logs", "processes", "apps", "network",
   "checkpoint", "verify", "record", "file_push", "file_pull", "exec", "batch",
 ]);
-const READ_ONLY_ACTIONS = new Set(["snapshot", "foreground", "logs", "processes", "apps", "network", "verify", "file_pull"]);
+const READ_ONLY_ACTIONS = new Set(["capabilities", "snapshot", "foreground", "logs", "processes", "apps", "network", "verify", "file_pull"]);
+const INTERACTIVE_WRITE_ACTIONS = new Set(["tap", "click", "double_click", "right_click", "swipe", "scroll", "drag", "type", "key", "hotkey", "button", "launch"]);
 const CHECKPOINT_NAME_RE = /^[a-zA-Z0-9._-]{1,48}$/;
 const MAX_FILE_TRANSFER_BYTES = 8 * 1024 * 1024;
 
@@ -825,7 +840,7 @@ export function createVmFleetManager(opts = {}) {
     throw Object.assign(new Error(`unknown slot: ${slot}`), { status: 404, code: "slot_not_found" });
   };
 
-  const captureSlotFrame = async (slot, { format = "png", width = 0, height = 0, fresh = false, settle = false, source = "auto" } = {}) => {
+  const captureSlotFrame = async (slot, { format = "png", width = 0, height = 0, fresh = false, settle = false, source = "auto", som = false } = {}) => {
     const t = resolveSlotTarget(slot);
     const fmt = (format === "jpeg" || format === "rgb888") ? format : "png";
     const w = width > 0 ? Math.min(2560, Math.trunc(Number(width))) : 0;
@@ -833,87 +848,109 @@ export function createVmFleetManager(opts = {}) {
     const epoch = frameEpochs.get(slot) || 0;
     const cacheKey = `${slot}|${fmt}|${w}x${h}`;
 
+    let frame = null;
     if (!fresh && frameCacheMs > 0) {
       const hit = frameCache.get(cacheKey);
       if (hit && hit.epoch === epoch && Date.now() - hit.at <= frameCacheMs) {
-        return { ...hit.frame, cached: true };
+        frame = { ...hit.frame, cached: true };
       }
     }
 
-    let frame;
-    if (t.platform === "ios" || t.platform === "macos") {
-      const xFmt = fmt === "jpeg" ? "jpeg" : "png";
-      // Decouple `fresh` (bypass local frameCache) from `settle` (620ms animation wait):
-      // instant live framebuffer reads drop from ~675ms -> ~24-58ms while keeping opt-in `settle: true`.
-      const buf = await t.driver.screenshot(t.phone, { format: xFmt, settle: Boolean(settle) });
-      frame = {
-        buffer: buf,
-        format: xFmt,
-        contentType: xFmt === "jpeg" ? "image/jpeg" : "image/png",
-        cached: false,
-        transport: t.driver.hubFastPath ? "x86sim-hub-mcp" : "x86sim-cli",
-      };
-    } else if (t.platform === "windows" || t.platform === "linux") {
-      const dFmt = fmt === "rgb888" ? "rgb888" : "png";
-      let captured = null;
-      if (useFastPools && source !== "qmp" && t.vncPort) {
-        try {
-          const vnc = getVncClient(slot, t.vncPort);
-          captured = await vnc.capture({ format: dFmt, width: w, height: h, waitDirtyMs: fresh ? 15 : 0 });
-          captured.transport = "vnc-rfb";
-        } catch {}
+    if (!frame) {
+      if (t.platform === "ios" || t.platform === "macos") {
+        const xFmt = fmt === "jpeg" ? "jpeg" : "png";
+        const buf = await t.driver.screenshot(t.phone, { format: xFmt, settle: Boolean(settle) });
+        frame = {
+          buffer: buf,
+          format: xFmt,
+          contentType: xFmt === "jpeg" ? "image/jpeg" : "image/png",
+          cached: false,
+          transport: t.driver.hubFastPath ? "x86sim-hub-mcp" : "x86sim-cli",
+        };
+      } else if (t.platform === "windows" || t.platform === "linux") {
+        const dFmt = fmt === "rgb888" ? "rgb888" : "png";
+        let captured = null;
+        if (useFastPools && source !== "qmp" && t.vncPort) {
+          try {
+            const vnc = getVncClient(slot, t.vncPort);
+            captured = await vnc.capture({ format: dFmt, width: w, height: h, waitDirtyMs: fresh ? 15 : 0 });
+            captured.transport = "vnc-rfb";
+          } catch {}
+        }
+        if (!captured) {
+          if (useFastPools) {
+            const qmp = getQmpClient(slot, t.qmpSock);
+            captured = await qmp.capture({ format: dFmt, width: w, height: h });
+            captured.transport = "qmp-persistent";
+          } else {
+            const sockDir = path.dirname(t.qmpSock);
+            const png = await qmpScreenshotPng(t.qmpSock, { ...(fs.existsSync(sockDir) ? { tmpDir: sockDir } : {}), width: w, height: h });
+            captured = { buffer: png, format: "png", cached: false, transport: "qmp" };
+          }
+        }
+        frame = {
+          buffer: captured.buffer,
+          width: captured.width || 0,
+          height: captured.height || 0,
+          format: dFmt,
+          contentType: dFmt === "rgb888" ? "application/octet-stream" : "image/png",
+          cached: Boolean(captured.cached),
+          transport: captured.transport,
+        };
+      } else if (t.platform === "android") {
+        if (useFastPools && t.grpcPort) {
+          try {
+            const grpc = getAndroidGrpc(slot, t);
+            const gw = w || 540, gh = h || 960;
+            const fmtCode = fmt === "rgb888" ? 2 : 0;
+            const buf = await grpc.getScreenshot({ width: gw, height: gh, format: fmtCode });
+            frame = {
+              buffer: buf,
+              width: gw,
+              height: gh,
+              format: fmtCode === 2 ? "rgb888" : "png",
+              contentType: fmtCode === 2 ? "application/octet-stream" : "image/png",
+              cached: false,
+              transport: "android-grpc",
+            };
+          } catch {}
+        }
+        if (!frame) {
+          const { stdout } = await execFileImpl(cfg.adbBin, ["-s", t.serial, "exec-out", "screencap", "-p"], {
+            encoding: "buffer", timeout: 15_000, maxBuffer: 16 * 1024 * 1024,
+          });
+          if (!Buffer.isBuffer(stdout) || stdout.length < 32) throw new Error("empty Android screencap");
+          frame = { buffer: stdout, format: "png", contentType: "image/png", cached: false, transport: "adb-screencap" };
+        }
+      } else {
+        throw Object.assign(new Error(`screenshot unsupported for ${slot}`), { status: 400, code: "unsupported_platform" });
       }
-      if (!captured) {
-        if (useFastPools) {
-          const qmp = getQmpClient(slot, t.qmpSock);
-          captured = await qmp.capture({ format: dFmt, width: w, height: h });
-          captured.transport = "qmp-persistent";
-        } else {
-          const sockDir = path.dirname(t.qmpSock);
-          const png = await qmpScreenshotPng(t.qmpSock, { ...(fs.existsSync(sockDir) ? { tmpDir: sockDir } : {}), width: w, height: h });
-          captured = { buffer: png, format: "png", cached: false, transport: "qmp" };
+      if (!frame.width || !frame.height) {
+        const dims = probeImageDimensions(frame.buffer, frame.format);
+        if (dims.width && dims.height) {
+          frame.width = dims.width;
+          frame.height = dims.height;
         }
       }
-      frame = {
-        buffer: captured.buffer,
-        width: captured.width || 0,
-        height: captured.height || 0,
-        format: dFmt,
-        contentType: dFmt === "rgb888" ? "application/octet-stream" : "image/png",
-        cached: Boolean(captured.cached),
-        transport: captured.transport,
-      };
-    } else if (t.platform === "android") {
-      if (useFastPools && t.grpcPort) {
-        try {
-          const grpc = getAndroidGrpc(slot, t);
-          const gw = w || 540, gh = h || 960;
-          const fmtCode = fmt === "rgb888" ? 2 : 0;
-          const buf = await grpc.getScreenshot({ width: gw, height: gh, format: fmtCode });
-          frame = {
-            buffer: buf,
-            width: gw,
-            height: gh,
-            format: fmtCode === 2 ? "rgb888" : "png",
-            contentType: fmtCode === 2 ? "application/octet-stream" : "image/png",
-            cached: false,
-            transport: "android-grpc",
-          };
-        } catch {}
+      frame.frame_hash = computeFrameHash(frame.buffer);
+      frame.viewport = resolveSlotViewport(t.platform, {
+        lastViewport: lastViewportBySlot.get(slot),
+        pixelWidth: frame.width || 0,
+        pixelHeight: frame.height || 0,
+      });
+      if (frameCacheMs > 0 && (frameEpochs.get(slot) || 0) === epoch) {
+        frameCache.set(cacheKey, { at: Date.now(), epoch, frame });
       }
-      if (!frame) {
-        const { stdout } = await execFileImpl(cfg.adbBin, ["-s", t.serial, "exec-out", "screencap", "-p"], {
-          encoding: "buffer", timeout: 15_000, maxBuffer: 16 * 1024 * 1024,
-        });
-        if (!Buffer.isBuffer(stdout) || stdout.length < 32) throw new Error("empty Android screencap");
-        frame = { buffer: stdout, format: "png", contentType: "image/png", cached: false, transport: "adb-screencap" };
-      }
-    } else {
-      throw Object.assign(new Error(`screenshot unsupported for ${slot}`), { status: 400, code: "unsupported_platform" });
     }
 
-    if (frameCacheMs > 0 && (frameEpochs.get(slot) || 0) === epoch) {
-      frameCache.set(cacheKey, { at: Date.now(), epoch, frame });
+    if (som && frame.format === "png") {
+      let els = lastSnapshotElements.get(slot);
+      if (!Array.isArray(els) || !els.length) {
+        const snap = await execSlotAction(slot, { action: "snapshot", max: 60 }).catch(() => null);
+        els = Array.isArray(snap?.elements) ? snap.elements : [];
+      }
+      const annotated = renderCrossPlatformSom(frame.buffer, els, frame.viewport);
+      return { ...frame, buffer: annotated, som: true, som_count: els.length, frame_hash: computeFrameHash(annotated) };
     }
     return frame;
   };
@@ -1370,7 +1407,21 @@ export function createVmFleetManager(opts = {}) {
     return res;
   };
 
-  const execSlotAction = async (slot, payload = {}) => {
+  const getCapabilities = (slot = "") => {
+    if (!slot) return { ok: true, platforms: PLATFORM_CAPABILITIES };
+    const t = resolveSlotTarget(slot);
+    const cap = getPlatformCapabilities(t.platform);
+    return {
+      ok: true,
+      slot,
+      ...cap,
+      viewport: resolveSlotViewport(t.platform, { lastViewport: lastViewportBySlot.get(slot) }),
+      is_host_vm: Boolean(t.isHostVm),
+      ...(t.role ? { role: t.role } : {}),
+    };
+  };
+
+  const execSlotActionCore = async (slot, t, payload = {}) => {
     const {
       action, target, x: rawX, y: rawY, x2, y2, width, height, text, key, keys, command,
       button = "left", after = "none", steps, direction, amount, dy,
@@ -1381,19 +1432,8 @@ export function createVmFleetManager(opts = {}) {
     let y = rawY;
     let matchedTarget = null;
     const pkgName = payload?.package || bundle_id || bundleId || app || "";
-    const t = resolveSlotTarget(slot);
-    const isReadOnly = READ_ONLY_ACTIONS.has(action)
-      || (action === "clipboard" && (subaction === "get" || mode === "get" || (subaction !== "set" && mode !== "set" && text === undefined)))
-      || (action === "checkpoint" && (subaction === "list" || !subaction))
-      || (action === "record" && String(subaction || mode || "status").toLowerCase() === "status");
-    if (t.isHostVm && !isReadOnly && payload?.allow_host_control !== true) {
-      throw Object.assign(
-        new Error(`slot ${slot} is a protected host VM (${t.role}); mutating actions require allow_host_control`),
-        { status: 403, code: "host_vm_protected", role: t.role },
-      );
-    }
-    if (!isReadOnly) bumpEpoch(slot);
 
+    if (action === "capabilities") return getCapabilities(slot);
     if (action === "verify") return await handleVerify(slot, t, payload);
     if (action === "record") return await handleRecord(slot, { subaction: subaction || mode || "status", out: payload?.out, fps: payload?.fps, max_secs: payload?.max_secs });
     if (action === "file_push" || action === "file_pull") return await handleFileTransfer(slot, t, action, payload);
@@ -1434,7 +1474,18 @@ export function createVmFleetManager(opts = {}) {
         if (t.platform === "ios" && action === "click") {
           return await t.driver.tap(t.phone, target, { after });
         }
-        throw Object.assign(new Error(`target not found on ${slot}: ${target}`), { status: 404, code: "target_not_found" });
+        const curEls = lastSnapshotElements.get(slot) || [];
+        const candidates = rankTargetCandidates(curEls, target, 5);
+        const fg = await execSlotActionCore(slot, t, { action: "foreground" })
+          .then((f) => normalizeForegroundResult(f, t.platform, resolveSlotViewport(t.platform, { lastViewport: lastViewportBySlot.get(slot) })))
+          .catch(() => null);
+        throw Object.assign(new Error(`target not found on ${slot}: ${target}`), {
+          status: 404,
+          code: "target_not_found",
+          candidates,
+          element_count: curEls.length,
+          ...(fg?.ok ? { foreground: { app: fg.app, title: fg.title, bundle_id: fg.bundle_id } } : {}),
+        });
       }
       x = found.cx;
       y = found.cy;
@@ -1979,6 +2030,108 @@ export function createVmFleetManager(opts = {}) {
     throw Object.assign(new Error(`unsupported platform for ${slot}`), { status: 400, code: "unsupported_platform" });
   };
 
+  // Unified Stage 2 wrapper: enforces host-VM protection, norm1000 coordinate conversion,
+  // canonical snapshot/foreground normalization across all 5 platforms, snapshot --diff,
+  // and optional single-RTT Action-Effect Envelope (`observe: "diff" | "full"`).
+  const execSlotAction = async (slot, payload = {}) => {
+    const t = resolveSlotTarget(slot);
+    const action = payload?.action;
+    const subaction = payload?.subaction;
+    const mode = payload?.mode;
+    const isReadOnly = READ_ONLY_ACTIONS.has(action)
+      || (action === "clipboard" && (subaction === "get" || mode === "get" || (subaction !== "set" && mode !== "set" && payload?.text === undefined)))
+      || (action === "checkpoint" && (subaction === "list" || !subaction))
+      || (action === "record" && String(subaction || mode || "status").toLowerCase() === "status");
+    if (t.isHostVm && !isReadOnly && payload?.allow_host_control !== true) {
+      throw Object.assign(
+        new Error(`slot ${slot} is a protected host VM (${t.role}); mutating actions require allow_host_control`),
+        { status: 403, code: "host_vm_protected", role: t.role },
+      );
+    }
+    if (!isReadOnly) bumpEpoch(slot);
+
+    const curViewport = resolveSlotViewport(t.platform, { lastViewport: lastViewportBySlot.get(slot) });
+    const normPayload = resolveNorm1000Coords(payload, curViewport);
+    const prevElements = action === "snapshot" || INTERACTIVE_WRITE_ACTIONS.has(action)
+      ? (Array.isArray(lastSnapshotElements.get(slot)) ? lastSnapshotElements.get(slot).slice() : [])
+      : [];
+
+    const rawObserve = String(payload?.observe || (INTERACTIVE_WRITE_ACTIONS.has(action) && t.platform !== "ios" ? payload?.after : "") || "").toLowerCase();
+    const observeMode = (rawObserve === "diff" || rawObserve === "full") && INTERACTIVE_WRITE_ACTIONS.has(action) ? rawObserve : "";
+    let beforeHash = "";
+    if (observeMode) {
+      const bf = await captureSlotFrame(slot, { format: "png", fresh: false }).catch(() => null);
+      beforeHash = bf?.frame_hash || "";
+    }
+
+    let res = await execSlotActionCore(slot, t, normPayload);
+
+    if (action === "snapshot" && res && typeof res === "object") {
+      const snapVp = resolveSlotViewport(t.platform, { lastViewport: res.viewport || lastViewportBySlot.get(slot) });
+      if (Array.isArray(res.elements)) {
+        const normEls = normalizeSnapshotElements(res.elements, t.platform);
+        lastSnapshotElements.set(slot, normEls);
+        res = {
+          ...res,
+          platform: res.platform || t.platform,
+          viewport: snapVp,
+          count: normEls.length,
+          elements: normEls,
+          ...(payload?.diff ? { ui_diff: computeUiDiff(prevElements, normEls) } : {}),
+        };
+      } else {
+        res = { ...res, platform: res.platform || t.platform, viewport: snapVp };
+      }
+    } else if (action === "foreground" && res && typeof res === "object") {
+      res = normalizeForegroundResult(res, t.platform, resolveSlotViewport(t.platform, { lastViewport: res.viewport || lastViewportBySlot.get(slot) }));
+    }
+
+    if (observeMode && res && typeof res === "object" && res.ok !== false) {
+      const settleStart = Date.now();
+      const maxSettleMs = payload?.settle_ms !== undefined ? Math.max(0, Math.min(3000, Number(payload.settle_ms))) : 360;
+      let afterHash = beforeHash;
+      let prevPollHash = "";
+      let changed = false;
+      if (maxSettleMs > 0) {
+        const deadline = settleStart + maxSettleMs;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, Math.min(60, Math.max(10, deadline - Date.now()))));
+          const af = await captureSlotFrame(slot, { format: "png", fresh: true, settle: false }).catch(() => null);
+          if (!af?.frame_hash) break;
+          afterHash = af.frame_hash;
+          if (beforeHash && afterHash !== beforeHash) changed = true;
+          if (changed && prevPollHash && prevPollHash === afterHash) break;
+          prevPollHash = afterHash;
+        }
+      } else {
+        const af = await captureSlotFrame(slot, { format: "png", fresh: true, settle: false }).catch(() => null);
+        if (af?.frame_hash) {
+          afterHash = af.frame_hash;
+          changed = Boolean(beforeHash && afterHash !== beforeHash);
+        }
+      }
+      const [afterSnap, afterFg] = await Promise.all([
+        execSlotAction(slot, { action: "snapshot", max: 80 }).catch(() => null),
+        execSlotAction(slot, { action: "foreground" }).catch(() => null),
+      ]);
+      const uiDiff = computeUiDiff(prevElements, Array.isArray(afterSnap?.elements) ? afterSnap.elements : []);
+      res = {
+        ...res,
+        effect: {
+          settled_ms: Date.now() - settleStart,
+          frame_changed: changed,
+          before_hash: beforeHash,
+          after_hash: afterHash,
+          ...(afterFg?.ok ? { foreground: { app: afterFg.app, title: afterFg.title, bundle_id: afterFg.bundle_id } } : {}),
+          ui_diff: uiDiff,
+          ...(observeMode === "full" && afterSnap?.ok ? { elements: afterSnap.elements, snapshot: afterSnap.snapshot } : {}),
+        },
+      };
+    }
+
+    return res;
+  };
+
   const execBatch = async (ops) => {
     if (!Array.isArray(ops) || !ops.length || ops.length > 32) {
       throw Object.assign(new Error("batch ops must be an array of 1..32 items"), { status: 400, code: "invalid_batch" });
@@ -2066,6 +2219,7 @@ export function createVmFleetManager(opts = {}) {
     knownSlots,
     iosDriver,
     macosDriver,
+    getCapabilities,
     getFleetStatus,
     checkLeaseAccess: (slot, owner) => checkVmLeaseAccess(slot, owner, { leasesFile: cfg.leasesFile }),
     claimSlot: (slot, a) => claimSlot(slot, { ...a, leasesFile: cfg.leasesFile, knownSlots: opts.validateKnownSlots === false ? null : knownSlots }),

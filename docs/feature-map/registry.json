@@ -327,6 +327,7 @@
         "scripts/vm/win-seal-golden.ps1",
         "src/driver_desktop.mjs",
         "src/driver_x86sim.mjs",
+        "src/vm_contract.mjs",
         "src/vm_fleet.mjs"
       ],
       "relations": [

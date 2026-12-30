@@ -8410,8 +8410,9 @@ test("5-platform v3 upgrades: cross-platform semantic target grounding, file_pus
   const { createVmFleetManager, findElementByTarget, VM_CONTROL_ACTIONS } = await import("../src/vm_fleet.mjs");
   const { MCP_TOOLS, handleMcpRequest } = await import("../src/mcp_server.mjs");
 
-  // 1. 28-action MCP schema parity (includes file_push & file_pull)
-  assert.equal(VM_CONTROL_ACTIONS.length, 28);
+  // 1. 29-action MCP schema parity (includes capabilities, file_push & file_pull)
+  assert.equal(VM_CONTROL_ACTIONS.length, 29);
+  assert.ok(VM_CONTROL_ACTIONS.includes("capabilities"));
   assert.ok(VM_CONTROL_ACTIONS.includes("file_push"));
   assert.ok(VM_CONTROL_ACTIONS.includes("file_pull"));
   const vmCtrl = MCP_TOOLS.find((t) => t.name === "sandbox_vm_control");
@@ -9003,6 +9004,150 @@ test("Stage 1 hardening: unified /vms lease enforcement, u1<->android-u1 lock br
       const recDirect = await runVmCli(["record", "linux-11", "start", "--direct"], { stdout: (s) => cliOut.push(s), stderr: () => {} });
       assert.equal(recDirect.exitCode, 1);
       assert.match(cliOut.join("\n"), /record_start_requires_gateway/);
+    } finally {
+      await gw.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Stage 2 unified perception & Action-Effect Envelope: capabilities, norm1000 coords, server-side 5-OS SoM, fuzzy target candidates, ui_diff, and single-RTT observe", async () => {
+  const { createVmFleetManager } = await import("../src/vm_fleet.mjs");
+  const { parseVmCliArgs } = await import("../src/cli.mjs");
+  const {
+    PLATFORM_CAPABILITIES,
+    probeImageDimensions,
+    resolveNorm1000Coords,
+    computeUiDiff,
+    rankTargetCandidates,
+    renderCrossPlatformSom,
+  } = await import("../src/vm_contract.mjs");
+  const { encodePng } = await import("../src/png_overlay.mjs");
+
+  // 1. Pure contract helpers
+  assert.equal(Object.keys(PLATFORM_CAPABILITIES).length, 5);
+  assert.equal(PLATFORM_CAPABILITIES.ios.actions.includes("exec"), false);
+  const mkPng = (val) => encodePng({ width: 200, height: 100, pixels: Buffer.alloc(200 * 100 * 3, val), stride: 600, colorType: 2 });
+  const samplePng = mkPng(240);
+  assert.deepEqual(probeImageDimensions(samplePng, "png"), { width: 200, height: 100 });
+  const scaled = resolveNorm1000Coords({ action: "click", x: 500, y: 250, coord_space: "norm1000" }, { width: 1280, height: 800 });
+  assert.equal(scaled.x, 640);
+  assert.equal(scaled.y, 200);
+  const somPng = renderCrossPlatformSom(samplePng, [{ ref: "@e1", role: "button", name: "OK", bounds: [10, 10, 80, 40], cx: 45, cy: 25 }], { width: 100, height: 50 });
+  assert.ok(Buffer.isBuffer(somPng) && somPng.length > 50);
+  assert.notEqual(Buffer.compare(somPng, samplePng), 0, "SoM overlay must render visible marks onto PNG");
+
+  const diff = computeUiDiff(
+    [{ ref: "@e1", role: "button", name: "Old" }, { ref: "@e2", role: "text", name: "Keep" }],
+    [{ ref: "@e2", role: "text", name: "Keep" }, { ref: "@e3", role: "button", name: "NewSubmit" }],
+  );
+  assert.equal(diff.added_count, 1);
+  assert.equal(diff.removed_count, 1);
+  assert.equal(diff.added[0].name, "NewSubmit");
+
+  const cands = rankTargetCandidates([
+    { ref: "@e1", role: "button", name: "Save Document", cx: 10, cy: 20 },
+    { ref: "@e2", role: "button", name: "Cancel", cx: 30, cy: 40 },
+  ], "Save", 3);
+  assert.equal(cands[0].name, "Save Document");
+
+  // 2. CLI Stage 2 flags: capabilities, --som, --norm, --observe
+  assert.deepEqual(parseVmCliArgs(["capabilities", "macos-1"]).slot, "macos-1");
+  assert.equal(parseVmCliArgs(["screenshot", "win11-21", "--som"]).opts.som, true);
+  const normCli = parseVmCliArgs(["click", "macos-1", "500", "500", "--norm", "--observe", "diff", "--settle-ms", "0"]);
+  assert.equal(normCli.payload.coord_space, "norm1000");
+  assert.equal(normCli.payload.observe, "diff");
+  assert.equal(normCli.payload.settle_ms, 0);
+
+  // 3. End-to-end gateway + fleet Stage 2 integration
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-stage2-"));
+  try {
+    let shotSeq = 0;
+    let snapSeq = 0;
+    const pointerCalls = [];
+    const frameA = mkPng(220);
+    const frameB = mkPng(180);
+    const fleet = createVmFleetManager({
+      vmToolsDir: tmpDir,
+      leasesFile: path.join(tmpDir, "leases.json"),
+      useFastPools: false,
+      iosDriver: { async listDevices() { return { ok: true, phones: [] }; }, close() {} },
+      macosDriver: {
+        hubFastPath: true,
+        async listDevices() { return { ok: true, phones: [{ name: "macos-1", state: "running" }] }; },
+        async screenshot() { shotSeq += 1; return shotSeq <= 1 ? frameA : frameB; },
+        async snapshot() {
+          snapSeq += 1;
+          return snapSeq <= 1
+            ? { ok: true, phone: "macos-1", count: 1, elements: [{ ref: "@o1", role: "ocr_text", name: "File", cx: 40, cy: 14 }], snapshot: '@o1 [ocr_text] "File" (40,14)' }
+            : { ok: true, phone: "macos-1", count: 2, elements: [{ ref: "@o1", role: "ocr_text", name: "File", cx: 40, cy: 14 }, { ref: "@o2", role: "ocr_text", name: "New Window", cx: 60, cy: 40 }], snapshot: '@o1 [ocr_text] "File" (40,14)\n@o2 [ocr_text] "New Window" (60,40)' };
+        },
+        async pointer(phone, opts) { pointerCalls.push({ phone, opts }); return { ok: true, phone, ...opts }; },
+        close() {},
+      },
+      fetchImpl: async (url) => {
+        if (String(url).includes("/windows")) {
+          return new Response(JSON.stringify({ ok: true, count: 1, windows: [{ owner: "Finder", pid: 10, name: "Desktop", layer: 0, x: 0, y: 0, w: 1280, h: 800, cx: 640, cy: 400 }] }), { status: 200 });
+        }
+        if (String(url).includes("/foreground")) {
+          return new Response(JSON.stringify({ ok: true, app: "Finder", bundle_id: "com.apple.finder", title: "Desktop" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+      execFileImpl: async () => ({ stdout: "", stderr: "" }),
+    });
+    const mockGrpc = { width: 540, height: 960, async getVmState() { return { state: "RUNNING" }; }, close() {} };
+    const gw = createSandboxGateway({ host: "127.0.0.1", port: 0, idlePauseMs: 0, grpc: mockGrpc, vmFleet: fleet });
+    await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${gw.server.address().port}`;
+    try {
+      // 3a. GET /vms/capabilities
+      const capRes = await (await fetch(`${base}/vms/capabilities?slot=macos-1`)).json();
+      assert.equal(capRes.ok, true);
+      assert.equal(capRes.platform, "macos");
+      assert.equal(capRes.perception.som, true);
+      assert.equal(capRes.perception.norm1000, true);
+
+      // 3b. norm1000 click + single-RTT observe:"diff" Action-Effect Envelope
+      const actRes = await (await fetch(`${base}/vms/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slot: "macos-1", action: "click", x: 500, y: 500, coord_space: "norm1000", observe: "diff", settle_ms: 0 }),
+      })).json();
+      assert.equal(actRes.ok, true);
+      assert.equal(pointerCalls[0].opts.x, 640);
+      assert.equal(pointerCalls[0].opts.y, 400);
+      assert.equal(actRes.effect.frame_changed, true);
+      assert.equal(actRes.effect.foreground.app, "Finder");
+      assert.ok(actRes.effect.ui_diff.added_count >= 1);
+
+      // 3c. Server-side SoM screenshot + viewport headers + MCP screenshot metadata block
+      const somResp = await fetch(`${base}/vms/frame?slot=macos-1&som=1`);
+      assert.equal(somResp.status, 200);
+      assert.equal(somResp.headers.get("x-frame-som"), "1");
+      assert.equal(somResp.headers.get("x-viewport-width"), "1280");
+      assert.ok(somResp.headers.get("x-frame-hash"));
+      const mcpShot = await handleMcpRequest(
+        { jsonrpc: "2.0", id: 90, method: "tools/call", params: { name: "sandbox_vm_control", arguments: { slot: "macos-1", action: "screenshot", som: true } } },
+        { gatewayUrl: base },
+      );
+      assert.equal(mcpShot.result.isError, false);
+      assert.equal(mcpShot.result.content[0].type, "image");
+      assert.equal(mcpShot.result.content[1].type, "text");
+      assert.equal(JSON.parse(mcpShot.result.content[1].text).som, true);
+
+      // 3d. 404 target_not_found includes actionable Top-5 candidates & foreground
+      const miss = await fetch(`${base}/vms/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slot: "macos-1", action: "click", target: "NonExistentButton" }),
+      });
+      assert.equal(miss.status, 404);
+      const missBody = await miss.json();
+      assert.equal(missBody.error, "target_not_found");
+      assert.ok(Array.isArray(missBody.candidates) && missBody.candidates.length >= 1);
+      assert.equal(missBody.foreground.app, "Finder");
     } finally {
       await gw.close();
     }
