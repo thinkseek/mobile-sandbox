@@ -194,7 +194,7 @@ EOF
       -name "$hostname" \
       -machine "$machine_arg" \
       -cpu "$cpu_arg" \
-      -smp "$cpus" -m "$ram" \
+      -smp "cpus=${cpus},sockets=1,cores=${cpus},threads=1" -m "$ram" \
       -global ICH9-LPC.disable_s3=1 \
       -drive "if=pflash,format=raw,readonly=on,file=$code_fd" \
       -drive "if=pflash,format=raw,file=$dir/vars.fd" \
@@ -300,7 +300,7 @@ EOF
       -name "$VM_HOSTNAME"
       -machine "$machine_arg"
       -cpu "$cpu_arg"
-      -smp "$cpus" -m "$ram"
+      -smp "cpus=${cpus},sockets=1,cores=${cpus},threads=1" -m "$ram"
       -global ICH9-LPC.disable_s3=1
       -drive "if=pflash,format=raw,readonly=on,file=$code_fd"
       -drive "if=pflash,format=raw,file=$dir/vars.fd"
