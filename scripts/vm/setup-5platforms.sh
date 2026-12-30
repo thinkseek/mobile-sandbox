@@ -140,7 +140,7 @@ fi
 if want arm64; then
   cat <<EOF
 
-[Optional ARM64 Linux (aarch64) Rootless Pool on Remote Node (e.g. n199)]
+[Optional ARM64 Linux (aarch64) Rootless Pool on Remote Node]
   1. Provision rootless qemu-system-aarch64 + AAVMF UEFI + Debian 12 arm64 golden qcow2 (0444)
   2. Create persistent slots & enable systemd user units (${SCRIPT_DIR}/systemd/arm64-vm@.service):
      ${SCRIPT_DIR}/arm64-pool.sh create vm-1 && ${SCRIPT_DIR}/arm64-pool.sh create vm-2

@@ -5,9 +5,10 @@ Wants=x86sim-pool.service
 
 [Service]
 Type=simple
-User=tiger
-Group=tiger
-Environment=HOME=/home/tiger
+# Replace User/Group/HOME with your local non-root account before installing
+User=sandbox
+Group=sandbox
+Environment=HOME=/home/sandbox
 Environment=XDG_RUNTIME_DIR=/run/user/1000
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/local/bin/x86sim serve --listen 0.0.0.0:7380

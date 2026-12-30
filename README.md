@@ -1,14 +1,14 @@
 # `@thinkseek/mobile-sandbox`
 
-面向 AI Agent、端到端自动化测试与 RL 训练的 **5 平台（Android / iOS / macOS / Windows / Linux）零 npm 依赖常驻 VM 与模拟器执行验证底座**（Node.js `>= 22.18`）。提供统一能力矩阵与 **norm1000 / Set-of-Marks / 单 RTT 动作观测信封**、语义 CLI（`mobile-sandbox init|doctor|vm ...`）、**`core` 3 工具默认 MCP Server**（支持 `android` / `full` Profile）、热池预热网关 + **实时 Web 控制台（`GET /ui`）**、多用户 API Token 强租约隔离、**Cairn Z3 5 平台副作用验证器**（`75,744` 条证明用例）、QMP 冻结原子快照与 **5 平台混合并行二进制 RL `VecEnv`**。
+面向 AI Agent、端到端自动化测试与 RL 训练的 **5 平台（Android / iOS / macOS / Windows / Linux）零 npm 依赖常驻 VM 与模拟器执行验证底座**（Node.js `>= 22.18`）。提供统一能力矩阵与 **norm1000 / Set-of-Marks / 单 RTT 动作观测信封**、语义 CLI（`mobile-sandbox init|doctor|vm ...`）、**`core` 3 工具默认 MCP Server**（支持 `android` / `full` Profile）、本地热池预热网关 + **实时 Web 看板（`GET /ui`）**、原子租约隔离、**Cairn Z3 5 平台副作用验证器**（`75,744` 条证明用例）、QMP 冻结原子快照与 **5 平台混合并行二进制 RL `VecEnv`**。
 
-> **快速开始**：团队远程接入已有池子或外部自部署，请直接阅读 [docs/quickstart.md](docs/quickstart.md)。
+> **快速开始**：3 条命令本机开箱即用，详见 [docs/quickstart.md](docs/quickstart.md)。
 
 ```mermaid
 flowchart LR
   Agent["AI Agent / CLI / RL Trainer / Browser /ui"] -->|"stdio MCP (core 3 tools)"| MCP["src/mcp_server.mjs"]
   Agent -->|"mobile-sandbox vm ... (warm-gateway first)"| CLI["src/cli.mjs"]
-  CLI --> GW["src/gateway.mjs (:8796 · Multi-User Auth · /ui Console)"]
+  CLI --> GW["src/gateway.mjs (127.0.0.1:8796 · /ui Console)"]
   MCP --> GW
   Spec["spec/sandbox_kernel.ca"] -->|"cairnc Z3 2^32 + 75,744 cases"| Kernel["src/generated/cairn_verified.ts"]
   Kernel -->|"VM FSM · Action Guard · 5-OS Verifier · RL Step"| GW
@@ -16,8 +16,8 @@ flowchart LR
   Fleet -->|"HTTP/2 gRPC + MsUiDaemon (20ms)"| And["Android 16.1 / 15 KVM"]
   Fleet -->|"x86Sim Hub MCP (:7380) · 39–61ms frame"| iOS["iOS 27.2 (optional x86Sim / native simctl)"]
   Fleet -->|"x86Sim Hub (:7381) + Direct Agent + Local OCR"| Mac["macOS 27.3.1 M1 (optional x86Sim)"]
-  Fleet -->|"VNC RFB + Session-1 HTTP Agent (X-Agent-Token)"| Win["Windows 11 24H2 KVM"]
-  Fleet -->|"VNC RFB + HTTP/AT-SPI2/libXtst Agent (X-Agent-Token)"| Lin["Linux x86_64 KVM + ARM64"]
+  Fleet -->|"VNC RFB + Session-1 HTTP Agent"| Win["Windows 11 24H2 KVM"]
+  Fleet -->|"VNC RFB + HTTP/AT-SPI2/libXtst Agent"| Lin["Linux x86_64 KVM + ARM64"]
 ```
 
 ---
@@ -28,7 +28,7 @@ flowchart LR
 
 - **生产/日常全 5 平台运行：刚需 `/dev/kvm`（VT-x / AMD-V）**。Android KVM、Windows 11 24H2 KVM、Linux 桌面 + 嵌套 KVM，以及在旧内核宿主机上通过 Debian 13 宿主 VM（`vm-13` / `vm-14`）承载 iOS 27.2 / macOS 27.3.1，全部强依赖硬件虚拟化 `/dev/kvm`。
 - **全程免 root 运维**：仅需一次性把运行用户加入 `kvm` 组拿 `/dev/kvm` 读写权限（`sudo usermod -aG kvm <user>`），此后建盘、启停、扩槽、截屏、桌面代理、网关与监控 **100% 免 root**（用户态 slirp NAT，无需网桥或 `iptables`）。
-- **无 `/dev/kvm` 主机的真实能力边界**（如普通云虚机 `n199`）：
+- **无 `/dev/kvm` 主机的真实能力边界**（如无硬件虚拟化的普通云虚机）：
   - **支持**：Linux `aarch64`（ARM64）多核 TCG 池（`qemu-system-aarch64 -M virt,gic-version=3 -accel tcg,thread=multi,tb-size=1024` + `iothread0`，见 [arm64-pool.sh](scripts/vm/arm64-pool.sh)）。
   - **仅限降级**：Android 支持软件 MTTCG-2 降级启动（吞吐低，不适合重度 GUI/3D）；Windows 11 24H2 与 iOS/macOS 宿主 VM **不支持无 KVM 生产运行**。
 
@@ -47,7 +47,7 @@ flowchart LR
 
 ---
 
-## 二、实测性能基线（`n252` 热态 `:8796` 网关 5 轮压测 + 3 轮连跑耐力验真）
+## 二、实测性能基线（热态 `:8796` 网关 5 轮压测 + 3 轮连跑耐力验真）
 
 | 平台 | 截屏（热 / fresh p50） | UI 树 `snapshot` p50 | 高频交互 p50 | 文件传输 / 其他 | 传输通道 |
 |---|---:|---:|---:|---:|---|
@@ -229,11 +229,11 @@ MCP 配置（支持按需 Profile：`MOBILE_SANDBOX_MCP_PROFILE=core` 默认仅�
 cd docker && docker compose up -d --build
 
 # 免 Docker 高密度 /dev/shm tmpfs 4-worker Android CoW 池
-./scripts/android-pool.sh up --golden pa_phone_golden --count 4 --ram-mb 2048 --cores 2 --snapshot pa_ready
+./scripts/android-pool.sh up --golden android_golden --count 4 --ram-mb 2048 --cores 2 --snapshot ready
 
 # RL HTTP 接口（hybrid | vision | rgb888 | tree；单槽 hybrid 10.6 steps/s，tree 14.6 steps/s）
 curl -s -X POST http://127.0.0.1:8796/env/reset -H 'Content-Type: application/json' \
-  -d '{"snapshot":"pa_ready","obs_mode":"hybrid","disable_animations":true,"max_steps":30,"detect_crashes":true}'
+  -d '{"snapshot":"ready","obs_mode":"hybrid","disable_animations":true,"max_steps":30,"detect_crashes":true}'
 curl -s -X POST http://127.0.0.1:8796/env/step -H 'Content-Type: application/json' -d '{"action":"tap","element_id":1}'
 ```
 
@@ -245,7 +245,7 @@ curl -s -X POST http://127.0.0.1:8796/env/step -H 'Content-Type: application/jso
 
 - **本地测试账号库**：`MOBILE_SANDBOX_ACCOUNT_PASSWORD=... mobile-sandbox vault set demo --app pkg --user tester --phone 13800138000 --snapshot logged_in`（严格 `0600` 写入 `.gitignore` 的 `vault.json`，列表输出自动掩码）。
 - **OTP / 画像 / 快照**：支持 `sms send/inbox`、`persona --tz --locale --lat --lon`、`snapshot save/load` 与 `agent --goal ... --verify-*` 闭环自纠。
-- **网络与权限最小化**：全部端口仅绑 `127.0.0.1`；全部桌面 HTTP 代理（`:17711` / `:17721-22` / `:17781-82`）严格白名单仅放行 `127.0.0.1` 与 QEMU slirp 宿主 `10.0.2.2`；网关校验 `Host`/`Origin`/`Sec-Fetch-Site`（`403`）、拦截 `text/plain` 简单跨站 POST（`415`）、APK 路径强制 `realpath` 监狱、支持可选 `MOBILE_SANDBOX_TOKEN`（`timingSafeEqual`）。
+- **网络与权限最小化**：全部端口仅绑 `127.0.0.1`；全部桌面 HTTP 代理严格白名单仅放行 `127.0.0.1` 与 QEMU slirp 宿主 `10.0.2.2`；网关严格校验回环 `Host`/`Origin`/`Sec-Fetch-Site`（`403`）、拦截 `text/plain` 简单跨站 POST（`415`）、APK 与文件传输路径强制 `realpath` 监狱。
 - **人工接管硬熔断**：遇到 CAPTCHA、滑块、人机校验、支付确认或真实密码自动返回 `need_human`，绝不绕过风控。
 - **零秘密入仓**：`vault.json`、`*.avd/`、`*.qcow2`、`*.apk`、`*.jks`、`.env`、`*.key` 全部 `.gitignore`。
 
