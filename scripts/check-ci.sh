@@ -11,16 +11,22 @@ if [ "$node_major" -lt 22 ]; then
   exit 1
 fi
 
-echo "==> [1/4] Checking shell & helper script syntax (bash -n / py_compile)"
+echo "==> [1/4] Checking shell & helper script syntax (bash -n / py_compile / perl -c)"
 shopt -s nullglob
 sh_files=(scripts/*.sh scripts/vm/*.sh)
 py_files=(scripts/vm/*.py)
+pl_files=(scripts/vm/*.pl)
 shopt -u nullglob
 for f in "${sh_files[@]}"; do
   bash -n "$f"
 done
 if [ "${#py_files[@]}" -gt 0 ] && command -v python3 >/dev/null 2>&1; then
   python3 -B -c 'import ast, pathlib, sys; [ast.parse(pathlib.Path(p).read_text(encoding="utf-8"), p) for p in sys.argv[1:]]' "${py_files[@]}"
+fi
+if [ "${#pl_files[@]}" -gt 0 ] && command -v perl >/dev/null 2>&1; then
+  for f in "${pl_files[@]}"; do
+    perl -c "$f" >/dev/null
+  done
 fi
 
 echo "==> [2/4] Running unit tests (npm test)"

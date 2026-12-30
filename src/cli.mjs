@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Unified CLI for @thinkseek/mobile-sandbox (5 platforms: Android, iOS, macOS, Windows, Linux).
-// Commands: doctor | vm | ios | macos | serve | mcp | hierarchy | sms | persona | snapshot | agent | vault
+// Commands: doctor | vm | ios | macos | serve | mcp | hierarchy | sms | persona | snapshot | agent | vault | env | calibrate | honeypots
 
 import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { EmulatorGrpcClient } from "./grpc_client.mjs";
 import {
   applyPersona,
@@ -26,22 +28,685 @@ import { probeIosHost } from "./driver_ios.mjs";
 import { probeDesktopHost } from "./driver_desktop.mjs";
 import { VM_PLATFORMS, createVmFleetManager, formatFleetTable } from "./vm_fleet.mjs";
 import { dumpAndroidHierarchy, formatElementTable, parseUiHierarchy } from "./hybrid_perception.mjs";
-import { createSandboxGateway } from "./gateway.mjs";
 import { AccountVault } from "./vault.mjs";
-import { captureAndroidEvidence } from "./evidence_collector.mjs";
-import { runKernelInvariantChecks, verifyTask } from "./verifier.mjs";
-import { runHoneypotScenarios } from "../benchmarks/web_honeypots.mjs";
-import { runVerifiedLoop, runVisionTask } from "./vision_agent.mjs";
+import { runKernelInvariantChecks } from "./verifier.mjs";
 
-const argv = process.argv.slice(2);
-const cmd = argv[0] || "doctor";
+const NUM_RE = /^-?\d+(?:\.\d+)?$/;
 
-const flag = (name, fallback = "") => {
-  const i = argv.indexOf(name);
-  return i >= 0 && i + 1 < argv.length ? argv[i + 1] : fallback;
-};
+export const ROOT_HELP = `Usage: mobile-sandbox <command> [options]
+
+Top-level commands:
+  doctor                  Probe all 5 platforms (KVM, QEMU/OVMF/swtpm, ADB, x86Sim Hubs, desktop goldens)
+  vm <subcommand> ...     Unified 5-platform VM & simulator CLI (Android / iOS / macOS / Win11 / Linux)
+                          Routes via warm gateway (:8796) when online; pass --direct to bypass gateway.
+  serve [--host H --port P] Start multi-platform HTTP gateway (default 127.0.0.1:8796, auto-prewarms pools)
+  mcp                     Start 20-tool stdio JSON-RPC 2.0 MCP server
+  ios / macos <subcmd>    Direct x86Sim device/pool commands
+  env <subcmd>            RL Gym/VecEnv HTTP client (reset | step | observe | batch | trajectory | stats)
+  agent --goal <GOAL>     Hybrid vision + UI-tree Android agent (supports --verify-* closed loop)
+  hierarchy | sms | persona | snapshot | clipboard | apps | device | notifications | logcat | capabilities
+  vault | calibrate | honeypots
+
+Run \`mobile-sandbox vm --help\` for the complete 5-platform semantic CLI reference.`;
+
+export const VM_HELP = `Usage: mobile-sandbox vm <subcommand> [args] [global options]
+
+Global options (valid on any vm subcommand):
+  --gateway <URL>         Gateway base URL (default: $MOBILE_SANDBOX_URL or http://127.0.0.1:8796; alias --url except on launch)
+  --direct                Bypass gateway and run directly via local VmFleetManager
+  --json                  Output raw JSON on status (or pass JSON payload on action/batch)
+
+Fleet & Leases:
+  vm status [--fresh] [--json]
+  vm claim <slot> --by <who> [--purpose <desc>] [--ttl <min>] [--force]
+  vm release <slot> [--by <who>]
+
+Observation & Capture:
+  vm screenshot <slot> [--out <file>] [--format png|jpeg|rgb888] [--width W] [--height H] [--fresh] [--settle] [--source auto|vnc|qmp]
+  vm snapshot <slot> [--max N] [--ocr] [--compact|--full] [--diff] [--table]
+  vm foreground <slot>                       (alias: fg)
+  vm logs <slot> [--lines N] [--filter STR] [--bundle ID]
+  vm processes <slot>                        (alias: ps)
+  vm apps <slot> [--scope all|third-party|system]
+  vm network <slot> [--lines N]
+
+Semantic & Coordinate Input (all 5 platforms):
+  vm tap <slot> <target | X Y> [--after none|diff|full]
+  vm click <slot> <target | X Y> [--double] [--right] [--button left|right|middle]
+  vm double-click <slot> <target | X Y>      (alias: double_click)
+  vm right-click <slot> <target | X Y>       (alias: right_click)
+  vm drag <slot> <x1> <y1> <x2> <y2> [--steps N] [--button left|right|middle]
+  vm swipe <slot> <up|down|left|right | x1 y1 x2 y2> [--steps N]
+  vm scroll <slot> <up|down|left|right> [--amount N] [--x X --y Y]
+  vm type <slot> <text...>                   (UTF-8 / Chinese across all 5 platforms)
+  vm key <slot> <key>                        (e.g. enter, escape, tab, GoBack)
+  vm hotkey <slot> <combo>                   (e.g. cmd+space, ctrl+a, alt+f4)
+  vm button <slot> <home|back|recent|power>
+  vm launch <slot> <app|pkg|bundle|url> [--url U] [--app A] [--bundle B] [--package P] [-- <args...>]
+  vm clipboard <slot> [get | set <text...>]
+  vm location <slot> <lat> <lon>
+
+Files, Checkpoints, Verification, Recording & Exec:
+  vm push <slot> <local_file> <remote_path>  (or --base64 <b64>; max 8 MiB)
+  vm pull <slot> <remote_path> [local_file]  (writes local_file if provided)
+  vm checkpoint <slot> <list | save <name> | restore <name> | delete <name>>
+  vm verify <slot> [--foreground STR] [--ui STR]... [--forbid STR]... [--clipboard STR] [--before-hash HEX] [--allow-crash]
+  vm record <slot> <start [--out FILE] [--fps N] [--max-secs S] | stop | status>
+  vm exec <slot> [--] <command...>
+  vm action <slot> --json '<payload>'
+  vm batch --json '<ops-array>'
+
+Target syntax for tap/click:
+  - Semantic ref:   @e1 (Android/iOS/Win11/Linux UI tree), @o1 (macOS OCR), @w1 (macOS CGWindowList)
+  - Semantic label: "Search Settings", "Text Editor", "General", "Allow" (auto-refreshes snapshot on miss)
+  - Coordinates:    two numbers (e.g. 270 202) or explicit --x 270 --y 202`;
+
+const VM_BOOL_FLAGS = new Set([
+  "json", "fresh", "settle", "direct", "force", "double", "right",
+  "ocr", "compact", "full", "diff", "table", "allow-crash", "no-crash",
+  "replace", "no-replace", "help", "h",
+]);
+const VM_MULTI_FLAGS = new Set(["ui", "forbid"]);
+
+function tokenizeVmArgs(rawArgs, { valueFlags = new Set() } = {}) {
+  const flags = {};
+  const multi = { ui: [], forbid: [] };
+  const positional = [];
+  let extra = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const tok = rawArgs[i];
+    if (tok === "--") {
+      extra = rawArgs.slice(i + 1);
+      break;
+    }
+    if (tok === "-h" || tok === "--help") {
+      flags.help = true;
+      continue;
+    }
+    if (tok.startsWith("--") && tok.length > 2) {
+      const eq = tok.indexOf("=");
+      if (eq > 2) {
+        const k = tok.slice(2, eq);
+        const v = tok.slice(eq + 1);
+        if (VM_MULTI_FLAGS.has(k)) multi[k].push(v);
+        else flags[k] = v;
+        continue;
+      }
+      const k = tok.slice(2);
+      if (VM_BOOL_FLAGS.has(k) && !valueFlags.has(k)) {
+        flags[k] = true;
+        continue;
+      }
+      if (i + 1 >= rawArgs.length) throw new Error(`flag --${k} requires a value`);
+      const v = rawArgs[++i];
+      if (VM_MULTI_FLAGS.has(k)) multi[k].push(v);
+      else flags[k] = v;
+      continue;
+    }
+    positional.push(tok);
+  }
+  return { flags, multi, positional, extra };
+}
+
+function requireSlot(slot, sub) {
+  const s = String(slot || "").trim();
+  if (!s) throw new Error(`vm ${sub} requires <slot>`);
+  return s;
+}
+
+function parseTargetOrCoords(pos, flags, sub) {
+  if (flags.x !== undefined || flags.y !== undefined) {
+    if (!NUM_RE.test(String(flags.x)) || !NUM_RE.test(String(flags.y))) {
+      throw new Error(`vm ${sub}: --x and --y must be numbers`);
+    }
+    return { x: Number(flags.x), y: Number(flags.y) };
+  }
+  if (flags.target !== undefined) {
+    const t = String(flags.target).trim();
+    if (!t) throw new Error(`vm ${sub}: --target cannot be empty`);
+    return { target: t };
+  }
+  if (pos.length === 2 && NUM_RE.test(pos[0]) && NUM_RE.test(pos[1])) {
+    return { x: Number(pos[0]), y: Number(pos[1]) };
+  }
+  if (pos.length >= 1) {
+    return { target: pos.join(" ").trim() };
+  }
+  throw new Error(`vm ${sub} requires <target> or <x> <y>`);
+}
+
+// Pure, side-effect-free parser for `mobile-sandbox vm ...` (unit-tested directly).
+export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
+  const subRaw = rawArgs[0] || "status";
+  if (subRaw === "-h" || subRaw === "--help" || subRaw === "help") {
+    return { kind: "help" };
+  }
+  const sub = subRaw.toLowerCase();
+  const valueFlags = (sub === "action" || sub === "batch") ? new Set(["json"]) : new Set();
+  const { flags, multi, positional, extra } = tokenizeVmArgs(rawArgs.slice(1), { valueFlags });
+  if (flags.help) return { kind: "help" };
+
+  const gatewayUrl = flags.gateway || (sub !== "launch" ? flags.url : "") || process.env.MOBILE_SANDBOX_URL || "http://127.0.0.1:8796";
+  const transport = {
+    direct: Boolean(flags.direct),
+    url: String(gatewayUrl).replace(/\/+$/, ""),
+    token: String(flags.token || process.env.MOBILE_SANDBOX_TOKEN || ""),
+  };
+
+  if (sub === "status" || sub === "--json") {
+    return { kind: "status", fresh: Boolean(flags.fresh), json: sub === "--json" || Boolean(flags.json), transport };
+  }
+  if (sub === "claim") {
+    const slot = requireSlot(positional[0], sub);
+    const by = String(flags.by || "").trim();
+    if (!by) throw new Error("vm claim requires --by <owner>");
+    return {
+      kind: "claim",
+      slot,
+      body: {
+        slot,
+        by,
+        purpose: String(flags.purpose || "testing"),
+        ttlMin: Number(flags.ttl || 120),
+        force: Boolean(flags.force),
+      },
+      transport,
+    };
+  }
+  if (sub === "release") {
+    const slot = requireSlot(positional[0], sub);
+    return { kind: "release", slot, body: { slot, ...(flags.by ? { by: String(flags.by) } : {}) }, transport };
+  }
+  if (sub === "screenshot" || sub === "frame") {
+    const slot = requireSlot(positional[0], sub);
+    const out = flags.out ? path.resolve(cwd, String(flags.out)) : "";
+    return {
+      kind: "screenshot",
+      slot,
+      out,
+      opts: {
+        format: String(flags.format || "png").toLowerCase(),
+        width: Number(flags.width || 0),
+        height: Number(flags.height || 0),
+        fresh: Boolean(flags.fresh),
+        settle: Boolean(flags.settle),
+        source: String(flags.source || "auto").toLowerCase(),
+      },
+      transport,
+    };
+  }
+  if (sub === "batch") {
+    const rawJson = typeof flags.json === "string" ? flags.json : positional[0];
+    if (!rawJson) throw new Error("vm batch requires --json '<ops-array>'");
+    const parsed = JSON.parse(String(rawJson));
+    const ops = Array.isArray(parsed) ? parsed : parsed?.ops;
+    if (!Array.isArray(ops) || !ops.length) throw new Error("vm batch requires a non-empty ops array");
+    return { kind: "batch", ops, transport };
+  }
+
+  // All remaining verbs map directly onto the unified 28-action `/vms/action` plane.
+  const slot = requireSlot(positional[0], sub);
+  const rest = positional.slice(1);
+
+  if (sub === "action") {
+    const rawJson = typeof flags.json === "string" ? flags.json : rest[0];
+    const body = JSON.parse(String(rawJson || "{}"));
+    if (!body.action) throw new Error("vm action requires --json '{\"action\":...}'");
+    return { kind: "action", slot, payload: body, transport };
+  }
+  if (sub === "snapshot") {
+    return {
+      kind: "action",
+      slot,
+      table: Boolean(flags.table),
+      payload: {
+        action: "snapshot",
+        ...(flags.max !== undefined ? { max: Number(flags.max) } : {}),
+        ...(flags.ocr ? { ocr: true } : {}),
+        ...(flags.full ? { compact: false } : flags.compact ? { compact: true } : {}),
+        ...(flags.diff ? { diff: true } : {}),
+      },
+      transport,
+    };
+  }
+  if (sub === "foreground" || sub === "fg") {
+    return { kind: "action", slot, payload: { action: "foreground" }, transport };
+  }
+  if (sub === "tap") {
+    const loc = parseTargetOrCoords(rest, flags, sub);
+    return {
+      kind: "action",
+      slot,
+      payload: { action: "tap", ...loc, ...(flags.after ? { after: String(flags.after) } : {}) },
+      transport,
+    };
+  }
+  if (sub === "click" || sub === "double-click" || sub === "double_click" || sub === "right-click" || sub === "right_click") {
+    const action = (sub === "double-click" || sub === "double_click" || flags.double)
+      ? "double_click"
+      : (sub === "right-click" || sub === "right_click" || flags.right)
+        ? "right_click"
+        : "click";
+    const loc = parseTargetOrCoords(rest, flags, sub);
+    return {
+      kind: "action",
+      slot,
+      payload: {
+        action,
+        ...loc,
+        ...(flags.button ? { button: String(flags.button) } : {}),
+        ...(flags.width !== undefined ? { width: Number(flags.width) } : {}),
+        ...(flags.height !== undefined ? { height: Number(flags.height) } : {}),
+      },
+      transport,
+    };
+  }
+  if (sub === "drag") {
+    if (rest.length < 4 || !rest.slice(0, 4).every((v) => NUM_RE.test(v))) {
+      throw new Error("vm drag requires <slot> <x1> <y1> <x2> <y2>");
+    }
+    return {
+      kind: "action",
+      slot,
+      payload: {
+        action: "drag",
+        x: Number(rest[0]),
+        y: Number(rest[1]),
+        x2: Number(rest[2]),
+        y2: Number(rest[3]),
+        ...(flags.steps !== undefined ? { steps: Number(flags.steps) } : {}),
+        ...(flags.button ? { button: String(flags.button) } : {}),
+      },
+      transport,
+    };
+  }
+  if (sub === "swipe") {
+    if (rest.length >= 4 && rest.slice(0, 4).every((v) => NUM_RE.test(v))) {
+      return {
+        kind: "action",
+        slot,
+        payload: {
+          action: "swipe",
+          x: Number(rest[0]),
+          y: Number(rest[1]),
+          x2: Number(rest[2]),
+          y2: Number(rest[3]),
+          ...(flags.steps !== undefined ? { steps: Number(flags.steps) } : {}),
+        },
+        transport,
+      };
+    }
+    const direction = String(flags.direction || rest[0] || "up").toLowerCase();
+    return {
+      kind: "action",
+      slot,
+      payload: { action: "swipe", direction, ...(flags.steps !== undefined ? { steps: Number(flags.steps) } : {}) },
+      transport,
+    };
+  }
+  if (sub === "scroll") {
+    const direction = String(flags.direction || rest[0] || "down").toLowerCase();
+    return {
+      kind: "action",
+      slot,
+      payload: {
+        action: "scroll",
+        direction,
+        ...(flags.amount !== undefined ? { amount: Number(flags.amount) } : {}),
+        ...(flags.x !== undefined ? { x: Number(flags.x) } : {}),
+        ...(flags.y !== undefined ? { y: Number(flags.y) } : {}),
+      },
+      transport,
+    };
+  }
+  if (sub === "type") {
+    const text = flags.text !== undefined ? String(flags.text) : [...rest, ...extra].join(" ");
+    if (!text) throw new Error("vm type requires <slot> <text>");
+    return { kind: "action", slot, payload: { action: "type", text }, transport };
+  }
+  if (sub === "key") {
+    const key = String(flags.key || rest[0] || "").trim();
+    if (!key) throw new Error("vm key requires <slot> <key>");
+    return { kind: "action", slot, payload: { action: "key", key }, transport };
+  }
+  if (sub === "hotkey") {
+    const keys = String(flags.keys || rest.join("+") || "").trim();
+    if (!keys) throw new Error("vm hotkey requires <slot> <combo>");
+    return { kind: "action", slot, payload: { action: "hotkey", keys }, transport };
+  }
+  if (sub === "button") {
+    const name = String(flags.name || rest[0] || "home").trim();
+    return {
+      kind: "action",
+      slot,
+      payload: { action: "button", name, ...(flags.ms !== undefined ? { ms: Number(flags.ms) } : {}) },
+      transport,
+    };
+  }
+  if (sub === "launch") {
+    const payload = { action: "launch" };
+    if (flags.url) payload.url = String(flags.url);
+    if (flags.app) payload.app = String(flags.app);
+    if (flags.bundle) payload.bundle_id = String(flags.bundle);
+    if (flags.package) payload.package = String(flags.package);
+    if (!payload.url && !payload.app && !payload.bundle_id && !payload.package) {
+      const target = String(rest[0] || "").trim();
+      if (!target) throw new Error("vm launch requires <slot> <app|pkg|bundle|url>");
+      if (/^https?:\/\//i.test(target)) payload.url = target;
+      else if (/^(?:android|ios)-/i.test(slot)) {
+        payload.package = target;
+        payload.bundle_id = target;
+      } else {
+        payload.app = target;
+      }
+      const tailArgs = [...rest.slice(1), ...extra];
+      if (tailArgs.length) payload.args = tailArgs;
+    } else if (extra.length) {
+      payload.args = extra;
+    }
+    return { kind: "action", slot, payload, transport };
+  }
+  if (sub === "clipboard") {
+    const mode = String(rest[0] || (flags.text !== undefined ? "set" : "get")).toLowerCase();
+    if (mode === "set") {
+      const text = flags.text !== undefined ? String(flags.text) : [...rest.slice(1), ...extra].join(" ");
+      return { kind: "action", slot, payload: { action: "clipboard", subaction: "set", text }, transport };
+    }
+    if (mode !== "get") throw new Error("vm clipboard usage: vm clipboard <slot> [get | set <text>]");
+    return { kind: "action", slot, payload: { action: "clipboard", subaction: "get" }, transport };
+  }
+  if (sub === "location") {
+    const latStr = flags.lat ?? rest[0];
+    const lonStr = flags.lon ?? rest[1];
+    if (!NUM_RE.test(String(latStr)) || !NUM_RE.test(String(lonStr))) {
+      throw new Error("vm location requires <slot> <lat> <lon>");
+    }
+    return { kind: "action", slot, payload: { action: "location", lat: Number(latStr), lon: Number(lonStr) }, transport };
+  }
+  if (sub === "push" || sub === "file_push") {
+    if (flags.base64 !== undefined) {
+      const remotePath = String(flags.remote || rest[0] || "").trim();
+      if (!remotePath) throw new Error("vm push --base64 requires <remote_path>");
+      return { kind: "action", slot, payload: { action: "file_push", remote_path: remotePath, content_base64: String(flags.base64) }, transport };
+    }
+    const localFile = String(flags.local || rest[0] || "").trim();
+    const remotePath = String(flags.remote || rest[1] || "").trim();
+    if (!localFile || !remotePath) throw new Error("vm push requires <slot> <local_file> <remote_path>");
+    return {
+      kind: "action",
+      slot,
+      payload: { action: "file_push", local_path: path.resolve(cwd, localFile), remote_path: remotePath },
+      transport,
+    };
+  }
+  if (sub === "pull" || sub === "file_pull") {
+    const remotePath = String(flags.remote || rest[0] || "").trim();
+    if (!remotePath) throw new Error("vm pull requires <slot> <remote_path> [local_file]");
+    const localFile = String(flags.local || flags.out || rest[1] || "").trim();
+    return {
+      kind: "action",
+      slot,
+      payload: {
+        action: "file_pull",
+        remote_path: remotePath,
+        ...(localFile ? { local_path: path.resolve(cwd, localFile) } : {}),
+      },
+      transport,
+    };
+  }
+  if (sub === "logs") {
+    return {
+      kind: "action",
+      slot,
+      payload: {
+        action: "logs",
+        ...(flags.lines !== undefined ? { lines: Number(flags.lines) } : {}),
+        ...(flags.filter ? { filter: String(flags.filter) } : {}),
+        ...(flags.bundle ? { bundle_id: String(flags.bundle) } : {}),
+      },
+      transport,
+    };
+  }
+  if (sub === "processes" || sub === "ps") {
+    return { kind: "action", slot, payload: { action: "processes" }, transport };
+  }
+  if (sub === "apps") {
+    return { kind: "action", slot, payload: { action: "apps", ...(flags.scope ? { scope: String(flags.scope) } : {}) }, transport };
+  }
+  if (sub === "network") {
+    return { kind: "action", slot, payload: { action: "network", ...(flags.lines !== undefined ? { lines: Number(flags.lines) } : {}) }, transport };
+  }
+  if (sub === "checkpoint") {
+    const subaction = String(rest[0] || "list").toLowerCase();
+    const name = String(flags.name || rest[1] || "").trim();
+    if (subaction !== "list" && !name) throw new Error(`vm checkpoint ${subaction} requires <name>`);
+    return {
+      kind: "action",
+      slot,
+      payload: { action: "checkpoint", subaction, ...(name ? { name } : {}) },
+      transport,
+    };
+  }
+  if (sub === "verify") {
+    return {
+      kind: "action",
+      slot,
+      payload: {
+        action: "verify",
+        ...(flags.foreground ? { expected_foreground: String(flags.foreground) } : {}),
+        ...(multi.ui.length ? { expected_ui_text: multi.ui } : {}),
+        ...(multi.forbid.length ? { forbidden_ui_text: multi.forbid } : {}),
+        ...(flags.clipboard !== undefined ? { expected_clipboard: String(flags.clipboard) } : {}),
+        ...(flags["before-hash"] ? { before_frame_hash: String(flags["before-hash"]) } : {}),
+        require_no_crash: !flags["allow-crash"],
+      },
+      transport,
+    };
+  }
+  if (sub === "record") {
+    const subaction = String(rest[0] || "status").toLowerCase();
+    const out = flags.out ? path.resolve(cwd, String(flags.out)) : "";
+    return {
+      kind: "action",
+      slot,
+      payload: {
+        action: "record",
+        subaction,
+        ...(out ? { out } : {}),
+        ...(flags.fps !== undefined ? { fps: Number(flags.fps) } : {}),
+        ...(flags["max-secs"] !== undefined ? { max_secs: Number(flags["max-secs"]) } : {}),
+      },
+      transport,
+    };
+  }
+  if (sub === "exec") {
+    const command = (extra.length ? extra : rest).join(" ").trim();
+    if (!command) throw new Error("vm exec requires <slot> [--] <command...>");
+    return { kind: "action", slot, payload: { action: "exec", command }, transport };
+  }
+
+  throw new Error(`unknown vm subcommand: ${subRaw}\nRun \`mobile-sandbox vm --help\` for supported commands.`);
+}
+
+async function tryGatewayCall(transport, reqPath, { method = "GET", body = null, rawBinary = false, fetchImpl = fetch } = {}) {
+  if (transport.direct) return { fallback: true };
+  const headers = {
+    ...(transport.token ? { "X-Sandbox-Token": transport.token } : {}),
+    ...(body !== null ? { "Content-Type": "application/json" } : {}),
+  };
+  let res;
+  try {
+    res = await fetchImpl(`${transport.url}${reqPath}`, {
+      method,
+      headers,
+      ...(body !== null ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(45_000),
+    });
+  } catch (err) {
+    const code = err?.cause?.code || err?.code || "";
+    if (code === "ECONNREFUSED" || code === "ECONNRESET" || /fetch failed/i.test(String(err?.message || ""))) {
+      return { fallback: true };
+    }
+    throw err;
+  }
+  if (rawBinary) {
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      let parsed = null;
+      try { parsed = JSON.parse(txt); } catch {}
+      throw Object.assign(new Error(parsed?.message || parsed?.error || `gateway HTTP ${res.status}`), { status: res.status, body: parsed });
+    }
+    return {
+      fallback: false,
+      buffer: Buffer.from(await res.arrayBuffer()),
+      format: res.headers.get("x-frame-format") || "png",
+      transport: res.headers.get("x-frame-transport") || "gateway",
+      cached: res.headers.get("x-frame-cached") === "1",
+    };
+  }
+  const data = await res.json().catch(() => ({ ok: false, error: `gateway HTTP ${res.status}` }));
+  if (!res.ok) {
+    return { fallback: false, status: res.status, data };
+  }
+  return { fallback: false, status: res.status, data };
+}
+
+export async function runVmCli(rawArgs, { cwd = process.cwd(), fetchImpl = fetch, createFleet = createVmFleetManager, stdout = console.log } = {}) {
+  const parsed = parseVmCliArgs(rawArgs, { cwd });
+  if (parsed.kind === "help") {
+    stdout(VM_HELP);
+    return { ok: true, exitCode: 0 };
+  }
+
+  // 1. Try warm gateway fast path first (unless --direct)
+  if (!parsed.transport.direct) {
+    if (parsed.kind === "status") {
+      const gw = await tryGatewayCall(parsed.transport, `/vms${parsed.fresh ? "?fresh=1" : ""}`, { fetchImpl });
+      if (!gw.fallback) {
+        stdout(parsed.json ? JSON.stringify(gw.data, null, 2) : formatFleetTable(gw.data));
+        return { ok: gw.data?.ok !== false, exitCode: gw.data?.ok === false ? 1 : 0, via: "gateway" };
+      }
+    } else if (parsed.kind === "claim") {
+      const gw = await tryGatewayCall(parsed.transport, "/vms/claim", { method: "POST", body: parsed.body, fetchImpl });
+      if (!gw.fallback) {
+        stdout(JSON.stringify(gw.data, null, 2));
+        return { ok: Boolean(gw.data?.ok), exitCode: gw.data?.ok ? 0 : 1, via: "gateway" };
+      }
+    } else if (parsed.kind === "release") {
+      const gw = await tryGatewayCall(parsed.transport, "/vms/release", { method: "POST", body: parsed.body, fetchImpl });
+      if (!gw.fallback) {
+        stdout(JSON.stringify(gw.data, null, 2));
+        return { ok: Boolean(gw.data?.ok), exitCode: gw.data?.ok ? 0 : 1, via: "gateway" };
+      }
+    } else if (parsed.kind === "screenshot") {
+      const q = new URLSearchParams({ slot: parsed.slot, format: parsed.opts.format });
+      if (parsed.opts.width > 0) q.set("width", String(parsed.opts.width));
+      if (parsed.opts.height > 0) q.set("height", String(parsed.opts.height));
+      if (parsed.opts.fresh) q.set("fresh", "1");
+      if (parsed.opts.settle) q.set("settle", "1");
+      if (parsed.opts.source && parsed.opts.source !== "auto") q.set("source", parsed.opts.source);
+      const gw = await tryGatewayCall(parsed.transport, `/vms/frame?${q.toString()}`, { rawBinary: true, fetchImpl });
+      if (!gw.fallback) {
+        if (parsed.out) {
+          fs.mkdirSync(path.dirname(parsed.out), { recursive: true });
+          fs.writeFileSync(parsed.out, gw.buffer);
+          stdout(JSON.stringify({ ok: true, slot: parsed.slot, out: parsed.out, format: gw.format, bytes: gw.buffer.length, cached: gw.cached, transport: gw.transport, via: "gateway" }, null, 2));
+        } else {
+          stdout(JSON.stringify({ ok: true, slot: parsed.slot, format: gw.format, bytes: gw.buffer.length, cached: gw.cached, transport: gw.transport, via: "gateway", data_base64: gw.buffer.toString("base64") }));
+        }
+        return { ok: true, exitCode: 0, via: "gateway" };
+      }
+    } else if (parsed.kind === "batch") {
+      const gw = await tryGatewayCall(parsed.transport, "/vms/batch", { method: "POST", body: { ops: parsed.ops }, fetchImpl });
+      if (!gw.fallback) {
+        stdout(JSON.stringify(gw.data, null, 2));
+        return { ok: Boolean(gw.data?.ok), exitCode: gw.data?.ok ? 0 : 1, via: "gateway" };
+      }
+    } else if (parsed.kind === "action") {
+      const isLocalGw = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(parsed.transport.url);
+      let reqPayload = parsed.payload;
+      let pullOutLocal = "";
+      if (!isLocalGw && reqPayload.action === "file_push" && reqPayload.local_path) {
+        const buf = fs.readFileSync(reqPayload.local_path);
+        const { local_path: _lp, ...restPayload } = reqPayload;
+        reqPayload = { ...restPayload, content_base64: buf.toString("base64") };
+      } else if (!isLocalGw && reqPayload.action === "file_pull" && reqPayload.local_path) {
+        pullOutLocal = reqPayload.local_path;
+        const { local_path: _lp, ...restPayload } = reqPayload;
+        reqPayload = restPayload;
+      }
+      const gw = await tryGatewayCall(parsed.transport, "/vms/action", { method: "POST", body: { slot: parsed.slot, ...reqPayload }, fetchImpl });
+      if (!gw.fallback) {
+        if (pullOutLocal && gw.data?.ok !== false && typeof gw.data?.content_base64 === "string") {
+          fs.mkdirSync(path.dirname(pullOutLocal), { recursive: true });
+          fs.writeFileSync(pullOutLocal, Buffer.from(gw.data.content_base64, "base64"));
+          gw.data = { ...gw.data, local_path: pullOutLocal };
+        }
+        if (parsed.table && typeof gw.data?.snapshot === "string") stdout(gw.data.snapshot);
+        else stdout(JSON.stringify(gw.data, null, 2));
+        const failed = gw.status >= 400 || gw.data?.ok === false || gw.data?.verdict === "fail";
+        return { ok: !failed, exitCode: failed ? 1 : 0, via: "gateway" };
+      }
+    }
+  }
+
+  // 2. Fallback (or --direct): local VmFleetManager
+  const fleet = createFleet();
+  try {
+    if (parsed.kind === "status") {
+      const report = await fleet.getFleetStatus({ fresh: parsed.fresh });
+      stdout(parsed.json ? JSON.stringify(report, null, 2) : formatFleetTable(report));
+      return { ok: true, exitCode: 0, via: "direct" };
+    }
+    if (parsed.kind === "claim") {
+      const r = fleet.claimSlot(parsed.slot, parsed.body);
+      stdout(JSON.stringify(r, null, 2));
+      return { ok: Boolean(r?.ok), exitCode: r?.ok ? 0 : 1, via: "direct" };
+    }
+    if (parsed.kind === "release") {
+      const r = fleet.releaseSlot(parsed.slot, parsed.body);
+      stdout(JSON.stringify(r, null, 2));
+      return { ok: Boolean(r?.ok), exitCode: r?.ok ? 0 : 1, via: "direct" };
+    }
+    if (parsed.kind === "screenshot") {
+      const frame = await fleet.captureSlotFrame(parsed.slot, parsed.opts);
+      if (parsed.out) {
+        fs.mkdirSync(path.dirname(parsed.out), { recursive: true });
+        fs.writeFileSync(parsed.out, frame.buffer);
+        stdout(JSON.stringify({ ok: true, slot: parsed.slot, out: parsed.out, format: frame.format, bytes: frame.buffer.length, cached: frame.cached, transport: frame.transport, via: "direct" }, null, 2));
+      } else {
+        stdout(JSON.stringify({ ok: true, slot: parsed.slot, format: frame.format, bytes: frame.buffer.length, cached: frame.cached, transport: frame.transport, via: "direct", data_base64: frame.buffer.toString("base64") }));
+      }
+      return { ok: true, exitCode: 0, via: "direct" };
+    }
+    if (parsed.kind === "batch") {
+      const out = await fleet.execBatch(parsed.ops);
+      stdout(JSON.stringify(out, null, 2));
+      return { ok: Boolean(out?.ok), exitCode: out?.ok ? 0 : 1, via: "direct" };
+    }
+    const res = await fleet.execSlotAction(parsed.slot, parsed.payload);
+    if (parsed.table && typeof res?.snapshot === "string") stdout(res.snapshot);
+    else stdout(JSON.stringify(res, null, 2));
+    const failed = res?.ok === false || res?.verdict === "fail";
+    return { ok: !failed, exitCode: failed ? 1 : 0, via: "direct" };
+  } finally {
+    fleet.close();
+  }
+}
 
 async function main() {
+  const argv = process.argv.slice(2);
+  const cmd = argv[0] || "doctor";
+
+  const flag = (name, fallback = "") => {
+    const i = argv.indexOf(name);
+    return i >= 0 && i + 1 < argv.length ? argv[i + 1] : fallback;
+  };
+
+  if (cmd === "-h" || cmd === "--help" || cmd === "help") {
+    console.log(ROOT_HELP);
+    return;
+  }
   if (cmd === "doctor") {
     const fleet = createVmFleetManager();
     try {
@@ -58,69 +723,9 @@ async function main() {
     return;
   }
   if (cmd === "vm") {
-    const fleet = createVmFleetManager();
-    try {
-      const sub = argv[1] || "status";
-      if (sub === "status" || sub === "--json") {
-        const report = await fleet.getFleetStatus({ fresh: argv.includes("--fresh") });
-        console.log((sub === "--json" || argv.includes("--json")) ? JSON.stringify(report, null, 2) : formatFleetTable(report));
-        return;
-      }
-      if (sub === "claim") {
-        const r = fleet.claimSlot(argv[2], {
-          by: flag("--by"),
-          purpose: flag("--purpose", "testing"),
-          ttlMin: Number(flag("--ttl", "120")),
-          force: argv.includes("--force"),
-        });
-        console.log(JSON.stringify(r, null, 2));
-        if (!r.ok) process.exit(1);
-        return;
-      }
-      if (sub === "release") {
-        const r = fleet.releaseSlot(argv[2], { by: flag("--by") });
-        console.log(JSON.stringify(r, null, 2));
-        if (!r.ok) process.exit(1);
-        return;
-      }
-      if (sub === "screenshot") {
-        const slot = argv[2];
-        const frame = await fleet.captureSlotFrame(slot, {
-          format: flag("--format", "png"),
-          width: Number(flag("--width", "0")),
-          height: Number(flag("--height", "0")),
-          fresh: argv.includes("--fresh"),
-        });
-        const out = flag("--out");
-        if (out) {
-          fs.writeFileSync(out, frame.buffer);
-          console.log(JSON.stringify({ ok: true, slot, out, format: frame.format, bytes: frame.buffer.length, transport: frame.transport }, null, 2));
-        } else {
-          console.log(JSON.stringify({ ok: true, slot, format: frame.format, bytes: frame.buffer.length, transport: frame.transport, data_base64: frame.buffer.toString("base64") }));
-        }
-        return;
-      }
-      if (sub === "snapshot") {
-        console.log(JSON.stringify(await fleet.execSlotAction(argv[2], { action: "snapshot" }), null, 2));
-        return;
-      }
-      if (sub === "action") {
-        const slot = argv[2];
-        const raw = flag("--json", "{}");
-        const body = JSON.parse(raw);
-        console.log(JSON.stringify(await fleet.execSlotAction(slot, body), null, 2));
-        return;
-      }
-      if (sub === "exec") {
-        const sep = argv.indexOf("--");
-        const command = sep >= 0 ? argv.slice(sep + 1).join(" ") : argv.slice(3).join(" ");
-        console.log(JSON.stringify(await fleet.execSlotAction(argv[2], { action: "exec", command }), null, 2));
-        return;
-      }
-      throw new Error("usage: mobile-sandbox vm <status [--json] [--fresh] | claim SLOT --by WHO [--purpose DESC] [--ttl MIN] [--force] | release SLOT [--by WHO] | screenshot SLOT [--format png|jpeg] [--width W] [--height H] [--out FILE] | snapshot SLOT | action SLOT --json JSON | exec SLOT -- CMD>");
-    } finally {
-      fleet.close();
-    }
+    const r = await runVmCli(argv.slice(1));
+    if (r.exitCode !== 0) process.exit(r.exitCode);
+    return;
   }
   if (cmd === "ios" || cmd === "macos") {
     const fleet = createVmFleetManager();
@@ -151,6 +756,7 @@ async function main() {
     }
   }
   if (cmd === "serve") {
+    const { createSandboxGateway } = await import("./gateway.mjs");
     const host = flag("--host", process.env.MOBILE_SANDBOX_HOST || "127.0.0.1");
     const port = Number(flag("--port", process.env.MOBILE_SANDBOX_PORT || "8796"));
     const gw = createSandboxGateway({ host, port, vmFleetBackgroundRefreshMs: 2500 });
@@ -197,6 +803,11 @@ async function main() {
   if (cmd === "snapshot") {
     const sub = argv[1];
     const grpc = new EmulatorGrpcClient();
+    const [{ runVerifiedLoop, runVisionTask }, { captureAndroidEvidence }, { verifyTask }] = await Promise.all([
+      import("./vision_agent.mjs"),
+      import("./evidence_collector.mjs"),
+      import("./verifier.mjs"),
+    ]);
     try {
       if (sub === "list") console.log(JSON.stringify(await grpc.listSnapshots(), null, 2));
       else if (sub === "save") console.log(JSON.stringify(await grpc.saveSnapshot(argv[2]), null, 2));
@@ -209,6 +820,11 @@ async function main() {
   if (cmd === "clipboard") {
     const sub = argv[1] || "get";
     const grpc = new EmulatorGrpcClient();
+    const [{ runVerifiedLoop, runVisionTask }, { captureAndroidEvidence }, { verifyTask }] = await Promise.all([
+      import("./vision_agent.mjs"),
+      import("./evidence_collector.mjs"),
+      import("./verifier.mjs"),
+    ]);
     try {
       if (sub === "get") console.log(JSON.stringify({ ok: true, text: await grpc.getClipboard() }));
       else if (sub === "set") { await grpc.setClipboard(flag("--text", argv[2] || "")); console.log(JSON.stringify({ ok: true })); }
@@ -304,6 +920,11 @@ async function main() {
       throw new Error("--max-attempts > 1 requires at least one --verify-* assertion");
     }
     const grpc = new EmulatorGrpcClient();
+    const [{ runVerifiedLoop, runVisionTask }, { captureAndroidEvidence }, { verifyTask }] = await Promise.all([
+      import("./vision_agent.mjs"),
+      import("./evidence_collector.mjs"),
+      import("./verifier.mjs"),
+    ]);
     try {
       if (verifyRequested) {
         const expectedPackage = strictFlag("--verify-package");
@@ -312,7 +933,6 @@ async function main() {
         if (!expectedPackage && !expectedTimezone && !nonce) {
           throw new Error("at least one verification assertion is required (--verify-package, --verify-tz, or --verify-nonce)");
         }
-        // CLI nonce checks use Android SMS inbox unless another source is wired.
         const checkSms = argv.includes("--verify-sms") || Boolean(nonce);
         let beforeSms = null;
         let beforeSmsFailed = false;
@@ -372,6 +992,7 @@ async function main() {
     return;
   }
   if (cmd === "honeypots") {
+    const { runHoneypotScenarios } = await import("../benchmarks/web_honeypots.mjs");
     const count = Number(flag("--count", "40"));
     const seed = Number(flag("--seed", "20261225"));
     const scenarios = await runHoneypotScenarios({
@@ -398,10 +1019,20 @@ async function main() {
     else throw new Error("usage: mobile-sandbox vault <list | set ID [--app --user --phone --email --snapshot] | delete ID>");
     return;
   }
-  throw new Error(`unknown command: ${cmd}`);
+  throw new Error(`unknown command: ${cmd}\nRun \`mobile-sandbox --help\` for usage.`);
 }
 
-main().catch((err) => {
-  console.error(`mobile-sandbox error: ${err?.message || err}`);
-  process.exit(1);
-});
+const isDirectEntry = (() => {
+  try {
+    return Boolean(process.argv[1]) && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+})();
+
+if (isDirectEntry) {
+  main().catch((err) => {
+    console.error(`mobile-sandbox error: ${err?.message || err}`);
+    process.exit(1);
+  });
+}

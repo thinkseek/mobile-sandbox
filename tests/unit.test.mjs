@@ -8700,3 +8700,110 @@ test("5-platform v4 extreme perf: Linux direct HTTP agent, macOS CGWindowList + 
     fleet.close();
   }
 });
+
+test("5-platform semantic CLI: parseVmCliArgs (30 verbs, target vs coords, negative GPS, launch/json flags) and runVmCli (gateway-first, fallback, exit codes)", async () => {
+  const { parseVmCliArgs, runVmCli } = await import("../src/cli.mjs");
+
+  // 1. Help & status
+  assert.equal(parseVmCliArgs(["--help"]).kind, "help");
+  assert.equal(parseVmCliArgs(["status", "--fresh", "--json"]).fresh, true);
+  assert.equal(parseVmCliArgs(["status", "--fresh", "--json"]).json, true);
+
+  // 2. Semantic target vs numeric coordinates on tap/click/double-click/right-click
+  assert.deepEqual(parseVmCliArgs(["tap", "android-a1", "Search", "Settings"]).payload, { action: "tap", target: "Search Settings" });
+  assert.deepEqual(parseVmCliArgs(["tap", "android-a1", "270", "202"]).payload, { action: "tap", x: 270, y: 202 });
+  assert.deepEqual(parseVmCliArgs(["click", "win11-21", "Text Editor", "--double"]).payload, { action: "double_click", target: "Text Editor" });
+  assert.deepEqual(parseVmCliArgs(["right-click", "linux-11", "@e1"]).payload, { action: "right_click", target: "@e1" });
+  assert.deepEqual(parseVmCliArgs(["click", "macos-1", "@w1"]).payload, { action: "click", target: "@w1" });
+
+  // 3. Negative GPS coordinates, drag, swipe, scroll, type, key, hotkey, button, clipboard
+  assert.deepEqual(parseVmCliArgs(["location", "ios-1", "37.7749", "-122.4194"]).payload, { action: "location", lat: 37.7749, lon: -122.4194 });
+  assert.deepEqual(parseVmCliArgs(["drag", "linux-11", "10", "20", "300", "400", "--steps", "6"]).payload, { action: "drag", x: 10, y: 20, x2: 300, y2: 400, steps: 6 });
+  assert.deepEqual(parseVmCliArgs(["swipe", "ios-1", "up"]).payload, { action: "swipe", direction: "up" });
+  assert.deepEqual(parseVmCliArgs(["scroll", "win11-21", "down", "--amount", "3", "--x", "960", "--y", "540"]).payload, { action: "scroll", direction: "down", amount: 3, x: 960, y: 540 });
+  assert.deepEqual(parseVmCliArgs(["type", "win11-21", "你好", "世界"]).payload, { action: "type", text: "你好 世界" });
+  assert.deepEqual(parseVmCliArgs(["type", "win11-21", "--", "-123"]).payload, { action: "type", text: "-123" });
+  assert.deepEqual(parseVmCliArgs(["hotkey", "macos-1", "cmd+space"]).payload, { action: "hotkey", keys: "cmd+space" });
+  assert.deepEqual(parseVmCliArgs(["clipboard", "linux-11", "set", "剪贴板内容"]).payload, { action: "clipboard", subaction: "set", text: "剪贴板内容" });
+  assert.deepEqual(parseVmCliArgs(["clipboard", "linux-11"]).payload, { action: "clipboard", subaction: "get" });
+
+  // 4. Launch auto-detection + --url must not clobber gateway transport URL
+  const lAndroid = parseVmCliArgs(["launch", "android-a1", "com.android.settings"]);
+  assert.equal(lAndroid.payload.package, "com.android.settings");
+  const lWin = parseVmCliArgs(["launch", "win11-21", "notepad.exe"]);
+  assert.equal(lWin.payload.app, "notepad.exe");
+  const lMacUrl = parseVmCliArgs(["launch", "macos-1", "--url", "https://example.com", "--gateway", "http://127.0.0.1:9999"]);
+  assert.equal(lMacUrl.payload.url, "https://example.com");
+  assert.equal(lMacUrl.transport.url, "http://127.0.0.1:9999");
+
+  // 5. --json value flag works cleanly on `vm action` and `vm batch` (no collision with status --json boolean)
+  const actParsed = parseVmCliArgs(["action", "win11-21", "--json", '{"action":"foreground"}']);
+  assert.deepEqual(actParsed.payload, { action: "foreground" });
+  const batchParsed = parseVmCliArgs(["batch", "--json", '[{"slot":"ios-1","op":"screenshot","fresh":true}]']);
+  assert.equal(batchParsed.kind, "batch");
+  assert.equal(batchParsed.ops.length, 1);
+
+  // 6. Path resolution (push/pull/screenshot/record), verify multi-flags, checkpoint, exec
+  assert.equal(parseVmCliArgs(["push", "win11-21", "a.txt", "C:\\Temp\\a.txt"], { cwd: "/data01/tmp" }).payload.local_path, "/data01/tmp/a.txt");
+  assert.equal(parseVmCliArgs(["pull", "linux-11", "/etc/hostname", "out.txt"], { cwd: "/data01/tmp" }).payload.local_path, "/data01/tmp/out.txt");
+  assert.equal(parseVmCliArgs(["screenshot", "linux-11", "--out", "s.png", "--fresh"], { cwd: "/data01/tmp" }).out, "/data01/tmp/s.png");
+  assert.deepEqual(parseVmCliArgs(["verify", "win11-21", "--foreground", "notepad", "--ui", "A", "--ui", "B", "--forbid", "Error", "--allow-crash"]).payload, {
+    action: "verify",
+    expected_foreground: "notepad",
+    expected_ui_text: ["A", "B"],
+    forbidden_ui_text: ["Error"],
+    require_no_crash: false,
+  });
+  assert.deepEqual(parseVmCliArgs(["checkpoint", "linux-11", "save", "snap1"]).payload, { action: "checkpoint", subaction: "save", name: "snap1" });
+  assert.deepEqual(parseVmCliArgs(["exec", "macos-1", "--", "sw_vers", "-productVersion"]).payload, { action: "exec", command: "sw_vers -productVersion" });
+
+  // 7. runVmCli: gateway-first routing, exit code 1 on fail/404, and transparent fallback to local fleet on ECONNREFUSED
+  const outLines = [];
+  const gwReqs = [];
+  const rOk = await runVmCli(["click", "linux-11", "Text Editor"], {
+    stdout: (s) => outLines.push(s),
+    fetchImpl: async (url, init) => {
+      gwReqs.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true, matched: { ref: "@e1", cx: 100, cy: 200 } }), { status: 200 });
+    },
+  });
+  assert.equal(rOk.via, "gateway");
+  assert.equal(rOk.exitCode, 0);
+  assert.equal(gwReqs[0].body.slot, "linux-11");
+  assert.equal(gwReqs[0].body.target, "Text Editor");
+
+  const rFail = await runVmCli(["verify", "win11-21", "--ui", "Missing"], {
+    stdout: () => {},
+    fetchImpl: async () => new Response(JSON.stringify({ ok: true, verdict: "fail", failed_checks: ["ui_text:Missing"] }), { status: 200 }),
+  });
+  assert.equal(rFail.exitCode, 1, "verify verdict=fail must exit non-zero");
+
+  const r404 = await runVmCli(["click", "win11-21", "DoesNotExist"], {
+    stdout: () => {},
+    fetchImpl: async () => new Response(JSON.stringify({ ok: false, error: "target_not_found" }), { status: 404 }),
+  });
+  assert.equal(r404.exitCode, 1, "HTTP 404 from gateway must exit non-zero");
+
+  // Fallback on ECONNREFUSED
+  let directCalled = false;
+  const rFallback = await runVmCli(["foreground", "win11-21"], {
+    stdout: () => {},
+    fetchImpl: async () => {
+      const e = new TypeError("fetch failed");
+      e.cause = { code: "ECONNREFUSED" };
+      throw e;
+    },
+    createFleet: () => ({
+      async execSlotAction(slot, payload) {
+        directCalled = true;
+        assert.equal(slot, "win11-21");
+        assert.equal(payload.action, "foreground");
+        return { ok: true, title: "Notepad" };
+      },
+      close() {},
+    }),
+  });
+  assert.equal(directCalled, true);
+  assert.equal(rFallback.via, "direct");
+  assert.equal(rFallback.exitCode, 0);
+});
