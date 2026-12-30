@@ -214,9 +214,14 @@ async function auditIos(fleet, slot) {
     ms: snap.ms, chars: snapText.length, ocr_ok: Boolean(snapOcr.ok && snapOcr.data?.snapshot), first_lines: snapText.split("\n").slice(0, 4),
   });
 
-  // 4. Semantic Tap ("General" if visible, else first clickable @e) + pixel diff
+  // 4. Semantic Tap (pick an actionable button from structured AX elements, never a static heading) + pixel diff
   const beforeTap = await frameHash(fleet, slot);
-  const tapTarget = snapText.includes("General") ? "General" : "@e3";
+  const iosEls = Array.isArray(snap.data?.elements) ? snap.data.elements : [];
+  const iosBtn = iosEls.find((e) => e.role === "button" && /^general$/i.test(String(e.name || "")))
+    || iosEls.find((e) => e.role === "button" && /^(about|settings|appearance|display|accessibility)$/i.test(String(e.name || "")))
+    || iosEls.find((e) => e.role === "button" && e.name)
+    || iosEls.find((e) => e.role === "button");
+  const tapTarget = iosBtn?.name || iosBtn?.ref || "@e3";
   const tapR = await timed(() => fleet.execSlotAction(slot, { action: "tap", target: tapTarget }));
   await sleep(600);
   const afterTap = await frameHash(fleet, slot);
@@ -719,16 +724,16 @@ async function auditMcpAndStage1To4(fleet, slots) {
       body: JSON.stringify({ slot: slots.linux, action: "click", target: "__nonexistent_audit_target_xyz__" }),
     });
     const missBody = await missRes.json().catch(() => ({}));
-    rec("stage2_fuzzy_target_not_found", missRes.status === 404 && missBody.code === "target_not_found" && Array.isArray(missBody.candidates), {
-      http: missRes.status, code: missBody.code, candidate_count: missBody.candidates?.length || 0,
+    rec("stage2_fuzzy_target_not_found", missRes.status === 404 && missBody.error === "target_not_found" && Array.isArray(missBody.candidates), {
+      http: missRes.status, error: missBody.error, candidate_count: missBody.candidates?.length || 0,
     });
 
     const envRes = await (await fetch(`${base}/vms/action`, {
       method: "POST", headers: ownerHdrs,
       body: JSON.stringify({ slot: slots.linux, action: "scroll", x: 500, y: 500, coord_space: "norm1000", direction: "up", amount: 1, observe: "diff", settle_ms: 80 }),
     })).json();
-    rec("stage2_norm1000_observe_envelope", Boolean(envRes?.ok && envRes?.observation && Number.isFinite(envRes.observation.settled_ms)), {
-      settled_ms: envRes?.observation?.settled_ms, coord_space: envRes?.coord_space,
+    rec("stage2_norm1000_observe_envelope", Boolean(envRes?.ok && envRes?.effect && Number.isFinite(envRes.effect.settled_ms) && envRes.effect.foreground), {
+      settled_ms: envRes?.effect?.settled_ms, frame_changed: envRes?.effect?.frame_changed, foreground: envRes?.effect?.foreground?.app,
     });
 
     // Stage 3: Cairn Z3 5-OS baseline->verify (with macOS process_checks), QMP-frozen checkpoint, 5-OS mixed parallel binary RL VecEnv
@@ -838,7 +843,7 @@ async function main() {
       details: Object.fromEntries(results.map((r) => [r.platform, r.checks])),
     };
     console.log(JSON.stringify(report, null, 2));
-    if (fail > 0) process.exit(1);
+    if (fail > 0) process.exitCode = 1;
   } finally {
     for (const slot of claimed) {
       try { fleet.releaseSlot(slot, { by: AUDIT_OWNER }); } catch {}
