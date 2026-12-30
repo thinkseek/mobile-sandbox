@@ -363,7 +363,7 @@ export function createX86SimDriver({
     if (ocrImpl) {
       els = parseTsvOcr(await ocrImpl(imgBuf), { maxElements, coordScale });
     } else if (localTess) {
-      // Zero-SSH host-local tesseract (~70-110ms on n252 vs ~500-750ms over SSH to vm-14).
+      // Zero-SSH host-local tesseract (~70-110ms vs ~500-750ms over SSH).
       const { stdout } = await spawnPipe(localTess, ["stdin", "stdout", "--psm", "11", "tsv"], imgBuf, {
         timeoutMs: 12_000,
         spawnImpl,

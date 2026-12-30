@@ -1,6 +1,6 @@
 // Zero-dependency embedded Web Console for @thinkseek/mobile-sandbox (GET /ui).
 // Displays live 5-OS fleet status, CPU/RAM, active leases, one-click claim/release,
-// and authenticated on-demand screenshot/SoM inspection without leaking tokens in URLs.
+// and on-demand screenshot/SoM inspection directly over loopback.
 
 export function renderUiConsoleHtml({ title = "Mobile Sandbox · 5-OS Live Fleet" } = {}) {
   const safeTitle = String(title || "Mobile Sandbox")
@@ -33,8 +33,6 @@ export function renderUiConsoleHtml({ title = "Mobile Sandbox · 5-OS Live Fleet
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 16px; }
   .pill { font-family: var(--mono); font-size: 12px; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); color: var(--muted); }
   .pill.ok { color: var(--ok); border-color: rgba(34,197,94,0.35); }
-  .pill.warn { color: var(--warn); border-color: rgba(245,158,11,0.35); }
-  .pill.err { color: var(--err); border-color: rgba(239,68,68,0.35); }
   .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   input, button {
     background: var(--panel); color: var(--text); border: 1px solid var(--border);
@@ -73,7 +71,7 @@ export function renderUiConsoleHtml({ title = "Mobile Sandbox · 5-OS Live Fleet
   .metric b { display: block; color: var(--text); font-size: 13px; margin-top: 2px; }
   .usage { font-family: var(--mono); font-size: 12px; padding: 6px 8px; border-radius: 6px; background: rgba(34,197,94,0.1); color: #86efac; word-break: break-word; }
   .usage.in-use { background: rgba(245,158,11,0.14); color: #fde68a; }
-  .usage.prod { background: rgba(56,189,248,0.12); color: #7dd3fc; }
+  .usage.managed { background: rgba(56,189,248,0.12); color: #7dd3fc; }
   .usage.busy { background: rgba(239,68,68,0.14); color: #fca5a5; }
   .usage.muted { background: rgba(139,155,180,0.1); color: var(--muted); }
   .endpoint { font-family: var(--mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -99,12 +97,10 @@ export function renderUiConsoleHtml({ title = "Mobile Sandbox · 5-OS Live Fleet
   <div class="brand">
     <span>Mobile Sandbox · 5-OS Fleet</span>
     <span id="summaryPill" class="pill">Connecting…</span>
-    <span id="authPill" class="pill" style="display:none"></span>
   </div>
   <div class="controls">
-    <input id="ownerInput" type="text" placeholder="Your name (optional)" size="18" />
-    <input id="tokenInput" type="password" placeholder="API Token" size="18" style="display:none" />
-    <button id="saveAuthBtn">Apply</button>
+    <input id="ownerInput" type="text" placeholder="Owner name (for Claim)" size="20" />
+    <button id="saveOwnerBtn">Set</button>
     <button id="autoBtn">Auto: ON</button>
     <button id="refreshBtn" class="primary">Refresh</button>
   </div>
@@ -135,7 +131,6 @@ export function renderUiConsoleHtml({ title = "Mobile Sandbox · 5-OS Live Fleet
 (() => {
   const state = {
     owner: sessionStorage.getItem("ms_owner") || "",
-    token: sessionStorage.getItem("ms_token") || "",
     filter: "all",
     auto: true,
     slots: [],
@@ -146,12 +141,10 @@ export function renderUiConsoleHtml({ title = "Mobile Sandbox · 5-OS Live Fleet
   };
   const $ = (id) => document.getElementById(id);
   $("ownerInput").value = state.owner;
-  $("tokenInput").value = state.token;
 
-  function authHeaders(json) {
+  function reqHeaders(json) {
     const h = {};
     if (json) h["Content-Type"] = "application/json";
-    if (state.token) h["Authorization"] = "Bearer " + state.token;
     if (state.owner) h["X-Sandbox-Owner"] = state.owner;
     return h;
   }
@@ -175,35 +168,6 @@ export function renderUiConsoleHtml({ title = "Mobile Sandbox · 5-OS Live Fleet
     return { status: res.status, ok: res.ok, body };
   }
 
-  async function checkWhoami() {
-    const r = await apiJson("/auth/whoami", { headers: authHeaders(false) });
-    const pill = $("authPill");
-    if (r.status === 401) {
-      $("tokenInput").style.display = "";
-      pill.style.display = "";
-      pill.className = "pill err";
-      pill.textContent = "Auth required";
-      return false;
-    }
-    if (r.ok && r.body) {
-      if (r.body.auth_enabled) {
-        $("tokenInput").style.display = "";
-        pill.style.display = "";
-        if (r.body.user) {
-          state.owner = r.body.user;
-          $("ownerInput").value = state.owner;
-          sessionStorage.setItem("ms_owner", state.owner);
-        }
-        pill.className = "pill ok";
-        pill.textContent = r.body.user ? "User: " + r.body.user : "Auth: " + (r.body.role || "ok");
-      } else {
-        $("tokenInput").style.display = "none";
-        pill.style.display = "none";
-      }
-    }
-    return true;
-  }
-
   function renderTabs() {
     const plats = ["all", "android", "ios", "macos", "windows", "linux"];
     const wrap = $("tabs");
@@ -220,13 +184,13 @@ export function renderUiConsoleHtml({ title = "Mobile Sandbox · 5-OS Live Fleet
 
   function isProtected(s) {
     const u = String(s.usage || "");
-    return u.startsWith("PA_PROD") || u.startsWith("HOSTS_") || u === "REMOTE_MANAGED";
+    return u.startsWith("MANAGED") || u.startsWith("PROD") || u.startsWith("HOSTS_") || u === "REMOTE_MANAGED";
   }
 
   function usageClass(s) {
     const u = String(s.usage || "");
     if (s.lease || u.startsWith("IN_USE")) return "usage in-use";
-    if (u.startsWith("PA_PROD") || u.startsWith("HOSTS_")) return "usage prod";
+    if (u.startsWith("MANAGED") || u.startsWith("PROD") || u.startsWith("HOSTS_")) return "usage managed";
     if (u.startsWith("BUSY") || u.startsWith("ACTIVE")) return "usage busy";
     if (u === "IDLE") return "usage";
     return "usage muted";
@@ -319,14 +283,14 @@ export function renderUiConsoleHtml({ title = "Mobile Sandbox · 5-OS Live Fleet
   }
 
   async function doClaim(slot) {
-    const by = state.owner || prompt("Enter your owner ID (e.g. alice):") || "";
+    const by = state.owner || prompt("Enter your owner name:") || "";
     if (!by.trim()) return;
     state.owner = by.trim();
     $("ownerInput").value = state.owner;
     sessionStorage.setItem("ms_owner", state.owner);
     const purpose = prompt("Purpose for claiming " + slot + ":", "interactive session") || "interactive session";
     const r = await apiJson("/vms/claim", {
-      method: "POST", headers: authHeaders(true),
+      method: "POST", headers: reqHeaders(true),
       body: JSON.stringify({ slot, by: state.owner, purpose, ttl_min: 60 }),
     });
     if (!r.ok) showBanner("Claim failed (" + r.status + "): " + (r.body.error || "error"), true);
@@ -336,7 +300,7 @@ export function renderUiConsoleHtml({ title = "Mobile Sandbox · 5-OS Live Fleet
   async function doRelease(slot, currentOwner) {
     const by = state.owner || currentOwner || "";
     const r = await apiJson("/vms/release", {
-      method: "POST", headers: authHeaders(true),
+      method: "POST", headers: reqHeaders(true),
       body: JSON.stringify({ slot, by }),
     });
     if (!r.ok) showBanner("Release failed (" + r.status + "): " + (r.body.error || "error"), true);
@@ -357,8 +321,8 @@ export function renderUiConsoleHtml({ title = "Mobile Sandbox · 5-OS Live Fleet
     const q = new URLSearchParams({ slot, fresh: "1" });
     if (state.som) q.set("som", "1");
     const [imgRes, fgRes] = await Promise.all([
-      fetch("/vms/frame?" + q.toString(), { headers: authHeaders(false) }),
-      apiJson("/vms/action", { method: "POST", headers: authHeaders(true), body: JSON.stringify({ slot, action: "foreground" }) }),
+      fetch("/vms/frame?" + q.toString(), { headers: reqHeaders(false) }),
+      apiJson("/vms/action", { method: "POST", headers: reqHeaders(true), body: JSON.stringify({ slot, action: "foreground" }) }),
     ]);
     if (imgRes.ok) {
       const blob = await imgRes.blob();
@@ -384,12 +348,7 @@ export function renderUiConsoleHtml({ title = "Mobile Sandbox · 5-OS Live Fleet
   }
 
   async function loadFleet(fresh) {
-    const authed = await checkWhoami();
-    if (!authed) {
-      showBanner("Gateway requires API Token. Enter your Bearer token in the top bar and click Apply.", true);
-      return;
-    }
-    const r = await apiJson("/vms" + (fresh ? "?fresh=1" : ""), { headers: authHeaders(false) });
+    const r = await apiJson("/vms" + (fresh ? "?fresh=1" : ""), { headers: reqHeaders(false) });
     if (!r.ok) {
       showBanner("Failed to fetch /vms (" + r.status + "): " + (r.body.error || "error"), true);
       return;
@@ -405,11 +364,9 @@ export function renderUiConsoleHtml({ title = "Mobile Sandbox · 5-OS Live Fleet
     renderGrid();
   }
 
-  $("saveAuthBtn").onclick = () => {
+  $("saveOwnerBtn").onclick = () => {
     state.owner = $("ownerInput").value.trim();
-    state.token = $("tokenInput").value.trim();
     sessionStorage.setItem("ms_owner", state.owner);
-    sessionStorage.setItem("ms_token", state.token);
     loadFleet(true);
   };
   $("refreshBtn").onclick = () => loadFleet(true);

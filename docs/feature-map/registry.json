@@ -157,7 +157,7 @@
         "kind": "cross_repo_consumer",
         "consumers": [
           "thinkseek/mobile-sandbox",
-          "n252:mobile-sandbox.service"
+          "mobile-sandbox.service"
         ]
       }
     },
@@ -212,7 +212,7 @@
       ],
       "effect_probe": {
         "kind": "service_active",
-        "host": "n252",
+        "host": "localhost",
         "unit": "mobile-sandbox.service"
       }
     },

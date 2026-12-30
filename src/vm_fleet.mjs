@@ -342,8 +342,8 @@ export function defaultFleetCatalog({ vmToolsDir = defaultVmToolsDir(), fleetCon
       ...(external?.macosHost || {}),
     },
     androidProd: Array.isArray(external?.androidProd) ? external.androidProd : [
-      { slot: "android-u1", id: "u1", unit: "pa-phone-u1.service", os: "Android 15 Play", adbPort: 5564, grpcPort: 8554 },
-      { slot: "android-u2", id: "u2", unit: "pa-phone-u2.service", os: "Android 15 Play", adbPort: 5566, grpcPort: 8556 },
+      { slot: "android-u1", id: "u1", unit: "android-managed-u1.service", label: "MANAGED", os: "Android 15 Play", adbPort: 5564, grpcPort: 8554 },
+      { slot: "android-u2", id: "u2", unit: "android-managed-u2.service", label: "MANAGED", os: "Android 15 Play", adbPort: 5566, grpcPort: 8556 },
     ],
     androidPoolSlots: Array.isArray(external?.androidPoolSlots) ? external.androidPoolSlots : [1, 2, 3, 4],
     win11VmIds: Array.isArray(external?.win11VmIds) ? external.win11VmIds : [21, 22],
@@ -353,8 +353,8 @@ export function defaultFleetCatalog({ vmToolsDir = defaultVmToolsDir(), fleetCon
       { vmid: 14, slot: "linux-14", os: "Debian 13 macOS-Hub", role: "HOSTS_2x_MACOS27" },
     ],
     arm64Remote: Array.isArray(external?.arm64Remote) ? external.arm64Remote : [
-      { slot: "arm64-1", host: "n199", unit: "n199:arm64-vm@1", endpoint: "n199:127.0.0.1:22301" },
-      { slot: "arm64-2", host: "n199", unit: "n199:arm64-vm@2", endpoint: "n199:127.0.0.1:22302" },
+      { slot: "arm64-1", host: "remote-arm64", unit: "remote-arm64:arm64-vm@1", endpoint: "remote-arm64:127.0.0.1:22301" },
+      { slot: "arm64-2", host: "remote-arm64", unit: "remote-arm64:arm64-vm@2", endpoint: "remote-arm64:127.0.0.1:22302" },
     ],
     ...(resolvedCfgFile && external ? { configFile: resolvedCfgFile } : {}),
   };
@@ -775,9 +775,10 @@ export function createVmFleetManager(opts = {}) {
       const u = unitOf(p.unit);
       const st = procTreeStatsFor(p.slot, u.pid);
       const vmState = msSlots.get(p.id)?.vm_state || (adbOnline.has(`emulator-${p.adbPort}`) ? "ONLINE" : "");
+      const tag = String(p.label || "MANAGED");
       pushSlot({
         slot: p.slot, host: hostLabel, platform: "android", os: p.os, unit: p.unit, state: u.state,
-        ...st, endpoint: `adb:${p.adbPort} grpc:${p.grpcPort}`, extra: vmState ? `PA_PROD(${vmState})` : "PA_PROD",
+        ...st, endpoint: `adb:${p.adbPort} grpc:${p.grpcPort}`, extra: vmState ? `${tag}(${vmState})` : tag,
       });
     }
 
@@ -2337,7 +2338,7 @@ export function createVmFleetManager(opts = {}) {
     const status = await getFleetStatus().catch(() => null);
     const busySet = new Set(
       (status?.slots || [])
-        .filter((s) => /^BUSY|^IN_USE|^PA_PROD/.test(String(s.usage || "")))
+        .filter((s) => /^BUSY|^IN_USE|^MANAGED|^PROD/.test(String(s.usage || "")))
         .map((s) => s.slot),
     );
     const tasks = [];

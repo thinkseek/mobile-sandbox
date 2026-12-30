@@ -889,7 +889,6 @@ async function main() {
   }
   if (cmd === "doctor") {
     const gwUrl = String(flag("--gateway", flag("--url", process.env.MOBILE_SANDBOX_URL || "http://127.0.0.1:8796"))).replace(/\/+$/, "");
-    const gwToken = String(flag("--token", process.env.MOBILE_SANDBOX_TOKEN || "")).trim();
     const fleet = createVmFleetManager();
     try {
       const [android, ios, macos, desktop, gwHealth] = await Promise.all([
@@ -897,10 +896,7 @@ async function main() {
         probeIosHost(),
         fleet.macosDriver.probeHub(),
         probeDesktopHost(),
-        fetch(`${gwUrl}/vms`, {
-          headers: gwToken ? { Authorization: `Bearer ${gwToken}` } : {},
-          signal: AbortSignal.timeout(3000),
-        })
+        fetch(`${gwUrl}/vms`, { signal: AbortSignal.timeout(3000) })
           .then(async (r) => ({ reachable: r.ok, status: r.status, total_slots: r.ok ? Number((await r.json())?.total || 0) : 0 }))
           .catch((e) => ({ reachable: false, error: String(e?.message || e) })),
       ]);
