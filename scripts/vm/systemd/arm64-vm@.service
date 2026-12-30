@@ -1,0 +1,14 @@
+[Unit]
+Description=ARM64 VM pool instance vm-%i (aarch64, QEMU TCG)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/data00/vm-tools/scripts/arm64-pool.sh run vm-%i
+ExecStop=/data00/vm-tools/scripts/arm64-pool.sh stop vm-%i
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target

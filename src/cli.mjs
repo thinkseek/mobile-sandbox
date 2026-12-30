@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Unified CLI for @thinkseek/mobile-sandbox.
-// Commands: doctor | serve | mcp | hierarchy | sms | persona | snapshot | agent | vault
+// Unified CLI for @thinkseek/mobile-sandbox (5 platforms: Android, iOS, macOS, Windows, Linux).
+// Commands: doctor | vm | ios | macos | serve | mcp | hierarchy | sms | persona | snapshot | agent | vault
 
+import fs from "node:fs";
 import { EmulatorGrpcClient } from "./grpc_client.mjs";
 import {
   applyPersona,
@@ -22,6 +23,8 @@ import {
   setOrientation,
 } from "./driver_android.mjs";
 import { probeIosHost } from "./driver_ios.mjs";
+import { probeDesktopHost } from "./driver_desktop.mjs";
+import { VM_PLATFORMS, createVmFleetManager, formatFleetTable } from "./vm_fleet.mjs";
 import { dumpAndroidHierarchy, formatElementTable, parseUiHierarchy } from "./hybrid_perception.mjs";
 import { createSandboxGateway } from "./gateway.mjs";
 import { AccountVault } from "./vault.mjs";
@@ -40,9 +43,87 @@ const flag = (name, fallback = "") => {
 
 async function main() {
   if (cmd === "doctor") {
-    const [android, ios] = await Promise.all([probeAndroidHost(), probeIosHost()]);
-    console.log(JSON.stringify({ ok: true, android, ios }, null, 2));
+    const fleet = createVmFleetManager();
+    const [android, ios, macos, desktop] = await Promise.all([
+      probeAndroidHost(),
+      probeIosHost(),
+      fleet.macosDriver.probeHub(),
+      probeDesktopHost(),
+    ]);
+    console.log(JSON.stringify({ ok: true, platforms: VM_PLATFORMS, android, ios, macos, desktop }, null, 2));
     return;
+  }
+  if (cmd === "vm") {
+    const fleet = createVmFleetManager();
+    const sub = argv[1] || "status";
+    if (sub === "status" || sub === "--json") {
+      const report = await fleet.getFleetStatus();
+      console.log((sub === "--json" || argv.includes("--json")) ? JSON.stringify(report, null, 2) : formatFleetTable(report));
+      return;
+    }
+    if (sub === "claim") {
+      const r = fleet.claimSlot(argv[2], {
+        by: flag("--by"),
+        purpose: flag("--purpose", "testing"),
+        ttlMin: Number(flag("--ttl", "120")),
+        force: argv.includes("--force"),
+      });
+      console.log(JSON.stringify(r, null, 2));
+      if (!r.ok) process.exit(1);
+      return;
+    }
+    if (sub === "release") {
+      const r = fleet.releaseSlot(argv[2], { by: flag("--by") });
+      console.log(JSON.stringify(r, null, 2));
+      if (!r.ok) process.exit(1);
+      return;
+    }
+    if (sub === "screenshot") {
+      const slot = argv[2];
+      const png = await fleet.captureSlotScreenshot(slot);
+      const out = flag("--out");
+      if (out) {
+        fs.writeFileSync(out, png);
+        console.log(JSON.stringify({ ok: true, slot, out, bytes: png.length }, null, 2));
+      } else {
+        console.log(JSON.stringify({ ok: true, slot, bytes: png.length, png_base64: png.toString("base64") }));
+      }
+      return;
+    }
+    if (sub === "snapshot") {
+      console.log(JSON.stringify(await fleet.execSlotAction(argv[2], { action: "snapshot" }), null, 2));
+      return;
+    }
+    if (sub === "exec") {
+      const sep = argv.indexOf("--");
+      const command = sep >= 0 ? argv.slice(sep + 1).join(" ") : argv.slice(3).join(" ");
+      console.log(JSON.stringify(await fleet.execSlotAction(argv[2], { action: "exec", command }), null, 2));
+      return;
+    }
+    throw new Error("usage: mobile-sandbox vm <status [--json] | claim SLOT --by WHO [--purpose DESC] [--ttl MIN] [--force] | release SLOT [--by WHO] | screenshot SLOT [--out FILE] | snapshot SLOT | exec SLOT -- CMD>");
+  }
+  if (cmd === "ios" || cmd === "macos") {
+    const fleet = createVmFleetManager();
+    const drv = cmd === "ios" ? fleet.iosDriver : fleet.macosDriver;
+    const sub = argv[1] || "devices";
+    if (sub === "devices" || sub === "list") { console.log(JSON.stringify(await drv.listDevices(), null, 2)); return; }
+    if (sub === "hub") { console.log(JSON.stringify(await drv.probeHub(), null, 2)); return; }
+    if (sub === "pool-status") { console.log(JSON.stringify(await drv.poolStatus(flag("--pool", "ios")), null, 2)); return; }
+    if (sub === "pool-take") { console.log(JSON.stringify(await drv.poolTake(flag("--pool", "ios"), { ttlSec: Number(flag("--ttl", "600")) }), null, 2)); return; }
+    if (sub === "pool-release") { console.log(JSON.stringify(await drv.poolRelease(argv[2]), null, 2)); return; }
+    if (sub === "snapshot") { console.log(JSON.stringify(await drv.snapshot(argv[2]), null, 2)); return; }
+    if (sub === "screenshot") {
+      const png = await drv.screenshot(argv[2]);
+      const out = flag("--out", argv[3] || "");
+      if (out) { fs.writeFileSync(out, png); console.log(JSON.stringify({ ok: true, phone: argv[2], out, bytes: png.length }, null, 2)); }
+      else console.log(JSON.stringify({ ok: true, phone: argv[2], bytes: png.length, png_base64: png.toString("base64") }));
+      return;
+    }
+    if (sub === "tap") { console.log(JSON.stringify(await drv.tap(argv[2], argv.slice(3).join(" ")), null, 2)); return; }
+    if (sub === "click") { console.log(JSON.stringify(await drv.pointer(argv[2], { x: Number(argv[3]), y: Number(argv[4]), action: "click" }), null, 2)); return; }
+    if (sub === "type") { console.log(JSON.stringify(await drv.type(argv[2], argv.slice(3).join(" ")), null, 2)); return; }
+    if (sub === "key") { console.log(JSON.stringify(await drv.key(argv[2], argv[3]), null, 2)); return; }
+    throw new Error(`usage: mobile-sandbox ${cmd} <devices | hub | pool-status | pool-take | pool-release PHONE | snapshot PHONE | screenshot PHONE [--out FILE] | tap PHONE TARGET | click PHONE X Y | type PHONE TEXT | key PHONE KEY>`);
   }
   if (cmd === "serve") {
     const host = flag("--host", process.env.MOBILE_SANDBOX_HOST || "127.0.0.1");

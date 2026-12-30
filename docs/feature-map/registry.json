@@ -3,7 +3,7 @@
   "initiative_id": "mobile-sandbox-v1",
   "boundary": {
     "project_name": "Mobile Sandbox",
-    "description": "Zero-dependency Node 22 Android/iOS mobile sandbox with Cairn Z3-verified VM/RL kernel, HTTP/2 gRPC multi-phone gateway, and 18-tool stdio MCP server.",
+    "description": "Zero-dependency Node 22 5-platform sandbox (Android, iOS, macOS, Windows, Linux) with Cairn Z3-verified VM/RL kernel, HTTP/2 gRPC multi-phone gateway, QMP/x86Sim VM pool, and 20-tool stdio MCP server.",
     "included_categories": [
       "tracked-source",
       "tests",
@@ -99,6 +99,10 @@
         {
           "kind": "contains",
           "target": "cap-ms-vision-and-verifier"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-ms-multiplatform-vm-pool"
         }
       ],
       "provenance": {
@@ -159,7 +163,7 @@
     },
     {
       "id": "cap-ms-gateway-and-mcp",
-      "title": "Multi-Phone HTTP/2 gRPC Gateway & 18-Tool MCP Server",
+      "title": "Multi-Phone HTTP/2 gRPC Gateway & 20-Tool MCP Server",
       "kind": "capability",
       "parent": "domain-mobile-sandbox",
       "summary": "Resident multi-phone gateway (u1/u2/u3), persistent ffmpeg MJPEG stream, and standard stdio MCP server for coding agents.",
@@ -281,6 +285,70 @@
       "effect_probe": {
         "kind": "http_health",
         "url": "http://127.0.0.1:8796/health",
+        "expect_status": 200
+      }
+    },
+    {
+      "id": "cap-ms-multiplatform-vm-pool",
+      "title": "5-Platform VM & Simulator Pool (Android, iOS, macOS, Windows, Linux)",
+      "kind": "capability",
+      "parent": "domain-mobile-sandbox",
+      "summary": "Unified 5-platform drivers (QMP desktop KVM, x86Sim iOS 27.2 / macOS 27.3.1, ARM64/x86_64 Linux, Win11 24H2), atomic lease manager, systemd templates, and 5-platform E2E suite.",
+      "chain_tier": "main",
+      "tags": [
+        "vm-pool",
+        "multi-platform"
+      ],
+      "files": [
+        "scripts/e2e-5platforms.mjs",
+        "scripts/vm/android-pool-launch.sh",
+        "scripts/vm/arm64-pool.sh",
+        "scripts/vm/build-win11-unattend.py",
+        "scripts/vm/qmp-ctl.py",
+        "scripts/vm/setup-5platforms.sh",
+        "scripts/vm/systemd/arm64-vm@.service",
+        "scripts/vm/systemd/vm-android@.service",
+        "scripts/vm/systemd/vm-pool@.service",
+        "scripts/vm/systemd/x86sim-hub-ios.service",
+        "scripts/vm/systemd/x86sim-hub-macos.service",
+        "scripts/vm/systemd/x86sim-macos.service",
+        "scripts/vm/systemd/x86sim-pool.service",
+        "scripts/vm/vm-pool.sh",
+        "scripts/vm/vm-push.py",
+        "scripts/vm/win-firstboot.ps1",
+        "scripts/vm/win-seal-golden.ps1",
+        "src/driver_desktop.mjs",
+        "src/driver_x86sim.mjs",
+        "src/vm_fleet.mjs"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-ms-gateway-and-mcp"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "npm run check:ci"
+        }
+      },
+      "derives_from": [
+        "intent-verified-mobile-infra"
+      ],
+      "effect_probe": {
+        "kind": "http_health",
+        "url": "http://127.0.0.1:8796/vms",
         "expect_status": 200
       }
     }

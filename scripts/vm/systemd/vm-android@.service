@@ -1,0 +1,14 @@
+[Unit]
+Description=Persistent Android 16.1 KVM Pool Slot a%i (ADB 5568+2i, gRPC 8568+2i)
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=VM_TOOLS_DIR=/data01/vm-tools
+ExecStart=%h/projects/mobile-sandbox/scripts/vm/android-pool-launch.sh %i
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

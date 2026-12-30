@@ -84,9 +84,9 @@ POOL_DIR="$("$NODE_BIN" -e '
   const raw = process.argv[1] || "";
   if (!raw || raw.includes("\0")) process.exit(1);
   const p = path.resolve(raw);
-  if (!/^\/(?:dev\/shm|tmp|data01)\/[^/]+/.test(p)) process.exit(1);
+  if (!/^\/(?:dev\/shm|tmp|data00|data01)\/[^/]+/.test(p)) process.exit(1);
   console.log(p);
-' "$POOL_DIR")" || { echo "refusing unsafe --pool-dir (must be a non-root child of /dev/shm, /tmp, or /data01): $POOL_DIR" >&2; exit 1; }
+' "$POOL_DIR")" || { echo "refusing unsafe --pool-dir (must be a non-root child of /dev/shm, /tmp, /data00, or /data01): $POOL_DIR" >&2; exit 1; }
 
 port_in_use() {
   local p="$1"

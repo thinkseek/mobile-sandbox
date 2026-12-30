@@ -35,6 +35,8 @@ export const MCP_TOOLS = Object.freeze([
   { name: "mobile_notifications", description: "List or clear Android system notifications.", inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["list", "clear"] }, limit: { type: "number" }, phone: { type: "string" } } } },
   { name: "mobile_logcat", description: "Read logcat, clear logcat, or scan for crashes and ANRs.", inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["read", "clear", "crashes"] }, lines: { type: "number" }, filter: { type: "string" }, priority: { type: "string" }, phone: { type: "string" } } } },
   { name: "mobile_env", description: "Gymnasium-style RL environment interface: reset, step, observe, trajectory, stats.", inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["reset", "step", "observe", "trajectory", "stats"] }, params: { type: "object" }, phone: { type: "string" } } } },
+  { name: "sandbox_vm_fleet", description: "Inspect 5-platform VM fleet status/usage (Android, iOS, macOS, Windows, Linux) or claim/release a slot lease.", inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["status", "claim", "release"] }, slot: { type: "string" }, by: { type: "string" }, purpose: { type: "string" }, ttl_min: { type: "number" }, force: { type: "boolean" } } } },
+  { name: "sandbox_vm_control", description: "Capture a screenshot or execute an action on any 5-platform VM slot (Android, iOS, macOS, Windows, Linux).", inputSchema: { type: "object", required: ["slot", "action"], properties: { slot: { type: "string" }, action: { type: "string", enum: ["screenshot", "snapshot", "tap", "click", "type", "key", "exec"] }, target: { type: "string" }, x: { type: "number" }, y: { type: "number" }, text: { type: "string" }, key: { type: "string" }, command: { type: "string" }, button: { type: "string", enum: ["left", "right", "middle"] } } } },
 ]);
 
 export async function handleMcpRequest(msg, {
@@ -110,6 +112,8 @@ export async function handleMcpRequest(msg, {
   const GESTURE_ACTIONS = new Set(["double_tap", "long_press", "drag", "pinch"]);
   const SNAPSHOT_ACTIONS = new Set(["list", "save", "load", "delete"]);
   const APP_POST_ACTIONS = new Set(["launch", "force_stop", "clear_data", "uninstall", "grant_permissions", "revoke_permissions", "intent"]);
+  const VM_CONTROL_ACTIONS = new Set(["screenshot", "snapshot", "tap", "click", "type", "key", "exec"]);
+  const VM_SLOT_RE = /^[a-z0-9][a-z0-9_-]{1,40}$/;
   const invalidAction = (action) => textOut({ ok: false, error: "invalid_action", tool: name, action: action ?? "" }, true);
 
   try {
@@ -187,6 +191,24 @@ export async function handleMcpRequest(msg, {
     if (name === "mobile_persona") return post("/persona", { timezone: args.timezone, locale: args.locale, lat: args.lat, lon: args.lon });
     if (name === "mobile_run_task") return post("/agent/run", { goal: args.goal, max_steps: args.max_steps, max_attempts: args.max_attempts, max_no_progress: args.max_no_progress, perception: args.perception || "hybrid", verify: args.verify, kv_cache: args.kv_cache });
     if (name === "mobile_verify") return post("/verify", args);
+    if (name === "sandbox_vm_fleet") {
+      if (args.action === "status") return request("/vms", { headers: headers() });
+      if (args.action === "claim") return request("/vms/claim", { method: "POST", headers: headers(true), body: JSON.stringify({ slot: args.slot, by: args.by, purpose: args.purpose, ttl_min: args.ttl_min, force: Boolean(args.force) }) });
+      if (args.action === "release") return request("/vms/release", { method: "POST", headers: headers(true), body: JSON.stringify({ slot: args.slot, by: args.by }) });
+      return invalidAction(args.action);
+    }
+    if (name === "sandbox_vm_control") {
+      const slot = String(args.slot || "").trim();
+      if (!VM_SLOT_RE.test(slot)) return textOut({ ok: false, error: "invalid_slot", slot }, true);
+      if (!VM_CONTROL_ACTIONS.has(args.action)) return invalidAction(args.action);
+      if (args.action === "screenshot") {
+        const fRes = await fetchImpl(`${base}/vms/frame.png?slot=${encodeURIComponent(slot)}`, { headers: headers(), redirect: "error" });
+        if (!fRes.ok) return textOut({ ok: false, error: `HTTP ${fRes.status}` }, true);
+        const b64 = Buffer.from(await fRes.arrayBuffer()).toString("base64");
+        return { jsonrpc: "2.0", id, result: { isError: false, content: [{ type: "image", data: b64, mimeType: "image/png" }] } };
+      }
+      return request("/vms/action", { method: "POST", headers: headers(true), body: JSON.stringify({ ...args, slot }) });
+    }
     return textOut({ error: `unknown tool: ${name}` }, true);
   } catch (err) {
     return textOut({ error: String(err?.message || err) }, true);
