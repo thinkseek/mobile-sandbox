@@ -1,0 +1,20 @@
+[Unit]
+Description=x86Sim persistent macOS 27.3.1 retail devices (macos-1, macos-2)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=tiger
+Group=tiger
+Environment=HOME=/home/tiger
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=LANG=C.UTF-8
+Environment=X86SIM_RETAIL_GPU=1
+ExecStart=/bin/bash -lc '/usr/local/bin/x86sim start macos-1 && /usr/local/bin/x86sim start macos-2'
+ExecStop=/bin/bash -lc '/usr/local/bin/x86sim stop macos-1 || true; /usr/local/bin/x86sim stop macos-2 || true'
+
+[Install]
+WantedBy=multi-user.target

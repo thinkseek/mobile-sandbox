@@ -47,6 +47,7 @@ export { decodeBinaryRlPayload, encodeBinaryRlPayload };
 import { launchAndroidPackage, runVerifiedLoop, runVisionTask, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
 import { captureAndroidEvidence } from "./evidence_collector.mjs";
 import { normalizeVerifyConfig, verifyTask } from "./verifier.mjs";
+import { createVmFleetManager } from "./vm_fleet.mjs";
 import {
   MobileSandboxVmState,
   MobileSandboxVmEvent,
@@ -471,7 +472,9 @@ export function createSandboxGateway({
   vlmModel,
   vlmToken = "",
   vlmReasoningEffort = "",
+  vmFleet = null,
 } = {}) {
+  const fleetMgr = vmFleet || createVmFleetManager();
   if (vlmReasoningEffort !== undefined && vlmReasoningEffort !== null && typeof vlmReasoningEffort !== "string") {
     throw new Error("invalid vlmReasoningEffort: must be a string (none|minimal|low|medium|high)");
   }
@@ -1022,6 +1025,39 @@ export function createSandboxGateway({
       if (method === "GET" && pathname === "/host/probe") {
         return sendJson(res, 200, { ok: true, host: await probeAndroidHost() });
       }
+      if (method === "GET" && pathname === "/vms") {
+        return sendJson(res, 200, await fleetMgr.getFleetStatus());
+      }
+      if (method === "POST" && pathname === "/vms/claim") {
+        const b = await readJsonBody(req);
+        const r = fleetMgr.claimSlot(b.slot, {
+          by: b.by,
+          purpose: b.purpose,
+          ttlMin: b.ttl_min ?? b.ttlMin,
+          force: Boolean(b.force),
+        });
+        return sendJson(res, r.status || (r.ok ? 200 : 409), r);
+      }
+      if (method === "POST" && pathname === "/vms/release") {
+        const b = await readJsonBody(req);
+        const r = fleetMgr.releaseSlot(b.slot, { by: b.by });
+        return sendJson(res, r.status || (r.ok ? 200 : 409), r);
+      }
+      if (method === "GET" && pathname === "/vms/frame.png") {
+        const slotName = String(urlObj.searchParams.get("slot") || "").trim();
+        const png = await fleetMgr.captureSlotScreenshot(slotName);
+        res.writeHead(200, {
+          "Content-Type": "image/png",
+          "Content-Length": png.length,
+          "Cache-Control": "no-store",
+          "X-VM-Slot": slotName,
+        });
+        return res.end(png);
+      }
+      if (method === "POST" && pathname === "/vms/action") {
+        const b = await readJsonBody(req);
+        return sendJson(res, 200, await fleetMgr.execSlotAction(b.slot, b));
+      }
       if (method === "POST" && pathname === "/env/batch") {
         const b = await readJsonBody(req);
         if (!Array.isArray(b.ops) || !b.ops.length) {
@@ -1564,5 +1600,5 @@ export function createSandboxGateway({
       server.closeAllConnections?.();
     });
   };
-  return { server, slots, close, rlEnv };
+  return { server, slots, close, rlEnv, vmFleet: fleetMgr };
 }

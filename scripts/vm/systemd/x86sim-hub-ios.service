@@ -1,0 +1,18 @@
+[Unit]
+Description=x86Sim Web Hub (iOS Simulator Hub on :7380)
+After=network.target x86sim-pool.service
+Wants=x86sim-pool.service
+
+[Service]
+Type=simple
+User=tiger
+Group=tiger
+Environment=HOME=/home/tiger
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/x86sim serve --listen 0.0.0.0:7380
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

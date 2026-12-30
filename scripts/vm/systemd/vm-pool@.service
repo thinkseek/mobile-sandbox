@@ -1,0 +1,15 @@
+[Unit]
+Description=Rootless KVM VM Pool Instance vm-%i
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=VM_TOOLS_DIR=/data01/vm-tools
+ExecStart=%h/projects/mobile-sandbox/scripts/vm/vm-pool.sh run --id %i
+ExecStop=%h/projects/mobile-sandbox/scripts/vm/vm-pool.sh stop --id %i
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target

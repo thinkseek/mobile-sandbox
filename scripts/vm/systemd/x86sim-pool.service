@@ -1,0 +1,19 @@
+[Unit]
+Description=x86Sim iOS 27.2 Simulator Pool (ios-1..ios-4, iPhone 17 Pro)
+After=local-fs.target systemd-user-sessions.service
+Wants=systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=tiger
+Group=tiger
+Environment=HOME=/home/tiger
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/x86sim pool up 4 --pool ios --from ios27-base --preset full --freeze off
+ExecStop=/usr/local/bin/x86sim pool down --pool ios
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target

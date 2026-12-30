@@ -1,0 +1,20 @@
+[Unit]
+Description=x86Sim Hub (macOS persistent browser/API server on :7381)
+After=network-online.target x86sim-macos.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tiger
+Group=tiger
+Environment=HOME=/home/tiger
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=LANG=C.UTF-8
+Environment=X86SIM_RETAIL_GPU=1
+ExecStart=/usr/local/bin/x86sim serve --listen 0.0.0.0:7381
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

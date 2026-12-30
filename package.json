@@ -1,7 +1,7 @@
 {
   "name": "@thinkseek/mobile-sandbox",
   "version": "0.1.1",
-  "description": "High-performance Android & iOS vision-agent sandbox with HTTP/2 gRPC capture, CoW snapshots, hybrid UI perception, test-account vault, and stdio MCP server.",
+  "description": "Multi-platform AI agent sandbox (Android, iOS, macOS, Windows, Linux) with HTTP/2 gRPC capture, CoW snapshots, QMP/x86Sim drivers, Cairn Z3 kernel, and stdio MCP server.",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -21,6 +21,9 @@
     "./evidence": "./src/evidence_collector.mjs",
     "./kernel": "./src/generated/cairn_verified.ts",
     "./ios": "./src/driver_ios.mjs",
+    "./desktop": "./src/driver_desktop.mjs",
+    "./x86sim": "./src/driver_x86sim.mjs",
+    "./vm-fleet": "./src/vm_fleet.mjs",
     "./vault": "./src/vault.mjs",
     "./verifier": "./src/verifier.mjs",
     "./gateway": "./src/gateway.mjs",
@@ -34,8 +37,10 @@
     "cairn:verify": "node scripts/cairn-sync.mjs --check",
     "cairn:build": "node scripts/cairn-sync.mjs --build",
     "doctor": "node src/cli.mjs doctor",
+    "vms": "node src/cli.mjs vm status",
     "calibrate": "node src/cli.mjs calibrate",
     "e2e:android": "node scripts/e2e-android.mjs",
+    "e2e:5platforms": "node scripts/e2e-5platforms.mjs",
     "eval:export": "node benchmarks/eval_baseline.mjs --export-dir ./artifacts/eval-40 --count 40 --seed 20261225 --shards 4",
     "serve": "node src/cli.mjs serve",
     "mcp": "node src/mcp_server.mjs"

@@ -2034,11 +2034,14 @@ test("vision_agent opt-in kvCache maintains append-only prefix, Super Relay head
   assert.equal(res.timing.warm_cache_hit_rate, 1);
 });
 
-test("MCP server exposes all 18 tools and routes new tools properly", async () => {
-  assert.equal(MCP_TOOLS.length, 18);
+test("MCP server exposes all 20 tools and routes new tools properly", async () => {
+  assert.equal(MCP_TOOLS.length, 20);
   const routes = [];
   const fetchImpl = async (url, opts) => {
     routes.push({ url, method: opts?.method || "GET" });
+    if (String(url).includes("/vms/frame.png")) {
+      return new Response(TINY_PNG, { status: 200, headers: { "Content-Type": "image/png" } });
+    }
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
   for (const [name, args] of [
@@ -2049,11 +2052,20 @@ test("MCP server exposes all 18 tools and routes new tools properly", async () =
     ["mobile_notifications", { action: "list" }],
     ["mobile_logcat", { action: "crashes" }],
     ["mobile_env", { action: "stats" }],
+    ["sandbox_vm_fleet", { action: "status" }],
+    ["sandbox_vm_fleet", { action: "claim", slot: "ios-1", by: "ci", purpose: "test" }],
+    ["sandbox_vm_fleet", { action: "release", slot: "ios-1", by: "ci" }],
+    ["sandbox_vm_control", { slot: "ios-1", action: "screenshot" }],
+    ["sandbox_vm_control", { slot: "win11-21", action: "exec", command: "hostname" }],
   ]) {
     const r = await handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }, { fetchImpl });
     assert.equal(r.result.isError, false, `${name} failed`);
+    if (name === "sandbox_vm_control" && args.action === "screenshot") {
+      assert.equal(r.result.content[0].type, "image");
+      assert.equal(r.result.content[0].mimeType, "image/png");
+    }
   }
-  assert.equal(routes.length, 7);
+  assert.equal(routes.length, 12);
 });
 
 test("Round-1 review regressions: RL anti-reward-hack/lock/coord-scale, lease release/expiry, batch dedup, MCP traversal, symlink jail, fail-closed L0, pool/clone scripts", async () => {
@@ -7636,4 +7648,246 @@ test("wave6b: typeText preferDirectKey bypasses KEYCODE_PASTE for terminal apps 
   const poolScript = fs.readFileSync(path.join(process.cwd(), "scripts", "android-pool.sh"), "utf8");
   assert.doesNotMatch(poolScript, /"reconnect",\s*"offline"/);
   assert.match(poolScript, /"-s",\s*sl\.serial,\s*"reconnect"/);
+});
+
+test("5-platform desktop QMP driver: PPM->PNG round-trip, mock Unix QMP socket, and SSH arg guards", async () => {
+  const net = await import("node:net");
+  const {
+    parsePpmP6, ppmToPng, qmpStatus, qmpKvm, qmpScreenshotPng, qmpSendKey, qmpMouse, qmpPowerdown, buildSshArgs,
+  } = await import("../src/driver_desktop.mjs");
+  const { decodePngRgb } = await import("../src/png_overlay.mjs");
+
+  // 1. PPM P6 parsing + PNG encode round-trip (64x64 matches decodePngRgb minimum bounds)
+  const ppmHeader = Buffer.from("P6\n# comment\n64 64\n255\n", "ascii");
+  const ppmPixels = Buffer.alloc(64 * 64 * 3);
+  for (let i = 0; i < ppmPixels.length; i += 3) {
+    ppmPixels[i] = (i * 7) & 0xff;
+    ppmPixels[i + 1] = (i * 13) & 0xff;
+    ppmPixels[i + 2] = (i * 29) & 0xff;
+  }
+  const ppmBuf = Buffer.concat([ppmHeader, ppmPixels]);
+  const parsed = parsePpmP6(ppmBuf);
+  assert.equal(parsed.width, 64);
+  assert.equal(parsed.height, 64);
+  const pngBuf = ppmToPng(ppmBuf);
+  const decoded = decodePngRgb(pngBuf);
+  assert.equal(decoded.width, 64);
+  assert.equal(decoded.height, 64);
+  assert.deepEqual(Buffer.from(decoded.pixels), ppmPixels);
+
+  // 2. Mock Unix domain socket QMP server
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-qmp-test-"));
+  const sockPath = path.join(tmpDir, "qmp.sock");
+  const seen = [];
+  const srv = net.createServer((conn) => {
+    conn.write('{"QMP":{"version":{"qemu":{"major":7}}}}\n');
+    let buf = "";
+    conn.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const msg = JSON.parse(buf.slice(0, nl));
+        buf = buf.slice(nl + 1);
+        seen.push(msg.execute);
+        if (msg.execute === "qmp_capabilities") {
+          conn.write('{"return":{}}\n');
+        } else if (msg.execute === "query-status") {
+          conn.write('{"event":"RESUME"}\n{"return":{"running":true,"status":"running"}}\n');
+        } else if (msg.execute === "query-kvm") {
+          conn.write('{"return":{"enabled":true,"present":true}}\n');
+        } else if (msg.execute === "screendump") {
+          fs.writeFileSync(msg.arguments.filename, ppmBuf);
+          conn.write('{"return":{}}\n');
+        } else {
+          conn.write('{"return":{}}\n');
+        }
+      }
+    });
+  });
+  await new Promise((r) => srv.listen(sockPath, r));
+  try {
+    const st = await qmpStatus(sockPath);
+    assert.equal(st.running, true);
+    const kvm = await qmpKvm(sockPath);
+    assert.equal(kvm.enabled, true);
+    const shot = await qmpScreenshotPng(sockPath, { tmpDir });
+    assert.equal(decodePngRgb(shot).width, 64);
+    assert.equal((await qmpSendKey(sockPath, "ret")).key, "ret");
+    assert.equal((await qmpMouse(sockPath, { x: 960, y: 540 })).ok, true);
+    assert.equal((await qmpPowerdown(sockPath)).action, "powerdown");
+    await assert.rejects(() => qmpSendKey(sockPath, "bad;key"), /invalid QMP qcode/);
+  } finally {
+    await new Promise((r) => srv.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+  assert.ok(seen.includes("screendump"));
+  assert.ok(seen.includes("input-send-event"));
+
+  // 3. SSH arg validation
+  const sshArgs = buildSshArgs({ host: "127.0.0.1", port: 22221, user: "Administrator", keyPath: "/tmp/k" });
+  assert.ok(sshArgs.includes("22221") && sshArgs.includes("Administrator@127.0.0.1"));
+  assert.throws(() => buildSshArgs({ port: 99999 }), /invalid SSH port/);
+  assert.throws(() => buildSshArgs({ user: "bad user" }), /invalid SSH user/);
+});
+
+test("5-platform x86Sim driver: SSH quoting, device/pool/input commands, and Hub probe", async () => {
+  const { createX86SimDriver, shellQuote, validatePhoneName } = await import("../src/driver_x86sim.mjs");
+  assert.equal(shellQuote("a'b"), "'a'\\''b'");
+  assert.equal(validatePhoneName("ios-1"), "ios-1");
+  assert.throws(() => validatePhoneName("../evil"), /invalid x86sim device name/);
+
+  const calls = [];
+  const drv = createX86SimDriver({
+    sshPort: 22214,
+    sshKeyPath: "/tmp/key",
+    hubUrl: "http://127.0.0.1:7381",
+    env: { X86SIM_RETAIL_GPU: "1" },
+    execFileImpl: async (cmd, args) => {
+      calls.push({ cmd, args });
+      const remote = args.at(-1);
+      if (remote.includes("'device' 'list'")) {
+        return { stdout: JSON.stringify({ phones: [{ name: "macos-1", state: "running", cpu_pct: 4.2, memory_mb: 1850 }] }), stderr: "" };
+      }
+      if (remote.includes("'pool' 'status'")) {
+        return { stdout: JSON.stringify({ members: [{ phone: "ios-1", holder: "agent-a" }] }), stderr: "" };
+      }
+      if (remote.includes(" screenshot ")) {
+        return { stdout: TINY_PNG.toString("base64"), stderr: "" };
+      }
+      return { stdout: "ok\n", stderr: "" };
+    },
+    fetchImpl: async () => new Response("ok", { status: 200 }),
+  });
+
+  const list = await drv.listDevices();
+  assert.equal(list.phones[0].name, "macos-1");
+  assert.ok(calls[0].args.at(-1).startsWith("X86SIM_RETAIL_GPU='1' "));
+  const pool = await drv.poolStatus("ios");
+  assert.equal(pool.members[0].holder, "agent-a");
+  const png = await drv.screenshot("macos-1");
+  assert.deepEqual(png, TINY_PNG);
+  assert.equal((await drv.tap("macos-1", "Finder")).ok, true);
+  assert.equal((await drv.pointer("macos-1", { x: 100, y: 200 })).x, 100);
+  assert.equal((await drv.type("macos-1", "hello")).ok, true);
+  assert.equal((await drv.key("macos-1", "Return")).key, "Return");
+  const hub = await drv.probeHub();
+  assert.equal(hub.reachable, true);
+  assert.equal(hub.status, 200);
+});
+
+test("5-platform VM fleet manager, Gateway /vms HTTP routes, and MCP fail-closed guards", async () => {
+  const {
+    VM_PLATFORMS, parseEstablishedCounts, sumProcTreeStats, claimSlot, releaseSlot, createVmFleetManager, formatFleetTable,
+  } = await import("../src/vm_fleet.mjs");
+
+  assert.deepEqual(VM_PLATFORMS, ["android", "ios", "macos", "windows", "linux"]);
+
+  // 1. Self-loopback emulator sockets excluded from external connection count
+  const ssMock = [
+    '0 0 [::1]:8570 [::1]:42000 users:(("qemu-system-x86",pid=10,fd=1))',
+    '0 0 [::1]:42000 [::1]:8570 users:(("qemu-system-x86",pid=10,fd=2))',
+    '0 0 127.0.0.1:22221 127.0.0.1:51000 users:(("qemu-system-x86",pid=20,fd=3))',
+  ].join("\n");
+  const counts = parseEstablishedCounts(ssMock);
+  assert.equal(counts.get(8570) || 0, 0);
+  assert.equal(counts.get(22221), 1);
+
+  // 2. Process-tree aggregation
+  const psMock = "100 1 1.5 102400\n101 100 12.3 204800\n200 1 99.0 999999\n";
+  const stats = sumProcTreeStats(psMock, 100);
+  assert.equal(stats.cpu_pct, 13.8);
+  assert.equal(stats.ram_mib, 300);
+
+  // 3. Atomic lease claim/conflict/force/release
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-vm-fleet-"));
+  const leasesFile = path.join(tmpDir, "leases.json");
+  try {
+    const c1 = claimSlot("ios-1", { by: "alice", purpose: "smoke", ttlMin: 30, leasesFile });
+    assert.equal(c1.ok, true);
+    const c2 = claimSlot("ios-1", { by: "bob", purpose: "steal", leasesFile });
+    assert.equal(c2.ok, false);
+    assert.equal(c2.status, 409);
+    const rWrong = releaseSlot("ios-1", { by: "bob", leasesFile });
+    assert.equal(rWrong.ok, false);
+    assert.equal(rWrong.status, 409);
+    const cForce = claimSlot("ios-1", { by: "bob", purpose: "urgent", force: true, leasesFile });
+    assert.equal(cForce.ok, true);
+    assert.equal(cForce.lease.by, "bob");
+    const rOk = releaseSlot("ios-1", { by: "bob", leasesFile });
+    assert.equal(rOk.ok, true);
+    assert.equal(rOk.released, true);
+
+    // 4. Gateway /vms/* integration with injectable vmFleet
+    const fleet = createVmFleetManager({
+      vmToolsDir: tmpDir,
+      leasesFile,
+      iosDriver: {
+        async listDevices() { return { ok: true, phones: [{ name: "ios-1", state: "running", cpu_pct: 2.1, memory_mb: 1100 }] }; },
+        async poolStatus() { return { ok: true, members: [] }; },
+        async screenshot() { return TINY_PNG; },
+        async snapshot(p) { return { ok: true, phone: p, snapshot: "Home Screen" }; },
+      },
+      macosDriver: {
+        async listDevices() { return { ok: true, phones: [{ name: "macos-1", state: "running", cpu_pct: 5.0, memory_mb: 2200 }] }; },
+        async screenshot() { return TINY_PNG; },
+      },
+      execFileImpl: async () => ({ stdout: "", stderr: "" }),
+      fetchImpl: async () => new Response(JSON.stringify({ slots: [] }), { status: 200 }),
+    });
+    assert.equal(fleet.resolveSlotTarget("win11-21").platform, "windows");
+    assert.equal(fleet.resolveSlotTarget("linux-11").sshPort, 22211);
+    assert.equal(fleet.resolveSlotTarget("android-a1").serial, "emulator-5570");
+
+    const table = formatFleetTable(await fleet.getFleetStatus());
+    assert.match(table, /5-Platform VM Fleet/);
+    assert.match(table, /ios-1/);
+
+    const mockGrpc = { width: 540, height: 960, async getVmState() { return { state: "RUNNING" }; }, close() {} };
+    const gw = createSandboxGateway({ host: "127.0.0.1", port: 0, idlePauseMs: 0, grpc: mockGrpc, vmFleet: fleet });
+    await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${gw.server.address().port}`;
+    try {
+      const rList = await fetch(`${base}/vms`);
+      assert.equal(rList.status, 200);
+      const jList = await rList.json();
+      assert.equal(jList.ok, true);
+      assert.equal(jList.platforms.length, 5);
+
+      const rClaim = await fetch(`${base}/vms/claim`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slot: "macos-1", by: "tester", purpose: "ui-check" }),
+      });
+      assert.equal(rClaim.status, 200);
+
+      const rFrame = await fetch(`${base}/vms/frame.png?slot=ios-1`);
+      assert.equal(rFrame.status, 200);
+      assert.deepEqual(Buffer.from(await rFrame.arrayBuffer()), TINY_PNG);
+
+      const rAct = await fetch(`${base}/vms/action`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slot: "ios-1", action: "snapshot" }),
+      });
+      assert.equal(rAct.status, 200);
+      assert.equal((await rAct.json()).snapshot, "Home Screen");
+
+      const rRel = await fetch(`${base}/vms/release`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slot: "macos-1", by: "tester" }),
+      });
+      assert.equal(rRel.status, 200);
+
+      // 5. MCP fail-closed slot/action validation makes zero HTTP calls
+      let calls = 0;
+      const zeroFetch = async () => { calls += 1; return new Response("{}", { status: 200 }); };
+      const badSlot = await handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "sandbox_vm_control", arguments: { slot: "../etc", action: "screenshot" } } }, { fetchImpl: zeroFetch });
+      const badAct = await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "sandbox_vm_fleet", arguments: { action: "nuke" } } }, { fetchImpl: zeroFetch });
+      assert.equal(badSlot.result.isError, true);
+      assert.equal(badAct.result.isError, true);
+      assert.equal(calls, 0);
+    } finally {
+      await gw.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -168,27 +168,50 @@ export function createIosDriver({ udid = "booted", execFileImpl = execFileAsync,
   };
 }
 
-export async function probeIosHost() {
+export async function probeIosHost({
+  x86simHubUrl = process.env.MOBILE_SANDBOX_IOS_HUB_URL || "http://127.0.0.1:7380",
+  fetchImpl = fetch,
+} = {}) {
   const isMac = process.platform === "darwin";
-  const [xcrunBin, simslimBin, lumeBin, tartBin, swiftBin] = await Promise.all([
+  const [xcrunBin, simslimBin, lumeBin, tartBin, swiftBin, x86simBin] = await Promise.all([
     isMac ? which("xcrun") : Promise.resolve(null),
     isMac ? which("simslim") : Promise.resolve(null),
     isMac ? which("lume") : Promise.resolve(null),
     isMac ? which("tart") : Promise.resolve(null),
     which("swift").then((found) => found || (fs.existsSync("/data01/swift-toolchain/current/usr/bin/swift") ? "/data01/swift-toolchain/current/usr/bin/swift" : null)),
+    !isMac ? which("x86sim") : Promise.resolve(null),
   ]);
+  let x86simHubReachable = false;
+  if (!isMac && x86simHubUrl) {
+    try {
+      const r = await fetchImpl(x86simHubUrl, { method: "GET", signal: AbortSignal.timeout(1500) });
+      x86simHubReachable = r.ok || r.status === 401;
+    } catch {}
+  }
+  const hasX86Sim = Boolean(x86simBin || x86simHubReachable);
+  const mode = isMac && xcrunBin
+    ? "macos-simulator"
+    : hasX86Sim
+      ? "linux-x86sim"
+      : swiftBin
+        ? "linux-headless-swift-ffi"
+        : "unavailable";
   return {
     os: process.platform,
     arch: process.arch,
-    mode: isMac && xcrunBin ? "macos-simulator" : swiftBin ? "linux-headless-swift-ffi" : "unavailable",
+    mode,
     xcrun: Boolean(xcrunBin),
     simslim: Boolean(simslimBin),
     lume: Boolean(lumeBin),
     tart: Boolean(tartBin),
     swift: Boolean(swiftBin),
+    x86sim: hasX86Sim,
+    x86sim_hub_url: x86simHubReachable ? x86simHubUrl : null,
     note: isMac
       ? "Use xcrun simctl + simslim (with SIMSLIM_KEEP_ALLOWLIST) for real iOS Simulator sandboxes."
-      : "Non-Apple hosts run Swift 6 / C-FFI headless logic & crash tests only; real UIKit/SwiftUI Simulator requires Apple Silicon macOS.",
+      : hasX86Sim
+        ? "Linux x86Sim iOS Simulator pool active (experimental non-Apple host; review Apple license terms before external use)."
+        : "Non-Apple hosts without x86Sim run Swift 6 / C-FFI headless logic & crash tests only; real UIKit/SwiftUI Simulator requires Apple Silicon macOS or x86Sim.",
   };
 }
 
