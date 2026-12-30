@@ -46,10 +46,71 @@ export const VM_CONTROL_ACTIONS = Object.freeze([
   "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
   "type", "key", "hotkey", "button", "launch", "clipboard", "location",
   "logs", "processes", "apps", "network",
-  "checkpoint", "verify", "record", "exec", "batch",
+  "checkpoint", "verify", "record", "file_push", "file_pull", "exec", "batch",
 ]);
-const READ_ONLY_ACTIONS = new Set(["snapshot", "foreground", "logs", "processes", "apps", "network", "verify"]);
+const READ_ONLY_ACTIONS = new Set(["snapshot", "foreground", "logs", "processes", "apps", "network", "verify", "file_pull"]);
 const CHECKPOINT_NAME_RE = /^[a-zA-Z0-9._-]{1,48}$/;
+const MAX_FILE_TRANSFER_BYTES = 8 * 1024 * 1024;
+
+export function findElementByTarget(elements, target) {
+  if (!Array.isArray(elements) || !elements.length) return null;
+  const raw = String(target || "").trim();
+  if (!raw) return null;
+  const low = raw.toLowerCase();
+  const centerOf = (el) => {
+    if (Number.isFinite(Number(el?.cx)) && Number.isFinite(Number(el?.cy))) {
+      return { cx: Math.round(Number(el.cx)), cy: Math.round(Number(el.cy)) };
+    }
+    if (Array.isArray(el?.center) && el.center.length >= 2) {
+      return { cx: Math.round(Number(el.center[0])), cy: Math.round(Number(el.center[1])) };
+    }
+    if (Array.isArray(el?.bounds) && el.bounds.length >= 4) {
+      return {
+        cx: Math.round((Number(el.bounds[0]) + Number(el.bounds[2])) / 2),
+        cy: Math.round((Number(el.bounds[1]) + Number(el.bounds[3])) / 2),
+      };
+    }
+    if (Number.isFinite(Number(el?.x)) && Number.isFinite(Number(el?.y)) && Number(el?.w) > 0 && Number(el?.h) > 0) {
+      return { cx: Math.round(Number(el.x) + Number(el.w) / 2), cy: Math.round(Number(el.y) + Number(el.h) / 2) };
+    }
+    return null;
+  };
+  const norm = (el) => {
+    const pt = centerOf(el);
+    if (!pt) return null;
+    return {
+      ref: el.ref || (el.id !== undefined ? `@e${el.id}` : ""),
+      role: el.role || "",
+      name: String(el.name || el.text || el.desc || el.automation_id || "").trim(),
+      ...pt,
+    };
+  };
+  // 1. Exact ref / id match (@e3, @o5, #3, 3)
+  const numM = /^(?:@?[eo]?|#)(\d+)$/i.exec(raw);
+  for (const el of elements) {
+    const ref = String(el?.ref || "").toLowerCase();
+    if (ref && (ref === low || ref === `@${low}`)) return norm(el);
+    if (numM && el?.id !== undefined && String(el.id) === numM[1]) return norm(el);
+  }
+  // 2. Exact label match (case-insensitive)
+  for (const el of elements) {
+    for (const f of [el?.name, el?.text, el?.desc, el?.automation_id, el?.res_id]) {
+      if (f && String(f).trim().toLowerCase() === low) {
+        const hit = norm(el);
+        if (hit) return hit;
+      }
+    }
+  }
+  // 3. Substring label match (case-insensitive)
+  for (const el of elements) {
+    const hay = [el?.name, el?.text, el?.desc, el?.automation_id, el?.res_id].filter(Boolean).join(" ").toLowerCase();
+    if (hay.includes(low)) {
+      const hit = norm(el);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
 
 function findLocalFfmpeg() {
   for (const c of [process.env.MOBILE_SANDBOX_FFMPEG_BIN, process.env.PA_FFMPEG_BIN, "/opt/tiger/ss_bin/ffmpeg", "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"].filter(Boolean)) {
@@ -344,6 +405,7 @@ export function createVmFleetManager(opts = {}) {
   const winDirectPortState = new Map();
   const macDirectPortState = new Map();
   const activeRecorders = new Map();
+  const lastSnapshotElements = new Map();
   const frameEpochs = new Map();
   const frameCache = new Map();
 
@@ -476,9 +538,11 @@ export function createVmFleetManager(opts = {}) {
     const pushSlot = ({ slot, host, platform, os: osName, unit, state, cpu_pct, ram_mib, ports = [], endpoint, extra = "" }) => {
       const active_conns = ports.reduce((acc, p) => acc + (estab.get(p) || 0), 0);
       const lease = leases[slot] || null;
+      const isOnline = ["active", "running", "running*", "ready"].includes(state);
+      const busyCpu = !extra && isOnline && Number(cpu_pct) >= 120;
       const baseUsage = active_conns > 0
         ? `ACTIVE(${active_conns} conn)`
-        : extra || (["active", "running", "running*", "ready"].includes(state) ? "IDLE" : state.toUpperCase());
+        : extra || (busyCpu ? `BUSY(${Math.round(cpu_pct)}% CPU)` : (isOnline ? "IDLE" : state.toUpperCase()));
       const usage = lease ? `IN_USE(${lease.by}: ${lease.purpose})` : baseUsage;
       slots.push({ slot, host, platform, os: osName, unit, state, cpu_pct, ram_mib, active_conns, lease, usage, endpoint, _baseUsage: baseUsage });
     };
@@ -1063,13 +1127,85 @@ export function createVmFleetManager(opts = {}) {
     };
   };
 
+  const handleFileTransfer = async (slot, target, action, payload = {}) => {
+    const remotePath = String(payload.remote_path || "").trim();
+    if (!remotePath || remotePath.includes("\0")) {
+      throw Object.assign(new Error("file transfer requires valid remote_path"), { status: 400, code: "invalid_path" });
+    }
+    if (action === "file_push") {
+      let buf;
+      if (payload.local_path) {
+        buf = fs.readFileSync(path.resolve(String(payload.local_path)));
+      } else if (payload.content_base64 !== undefined) {
+        buf = Buffer.from(String(payload.content_base64), "base64");
+      } else {
+        throw Object.assign(new Error("file_push requires local_path or content_base64"), { status: 400, code: "invalid_payload" });
+      }
+      if (buf.length > MAX_FILE_TRANSFER_BYTES) {
+        throw Object.assign(new Error(`file_push exceeds ${MAX_FILE_TRANSFER_BYTES} byte limit`), { status: 413, code: "file_too_large" });
+      }
+      const b64 = buf.toString("base64");
+      if (target.platform === "windows") {
+        return await winDesktopCall(slot, target, "POST", "/file/push", { remote_path: remotePath, content_base64: b64 }, { timeoutMs: 25_000 });
+      }
+      if (target.platform === "macos") {
+        return await macosDesktopCall(slot, target, "POST", "/file/push", { remote_path: remotePath, content_base64: b64 }, { timeoutMs: 25_000 });
+      }
+      if (target.platform === "linux") {
+        const dir = path.posix.dirname(remotePath);
+        const cmd = `mkdir -p ${shellQuote(dir)} && printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(remotePath)}`;
+        const r = await execSlotAction(slot, { action: "exec", command: cmd });
+        return { ok: r.ok !== false, platform: "linux", remote_path: remotePath, bytes: buf.length, transport: r.transport };
+      }
+      if (target.platform === "android") {
+        if (payload.local_path) {
+          await execFileImpl(cfg.adbBin, ["-s", target.serial, "push", path.resolve(String(payload.local_path)), remotePath], { timeout: 25_000 });
+          return { ok: true, platform: "android", serial: target.serial, remote_path: remotePath, bytes: buf.length, transport: "adb-push" };
+        }
+        const dir = path.posix.dirname(remotePath);
+        const cmd = `mkdir -p ${shellQuote(dir)} && printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(remotePath)}`;
+        const r = await execSlotAction(slot, { action: "exec", command: cmd });
+        return { ok: r.ok !== false, platform: "android", serial: target.serial, remote_path: remotePath, bytes: buf.length, transport: r.transport };
+      }
+      return { ok: false, platform: target.platform, error: "file_push_unsupported_on_ios_without_app_container" };
+    }
+    // file_pull
+    let res;
+    if (target.platform === "windows") {
+      res = await winDesktopCall(slot, target, "POST", "/file/pull", { remote_path: remotePath }, { timeoutMs: 25_000 });
+    } else if (target.platform === "macos") {
+      res = await macosDesktopCall(slot, target, "POST", "/file/pull", { remote_path: remotePath }, { timeoutMs: 25_000 });
+    } else if (target.platform === "linux" || target.platform === "android") {
+      const cmd = `base64 -w0 ${shellQuote(remotePath)} 2>/dev/null || base64 ${shellQuote(remotePath)} | tr -d '\\r\\n'`;
+      const r = await execSlotAction(slot, { action: "exec", command: cmd });
+      const b64 = String(r.stdout || "").replace(/\s+/g, "");
+      if (!r.ok || !b64) {
+        return { ok: false, platform: target.platform, remote_path: remotePath, error: "file_not_found_or_empty" };
+      }
+      const raw = Buffer.from(b64, "base64");
+      res = { ok: true, platform: target.platform, remote_path: remotePath, bytes: raw.length, content_base64: b64, transport: r.transport };
+    } else {
+      return { ok: false, platform: target.platform, error: "file_pull_unsupported_on_ios_without_app_container" };
+    }
+    if (res?.ok && payload.local_path && res.content_base64) {
+      const outP = path.resolve(String(payload.local_path));
+      fs.mkdirSync(path.dirname(outP), { recursive: true });
+      fs.writeFileSync(outP, Buffer.from(res.content_base64, "base64"));
+      return { ...res, local_path: outP };
+    }
+    return res;
+  };
+
   const execSlotAction = async (slot, payload = {}) => {
     const {
-      action, target, x, y, x2, y2, width, height, text, key, keys, command,
+      action, target, x: rawX, y: rawY, x2, y2, width, height, text, key, keys, command,
       button = "left", after = "none", steps, direction, amount, dy,
       app, url, bundle_id, bundleId, args, lines, filter, lat, lon,
       subaction, mode, scope, max, compact, diff, ocr,
     } = payload || {};
+    let x = rawX;
+    let y = rawY;
+    let matchedTarget = null;
     const pkgName = payload?.package || bundle_id || bundleId || app || "";
     const t = resolveSlotTarget(slot);
     const isReadOnly = READ_ONLY_ACTIONS.has(action)
@@ -1080,6 +1216,30 @@ export function createVmFleetManager(opts = {}) {
 
     if (action === "verify") return await handleVerify(slot, t, payload);
     if (action === "record") return await handleRecord(slot, { subaction: subaction || mode || "status", out: payload?.out, fps: payload?.fps, max_secs: payload?.max_secs });
+    if (action === "file_push" || action === "file_pull") return await handleFileTransfer(slot, t, action, payload);
+
+    // Unified cross-platform semantic target resolution (`@eN`, `@oN`, or text label) for tap/click/double_click/right_click
+    if (
+      t.platform !== "ios"
+      && ["tap", "click", "double_click", "right_click"].includes(action)
+      && target
+      && (!Number.isFinite(Number(x)) || !Number.isFinite(Number(y)))
+    ) {
+      let found = findElementByTarget(lastSnapshotElements.get(slot), target);
+      if (!found) {
+        const snap = await execSlotAction(slot, { action: "snapshot", max: 80 }).catch(() => null);
+        if (Array.isArray(snap?.elements)) lastSnapshotElements.set(slot, snap.elements);
+        found = findElementByTarget(lastSnapshotElements.get(slot), target);
+      }
+      if (!found) {
+        throw Object.assign(new Error(`target not found on ${slot}: ${target}`), { status: 404, code: "target_not_found" });
+      }
+      x = found.cx;
+      y = found.cy;
+      matchedTarget = found;
+    }
+
+    const withMatched = (r) => (matchedTarget && r && typeof r === "object" ? { ...r, matched: matchedTarget } : r);
 
     if (t.platform === "ios" || t.platform === "macos") {
       const pW = width || (t.platform === "macos" ? 1280 : 402);
@@ -1089,6 +1249,7 @@ export function createVmFleetManager(opts = {}) {
       }
       if (action === "snapshot") {
         const snap = await t.driver.snapshot(t.phone, { compact: compact !== false, diff: Boolean(diff), ocr: Boolean(ocr), maxElements: Number(max) || 80 });
+        if (Array.isArray(snap?.elements)) lastSnapshotElements.set(slot, snap.elements);
         if (t.platform === "macos") {
           const fg = await macosDesktopCall(slot, t, "GET", "/foreground").catch(() => null);
           if (fg?.ok) return { ...snap, foreground: fg };
@@ -1115,17 +1276,17 @@ export function createVmFleetManager(opts = {}) {
         return { ok: true, platform: "macos", phone: t.phone, apps, limitation: "foreground_window_inferred_from_processes_on_retail_macos", transport: procs.transport };
       }
       if (action === "tap") {
-        if (target) return await t.driver.tap(t.phone, target, { after });
+        if (t.platform === "ios" && target) return await t.driver.tap(t.phone, target, { after });
         if (Number.isFinite(Number(x)) && Number.isFinite(Number(y))) {
-          return t.platform === "ios"
+          return withMatched(t.platform === "ios"
             ? await t.driver.tap(t.phone, `${Math.round(Number(x))},${Math.round(Number(y))}`, { after })
-            : await t.driver.pointer(t.phone, { x, y, width: pW, height: pH, action: "click", button });
+            : await t.driver.pointer(t.phone, { x, y, width: pW, height: pH, action: "click", button }));
         }
         throw Object.assign(new Error("tap requires target or x,y"), { status: 400, code: "invalid_action" });
       }
-      if (action === "click") return await t.driver.pointer(t.phone, { x, y, width: pW, height: pH, action: "click", button });
-      if (action === "double_click") return await t.driver.pointer(t.phone, { x, y, width: pW, height: pH, action: "double-click", button });
-      if (action === "right_click") return await t.driver.pointer(t.phone, { x, y, width: pW, height: pH, action: "right-click", button: "right" });
+      if (action === "click") return withMatched(await t.driver.pointer(t.phone, { x, y, width: pW, height: pH, action: "click", button }));
+      if (action === "double_click") return withMatched(await t.driver.pointer(t.phone, { x, y, width: pW, height: pH, action: "double-click", button }));
+      if (action === "right_click") return withMatched(await t.driver.pointer(t.phone, { x, y, width: pW, height: pH, action: "right-click", button: "right" }));
       if (action === "drag") return await t.driver.pointer(t.phone, { x, y, x2, y2, width: pW, height: pH, action: "drag", button, steps });
       if (action === "swipe") return await t.driver.swipe(t.phone, { direction, x1: payload?.x1 ?? x, y1: payload?.y1 ?? y, x2, y2, after });
       if (action === "scroll") return await t.driver.scroll(t.phone, { direction: direction || "down", amount: amount || 3, x, y, width: pW, height: pH, after });
@@ -1202,7 +1363,11 @@ export function createVmFleetManager(opts = {}) {
           ? await getSshShell(slot, t).exec(command)
           : await sshExec({ host: "127.0.0.1", port: t.sshPort, user: t.sshUser, keyPath: cfg.keyPath, command, execFileImpl });
       }
-      if (action === "snapshot") return await winDesktopCall(slot, t, "GET", `/snapshot?max=${Math.max(5, Math.min(200, Math.trunc(Number(max) || 80)))}`);
+      if (action === "snapshot") {
+        const snap = await winDesktopCall(slot, t, "GET", `/snapshot?max=${Math.max(5, Math.min(200, Math.trunc(Number(max) || 80)))}`);
+        if (Array.isArray(snap?.elements)) lastSnapshotElements.set(slot, snap.elements);
+        return snap;
+      }
       if (action === "foreground") return await winDesktopCall(slot, t, "GET", "/foreground");
       if (action === "logs") return await winDesktopCall(slot, t, "GET", `/logs?lines=${Math.max(1, Math.min(100, Math.trunc(Number(lines) || 20)))}`);
       if (action === "processes" || action === "apps") return await winDesktopCall(slot, t, "GET", "/processes");
@@ -1216,17 +1381,17 @@ export function createVmFleetManager(opts = {}) {
       if (action === "tap" || action === "click") {
         if (!useFastPools && !opts.winDesktopPreferAgent) {
           const mOpts = { x, y, ...(width ? { width } : {}), ...(height ? { height } : {}), click: true, button };
-          return await qmpMouse(t.qmpSock, mOpts);
+          return withMatched(await qmpMouse(t.qmpSock, mOpts));
         }
         try {
-          return await winDesktopCall(slot, t, "POST", "/input", { action: "click", x, y, button });
+          return withMatched(await winDesktopCall(slot, t, "POST", "/input", { action: "click", x, y, button }));
         } catch {
           const mOpts = { x, y, ...(width ? { width } : {}), ...(height ? { height } : {}), click: true, button };
-          return useFastPools ? await getQmpClient(slot, t.qmpSock).mouse(mOpts) : await qmpMouse(t.qmpSock, mOpts);
+          return withMatched(useFastPools ? await getQmpClient(slot, t.qmpSock).mouse(mOpts) : await qmpMouse(t.qmpSock, mOpts));
         }
       }
-      if (action === "double_click") return await winDesktopCall(slot, t, "POST", "/input", { action: "double_click", x, y, button });
-      if (action === "right_click") return await winDesktopCall(slot, t, "POST", "/input", { action: "right_click", x, y, button: "right" });
+      if (action === "double_click") return withMatched(await winDesktopCall(slot, t, "POST", "/input", { action: "double_click", x, y, button }));
+      if (action === "right_click") return withMatched(await winDesktopCall(slot, t, "POST", "/input", { action: "right_click", x, y, button: "right" }));
       if (action === "drag" || (action === "swipe" && Number.isFinite(Number(x2)) && Number.isFinite(Number(y2)))) {
         return await winDesktopCall(slot, t, "POST", "/input", { action: "drag", x: payload?.x1 ?? x, y: payload?.y1 ?? y, x2, y2, button, steps: steps || 10 });
       }
@@ -1263,7 +1428,11 @@ export function createVmFleetManager(opts = {}) {
           ? await getSshShell(slot, t).exec(command)
           : await sshExec({ host: "127.0.0.1", port: t.sshPort, user: t.sshUser, keyPath: cfg.keyPath, command, execFileImpl });
       }
-      if (action === "snapshot") return await linuxUiCall(slot, t, ["snapshot", "--max", String(Math.max(5, Math.min(200, Math.trunc(Number(max) || 80))))]);
+      if (action === "snapshot") {
+        const snap = await linuxUiCall(slot, t, ["snapshot", "--max", String(Math.max(5, Math.min(200, Math.trunc(Number(max) || 80))))]);
+        if (Array.isArray(snap?.elements)) lastSnapshotElements.set(slot, snap.elements);
+        return snap;
+      }
       if (action === "foreground") return await linuxUiCall(slot, t, ["foreground"]);
       if (action === "logs") return await linuxUiCall(slot, t, ["logs", "--lines", String(Math.max(1, Math.min(100, Math.trunc(Number(lines) || 25))))]);
       if (action === "processes" || action === "apps") return await linuxUiCall(slot, t, ["processes"]);
@@ -1285,20 +1454,20 @@ export function createVmFleetManager(opts = {}) {
       if (action === "tap" || action === "click") {
         if (!useFastPools) {
           const mOpts = { x, y, ...(width ? { width } : {}), ...(height ? { height } : {}), click: true, button };
-          return await qmpMouse(t.qmpSock, mOpts);
+          return withMatched(await qmpMouse(t.qmpSock, mOpts));
         }
         try {
-          return await linuxUiCall(slot, t, ["click", "--x", String(Math.round(Number(x))), "--y", String(Math.round(Number(y))), "--button", String(button || "left"), "--count", "1"]);
+          return withMatched(await linuxUiCall(slot, t, ["click", "--x", String(Math.round(Number(x))), "--y", String(Math.round(Number(y))), "--button", String(button || "left"), "--count", "1"]));
         } catch {
           const mOpts = { x, y, ...(width ? { width } : {}), ...(height ? { height } : {}), click: true, button };
-          return await getQmpClient(slot, t.qmpSock).mouse(mOpts);
+          return withMatched(await getQmpClient(slot, t.qmpSock).mouse(mOpts));
         }
       }
       if (action === "double_click") {
-        return await linuxUiCall(slot, t, ["click", "--x", String(Math.round(Number(x))), "--y", String(Math.round(Number(y))), "--button", String(button || "left"), "--count", "2"]);
+        return withMatched(await linuxUiCall(slot, t, ["click", "--x", String(Math.round(Number(x))), "--y", String(Math.round(Number(y))), "--button", String(button || "left"), "--count", "2"]));
       }
       if (action === "right_click") {
-        return await linuxUiCall(slot, t, ["click", "--x", String(Math.round(Number(x))), "--y", String(Math.round(Number(y))), "--button", "right", "--count", "1"]);
+        return withMatched(await linuxUiCall(slot, t, ["click", "--x", String(Math.round(Number(x))), "--y", String(Math.round(Number(y))), "--button", "right", "--count", "1"]));
       }
       if (action === "drag" || (action === "swipe" && Number.isFinite(Number(x2)) && Number.isFinite(Number(y2)))) {
         return await linuxUiCall(slot, t, [
@@ -1385,6 +1554,7 @@ export function createVmFleetManager(opts = {}) {
           xml = await dumpAndroidHierarchy({ adbBin: cfg.adbBin, serial: t.serial, adbShell });
         }
         const elements = parseUiHierarchy(xml, { maxElements: Math.max(5, Math.min(200, Math.trunc(Number(max) || 60))) });
+        lastSnapshotElements.set(slot, elements);
         return {
           ok: true,
           platform: "android",
@@ -1436,18 +1606,18 @@ export function createVmFleetManager(opts = {}) {
       if (action === "tap" || action === "click") {
         if (useFastPools && t.grpcPort) {
           await getAndroidGrpc(slot, t).tap(Math.round(Number(x)), Math.round(Number(y)));
-          return { ok: true, serial: t.serial, x: Number(x), y: Number(y), transport: "android-grpc" };
+          return withMatched({ ok: true, serial: t.serial, x: Number(x), y: Number(y), transport: "android-grpc" });
         }
         await execFileImpl(cfg.adbBin, ["-s", t.serial, "shell", "input", "tap", String(Math.round(Number(x))), String(Math.round(Number(y)))], { timeout: 10_000 });
-        return { ok: true, serial: t.serial, x: Number(x), y: Number(y), transport: "adb" };
+        return withMatched({ ok: true, serial: t.serial, x: Number(x), y: Number(y), transport: "adb" });
       }
       if (action === "double_click" && useFastPools && t.grpcPort) {
         await getAndroidGrpc(slot, t).doubleTap(Math.round(Number(x)), Math.round(Number(y)));
-        return { ok: true, serial: t.serial, action: "double_click", x: Number(x), y: Number(y), transport: "android-grpc" };
+        return withMatched({ ok: true, serial: t.serial, action: "double_click", x: Number(x), y: Number(y), transport: "android-grpc" });
       }
       if (action === "right_click" && useFastPools && t.grpcPort) {
         await getAndroidGrpc(slot, t).longPress(Math.round(Number(x)), Math.round(Number(y)));
-        return { ok: true, serial: t.serial, action: "long_press", x: Number(x), y: Number(y), transport: "android-grpc" };
+        return withMatched({ ok: true, serial: t.serial, action: "long_press", x: Number(x), y: Number(y), transport: "android-grpc" });
       }
       if (action === "drag" && useFastPools && t.grpcPort) {
         await getAndroidGrpc(slot, t).drag(Math.round(Number(payload?.x1 ?? x)), Math.round(Number(payload?.y1 ?? y)), Math.round(Number(x2)), Math.round(Number(y2)), { steps: steps || 12 });

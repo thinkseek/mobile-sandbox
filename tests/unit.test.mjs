@@ -8397,3 +8397,188 @@ test("5-platform v2 upgrades: macOS native agent, shifted HID typing, OCR coordS
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("5-platform v3 upgrades: cross-platform semantic target grounding, file_push/file_pull, BUSY CPU status, and 28-action MCP parity", async () => {
+  const { createVmFleetManager, findElementByTarget, VM_CONTROL_ACTIONS } = await import("../src/vm_fleet.mjs");
+  const { MCP_TOOLS, handleMcpRequest } = await import("../src/mcp_server.mjs");
+
+  // 1. 28-action MCP schema parity (includes file_push & file_pull)
+  assert.equal(VM_CONTROL_ACTIONS.length, 28);
+  assert.ok(VM_CONTROL_ACTIONS.includes("file_push"));
+  assert.ok(VM_CONTROL_ACTIONS.includes("file_pull"));
+  const vmCtrl = MCP_TOOLS.find((t) => t.name === "sandbox_vm_control");
+  assert.deepEqual(vmCtrl.inputSchema.properties.action.enum, [...VM_CONTROL_ACTIONS]);
+  assert.ok(vmCtrl.inputSchema.properties.remote_path);
+  assert.ok(vmCtrl.inputSchema.properties.local_path);
+  assert.ok(vmCtrl.inputSchema.properties.content_base64);
+
+  // 2. findElementByTarget resolves @eN, @oN, exact name/text, substring, and all bbox formats
+  const els = [
+    { id: 1, text: "Search Settings", bounds: [10, 20, 110, 60], role: "TextView" },
+    { ref: "@e2", name: "Text Editor", cx: 320, cy: 240, role: "Document" },
+    { ref: "@o3", name: "Calculator", x: 100, y: 50, w: 80, h: 20, role: "ocr" },
+  ];
+  assert.deepEqual(findElementByTarget(els, "@e1"), { ref: "@e1", role: "TextView", name: "Search Settings", cx: 60, cy: 40 });
+  assert.deepEqual(findElementByTarget(els, "@o3"), { ref: "@o3", role: "ocr", name: "Calculator", cx: 140, cy: 60 });
+  assert.deepEqual(findElementByTarget(els, "text editor"), { ref: "@e2", role: "Document", name: "Text Editor", cx: 320, cy: 240 });
+  assert.deepEqual(findElementByTarget(els, "Settings"), { ref: "@e1", role: "TextView", name: "Search Settings", cx: 60, cy: 40 });
+  assert.equal(findElementByTarget(els, "NonExistentButton"), null);
+
+  // 3. Semantic target click (auto-snapshot on miss + cache hit + 404), file_push/file_pull, and BUSY CPU status
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-5p-v3-"));
+  try {
+    const winCalls = [];
+    const macCalls = [];
+    const adbCalls = [];
+    const xdrv = {
+      hubFastPath: true,
+      async listDevices() { return { ok: true, phones: [{ name: "ios-1", state: "running" }, { name: "macos-1", state: "running" }], transport: "hub-http" }; },
+      async poolStatus() { return { ok: true, members: [] }; },
+      async snapshot() { return { ok: true, method: "ocr+processes", count: 1, elements: [{ ref: "@o1", name: "File", cx: 88, cy: 14, role: "ocr" }] }; },
+      async pointer(phone, opts) { macCalls.push({ phone, opts }); return { ok: true, phone, ...opts }; },
+      close() {},
+    };
+    const fleet = createVmFleetManager({
+      vmToolsDir: tmpDir,
+      leasesFile: path.join(tmpDir, "leases.json"),
+      useFastPools: false,
+      winDesktopPreferAgent: true,
+      iosDriver: xdrv,
+      macosDriver: xdrv,
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        const body = init?.body ? JSON.parse(init.body) : null;
+        if (u.includes("127.0.0.1:17721")) {
+          winCalls.push({ u, body });
+          if (u.includes("/snapshot")) return new Response(JSON.stringify({ ok: true, count: 1, elements: [{ ref: "@e1", name: "Text Editor", cx: 400, cy: 300, role: "Document" }] }), { status: 200 });
+          if (u.includes("/file/push")) return new Response(JSON.stringify({ ok: true, remote_path: body.remote_path, bytes: Buffer.from(body.content_base64, "base64").length }), { status: 200 });
+          if (u.includes("/file/pull")) return new Response(JSON.stringify({ ok: true, remote_path: body.remote_path, bytes: 5, content_base64: Buffer.from("hello").toString("base64") }), { status: 200 });
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (u.includes("127.0.0.1:17781")) {
+          if (u.endsWith("/file/push")) return new Response(JSON.stringify({ ok: true, remote_path: body.remote_path, bytes: 5 }), { status: 200 });
+          if (u.endsWith("/file/pull")) return new Response(JSON.stringify({ ok: true, remote_path: body.remote_path, bytes: 5, content_base64: Buffer.from("macos").toString("base64") }), { status: 200 });
+          if (u.endsWith("/foreground")) return new Response(JSON.stringify({ ok: true, app: "Finder" }), { status: 200 });
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ slots: [] }), { status: 200 });
+      },
+      execFileImpl: async (bin, args) => {
+        if (bin === "systemctl") {
+          return {
+            stdout: [
+              "Id=vm-android@1.service\nActiveState=active\nMainPID=1001",
+              "Id=vm-android@2.service\nActiveState=active\nMainPID=1002",
+            ].join("\n\n"),
+            stderr: "",
+          };
+        }
+        if (bin === "ps") {
+          return {
+            stdout: [
+              "1001 1 8.5 1048576",
+              "1002 1 452.3 2097152",
+            ].join("\n"),
+            stderr: "",
+          };
+        }
+        if (bin === "ss") return { stdout: "", stderr: "" };
+        if (bin === "adb" || String(bin).endsWith("/adb")) {
+          adbCalls.push(args);
+          if (args.includes("devices")) return { stdout: "List of devices attached\nemulator-5570\tdevice\nemulator-5572\tdevice\n", stderr: "" };
+          if (args.includes("push")) return { stdout: "1 file pushed", stderr: "" };
+          const joined = args.join(" ");
+          if (joined.includes("base64")) return { stdout: Buffer.from("ok-and").toString("base64") + "\n", stderr: "" };
+          return { stdout: "ok\n", stderr: "" };
+        }
+        if (bin === "ssh") {
+          const remote = args[args.length - 1];
+          if (remote.includes("base64 -w0")) return { stdout: Buffer.from("ok-lin").toString("base64") + "\n", stderr: "" };
+          return { stdout: "ok\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+    try {
+      // Honest BUSY(N% CPU) detection when unleased slot is actively burning >=120% CPU
+      const st = await fleet.getFleetStatus();
+      const a1 = st.slots.find((s) => s.slot === "android-a1");
+      const a2 = st.slots.find((s) => s.slot === "android-a2");
+      assert.equal(a1.usage, "IDLE");
+      assert.equal(a2.usage, "BUSY(452% CPU)");
+
+      // Semantic target click on Windows 11 (miss triggers auto-snapshot, then clicks resolved coords)
+      const winClick = await fleet.execSlotAction("win11-21", { action: "click", target: "Text Editor" });
+      assert.equal(winClick.ok, true);
+      assert.equal(winClick.matched.cx, 400);
+      assert.equal(winClick.matched.cy, 300);
+      assert.ok(winCalls.some((c) => c.u.endsWith("/input") && c.body.x === 400 && c.body.y === 300));
+
+      // Semantic target click on macOS (@o1 via OCR snapshot)
+      const macClick = await fleet.execSlotAction("macos-1", { action: "click", target: "File" });
+      assert.equal(macClick.ok, true);
+      assert.equal(macClick.matched.cx, 88);
+      assert.equal(macClick.matched.cy, 14);
+      assert.equal(macCalls[0].opts.x, 88);
+
+      // Missing target returns 404
+      await assert.rejects(
+        () => fleet.execSlotAction("win11-21", { action: "click", target: "MissingButton999" }),
+        (err) => err?.status === 404 && err?.code === "target_not_found",
+      );
+
+      // file_push & file_pull across Win11, macOS, Linux, Android (+ local_path write) and honest iOS unsupported
+      const localIn = path.join(tmpDir, "in.txt");
+      const localOut = path.join(tmpDir, "out.txt");
+      fs.writeFileSync(localIn, "hello");
+      const wPush = await fleet.execSlotAction("win11-21", { action: "file_push", remote_path: "C:\\Temp\\a.txt", local_path: localIn });
+      assert.equal(wPush.ok, true);
+      assert.equal(wPush.bytes, 5);
+      const wPull = await fleet.execSlotAction("win11-21", { action: "file_pull", remote_path: "C:\\Temp\\a.txt", local_path: localOut });
+      assert.equal(wPull.ok, true);
+      assert.equal(fs.readFileSync(localOut, "utf8"), "hello");
+
+      const mPull = await fleet.execSlotAction("macos-1", { action: "file_pull", remote_path: "/tmp/a.txt" });
+      assert.equal(Buffer.from(mPull.content_base64, "base64").toString("utf8"), "macos");
+
+      const lPull = await fleet.execSlotAction("linux-11", { action: "file_pull", remote_path: "/tmp/a.txt" });
+      assert.equal(Buffer.from(lPull.content_base64, "base64").toString("utf8"), "ok-lin");
+
+      const aPush = await fleet.execSlotAction("android-a1", { action: "file_push", remote_path: "/data/local/tmp/a.txt", local_path: localIn });
+      assert.equal(aPush.transport, "adb-push");
+      assert.ok(adbCalls.some((a) => a.includes("push")));
+      const aPull = await fleet.execSlotAction("android-a1", { action: "file_pull", remote_path: "/data/local/tmp/a.txt" });
+      assert.equal(Buffer.from(aPull.content_base64, "base64").toString("utf8"), "ok-and");
+
+      const iosFile = await fleet.execSlotAction("ios-1", { action: "file_push", remote_path: "/tmp/a.txt", content_base64: "aGk=" });
+      assert.equal(iosFile.ok, false);
+      assert.match(iosFile.error, /unsupported_on_ios/);
+
+      // Oversized payload fails 413
+      const bigB64 = Buffer.alloc(8 * 1024 * 1024 + 16, 65).toString("base64");
+      await assert.rejects(
+        () => fleet.execSlotAction("win11-21", { action: "file_push", remote_path: "C:\\Temp\\big.bin", content_base64: bigB64 }),
+        (err) => err?.status === 413 && err?.code === "file_too_large",
+      );
+
+      // MCP sandbox_vm_control passes file_push through cleanly
+      const mcpFp = await handleMcpRequest({
+        jsonrpc: "2.0", id: "fp1", method: "tools/call",
+        params: { name: "sandbox_vm_control", arguments: { slot: "win11-21", action: "file_push", remote_path: "C:\\Temp\\m.txt", content_base64: "aGk=" } },
+      }, {
+        gatewayUrl: "http://127.0.0.1:8796",
+        fetchImpl: async (_u, init) => {
+          const b = JSON.parse(init.body);
+          assert.equal(b.action, "file_push");
+          assert.equal(b.remote_path, "C:\\Temp\\m.txt");
+          return new Response(JSON.stringify({ ok: true, bytes: 2 }), { status: 200 });
+        },
+      });
+      assert.equal(mcpFp.result.isError, false);
+    } finally {
+      fleet.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
