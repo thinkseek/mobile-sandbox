@@ -1,0 +1,12 @@
+[Unit]
+Description=Bridge QEMU slirp 10.0.2.15:17781-17782 to ikernel lo macOS Desktop Agents
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/macos-agent-bridge.py 10.0.2.15 17781 17782
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

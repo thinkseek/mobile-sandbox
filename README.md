@@ -1,81 +1,185 @@
 # `@thinkseek/mobile-sandbox`
 
-面向 AI Agent、端到端测试与 RL 训练的 **全平台（Android / iOS / macOS / Windows / Linux）沙箱与常驻 VM 池基础设施（零 npm 依赖，Node >= 22.18）**：保留 `EmulatorController` HTTP/2 gRPC 极速抓帧（`360×640 RGB888` **`17.1 ms / 58 FPS`**）与 QCOW2 CoW 秒级克隆，集成常驻 `MsUiDaemon`（UI 树 **`2,189 ms → 27.6 ms`**，**`-98.7%`**）、复用 `PersistentAdbShell`、Gym/VecEnv 风格 RL 环境（单槽 `hybrid` **`10.6 steps/s`**、`tree` **`14.6 steps/s`**）、纯 Node QMP 桌面驱动与 `x86Sim`（iOS 27.2 / macOS 27.3.1）驱动、**五合一 Cairn Z3 形式化验证内核**（`75,744` 条证明用例）及 **20 工具标准 stdio MCP Server**。
+面向 AI Agent、端到端自动化测试与 RL 训练的 **5 平台（Android / iOS / macOS / Windows / Linux）零 npm 依赖常驻 VM 与模拟器沙箱基础设施**（Node.js `>= 22.18`）。提供统一 **28 项控制/观测/文件传输/验证/录屏动作**、语义 CLI（`mobile-sandbox vm ...`）、**20 工具 stdio MCP Server**、热池预热网关（`127.0.0.1:8796`，5 平台并行截屏 `p50 122.9 ms`）、原子租约 + `BUSY(N% CPU)` 防误抢，以及 **Cairn Z3 形式化验证内核**（`75,744` 条证明用例）。
 
 ```mermaid
 flowchart LR
-  Agent["AI Agent / RL Trainer"] -->|"stdio JSON-RPC 2.0 (20 tools)"| MCP["src/mcp_server.mjs"]
-  Agent -->|"HTTP / /vms/* / /env/* / /verify / MJPEG"| GW["src/gateway.mjs (127.0.0.1:8796)"]
+  Agent["AI Agent / CLI / RL Trainer"] -->|"stdio JSON-RPC 2.0 (20 tools)"| MCP["src/mcp_server.mjs"]
+  Agent -->|"mobile-sandbox vm ... (warm-gateway first)"| CLI["src/cli.mjs"]
+  CLI --> GW["src/gateway.mjs (127.0.0.1:8796 · auto-prewarm)"]
   MCP --> GW
-  Spec["spec/sandbox_kernel.ca"] -->|"cairnc Z3 2^32 + 75,744 native cases"| Kernel["src/generated/cairn_verified.ts"]
+  Spec["spec/sandbox_kernel.ca"] -->|"cairnc Z3 2^32 + 75,744 cases"| Kernel["src/generated/cairn_verified.ts"]
   Kernel -->|"VM FSM · Action Guard · Verifier · Loop · RL Step"| GW
-  GW -->|"HTTP/2 gRPC (Android 15/16.1)"| Emu["Android KVM / Docker / Redroid"]
-  GW -->|"x86Sim Driver (src/driver_x86sim.mjs)"| Apple["iOS 27.2 (vm-13 :7380) & macOS 27.3.1 (vm-14 :7381)"]
-  GW -->|"QMP + SSH Driver (src/driver_desktop.mjs)"| Desk["Win11 24H2 KVM & Linux x86_64/ARM64"]
-  GW -->|"Unified Fleet & Leases"| Fleet["src/vm_fleet.mjs (/vms/*)"]
-  GW -->|"MsUiDaemon (27.6ms) + PersistentAdbShell"| DrvA["src/driver_android.mjs"]
-  GW -->|"reset/step/observe/batch + trajectory"| RL["src/rl_env.mjs"]
-  GW -->|"batched dumpsys · UI · notif · files · crash/ANR"| Ev["src/evidence_collector.mjs"]
-  DrvA --> Vault["src/vault.mjs (0600 local only)"]
+  GW --> Fleet["src/vm_fleet.mjs (28 actions · Leases · BUSY Guard)"]
+  Fleet -->|"HTTP/2 gRPC + MsUiDaemon (20ms)"| And["Android 16.1 / 15 KVM (a1..a4, u1..u2)"]
+  Fleet -->|"x86Sim Hub MCP (:7380) · 39–61ms frame"| iOS["iOS 27.2 (vm-13 · ios-1..4)"]
+  Fleet -->|"x86Sim Hub (:7381) + Direct Agent (:17781/82) + Local OCR"| Mac["macOS 27.3.1 M1 (vm-14 · macos-1..2)"]
+  Fleet -->|"VNC RFB + Session-1 HTTP Agent (:17721/22)"| Win["Windows 11 24H2 KVM (win11-21..22)"]
+  Fleet -->|"VNC RFB + HTTP/AT-SPI2/libXtst Agent (:17711)"| Lin["Linux x86_64 KVM (linux-11) + ARM64 (n199)"]
 ```
 
-## 快速开始
+---
 
-### 1. 环境自检与全量验收（零安装）
+## 一、硬性前置要求（为什么刚需 KVM + 逐平台门槛）
+
+### 1. 是否刚需 KVM？结论与边界
+
+- **生产/日常全 5 平台运行：刚需 `/dev/kvm`（VT-x / AMD-V）**。Android KVM、Windows 11 24H2 KVM、Linux 桌面 + 嵌套 KVM，以及在旧内核宿主机上通过 Debian 13 宿主 VM（`vm-13` / `vm-14`）承载 iOS 27.2 / macOS 27.3.1，全部强依赖硬件虚拟化 `/dev/kvm`。
+- **全程免 root 运维**：仅需一次性把运行用户加入 `kvm` 组拿 `/dev/kvm` 读写权限（`sudo usermod -aG kvm <user>`），此后建盘、启停、扩槽、截屏、桌面代理、网关与监控 **100% 免 root**（用户态 slirp NAT，无需网桥或 `iptables`）。
+- **无 `/dev/kvm` 主机的真实能力边界**（如普通云虚机 `n199`）：
+  - **支持**：Linux `aarch64`（ARM64）多核 TCG 池（`qemu-system-aarch64 -M virt,gic-version=3 -accel tcg,thread=multi,tb-size=1024` + `iothread0`，见 [arm64-pool.sh](scripts/vm/arm64-pool.sh)）。
+  - **仅限降级**：Android 支持软件 MTTCG-2 降级启动（吞吐低，不适合重度 GUI/3D）；Windows 11 24H2 与 iOS/macOS 宿主 VM **不支持无 KVM 生产运行**。
+
+### 2. 宿主机与 5 平台逐项硬门槛
+
+| 维度 / 平台 | 硬性要求 | 说明与坑点 |
+|---|---|---|
+| **宿主机基础** | `x86_64` Linux + `/dev/kvm` rw + **Node.js `>= 22.18`** + `systemd --user` (`loginctl enable-linger <user>`) | Node 22 原生提供 `fetch`、`zlib.crc32`、`node:test`、`node:sqlite`；`linger=yes` 保证 SSH 退出/重启后全部常驻 VM 与网关自拉起 |
+| **硬件与存储** | NVMe SSD（`aio=native,cache=none,discard=unmap`）+ 至少 `200 GB` 空余；建议单机 `>= 64 核 / 128 GiB RAM`（按并发扩缩） | 单槽典型分配：Win11 `16C/32G`、Linux 桌面 `16C/32G`、iOS/macOS 宿主 VM 各 `32C/64G`、Android `8C/6G`；黄金底包全部只读 `0444` + `qcow2` 稀疏 CoW 差分盘 |
+| **用户态工具链** | `qemu-system-x86_64` + **`OVMF 2022.11+`（含 TPM2 & Secure Boot）** + **`swtpm`** + `ffmpeg` + `tesseract`（可全装在用户目录免 root） | 旧版 OVMF 2020.08 缺 TPM2 驱动会导致 Win11 安装硬阻断；宿主机无 root 解包 `/data01/vm-tools/bin/tesseract` 可让 macOS OCR 零 SSH 本地直跑 |
+| **Android 16.1 / 15** | Android SDK `emulator` + `adb` + KVM；AVD 固化 `immersive_mode_confirmations=confirmed` 到快照 `pool_ready` | 搭配常驻 `MsUiDaemon`（UI 树 `20ms`）与 `PersistentAdbShell`；测试池 `android-a1..a4` 与生产云手机 `android-u1/u2` 严格隔离 |
+| **iOS 27.2** | **Linux Kernel `>= 6.12` + `glibc >= 2.41`**（如 Debian 13 Trixie）+ `x86Sim v0.23.0+` + Apple iOS 27.2 `simruntime`（已完成 AOT） | 宿主机内核低于 6.12（如 Kernel 5.4）时，通过 KVM 跑 Debian 13 宿主 VM（`vm-13`）再转发 Hub `:7380`；多机池支持原生 `pool take/release` |
+| **macOS 27.3.1 (M1)** | 同上 **Kernel `>= 6.12` + `glibc >= 2.41`** + `x86Sim v0.23.0+` + `X86SIM_RETAIL_GPU=1` + 零售固件 + guest 内 `macos-desktop-agent.pl` + `vm-14` `macos-agent-bridge.py` | `ikernel` 强制给 guest socket 绑 `%lo`，必须由宿主 VM 跑 [macos-agent-bridge.py](scripts/vm/macos-agent-bridge.py)（仅放行 `10.0.2.2`）再经 QEMU `hostfwd` 暴露 `:17781/:17782`；**合规红线**：Apple 软件许可限定系统仅用于 Apple 硬件，对外分发或商用前需自行合规确认 |
+| **Windows 11 24H2** | **纯净完整版 Win11 ISO**（禁精简版，会缺终端服务导致 RDP 失败）+ OVMF Secure Boot + `swtpm` TPM 2.0 + WHQL **VirtIO 驱动** + **关网卡 LSO** + **Console Session-1 代理** + `tscon` 防断连黑屏 | OpenSSH 登录在 Session 0 无法操作桌面 UI，必须通过交互计划任务 `VmPool-DesktopAgent` 运行 [win-desktop-agent.ps1](scripts/vm/win-desktop-agent.ps1)（监听 `http://+:17777/` + 防火墙仅放行 `10.0.2.2`）并由 QEMU `hostfwd` 映射 `127.0.0.1:17721/17722`；关闭 NIC IPv4/IPv6 LSO 避免 slirp 大包卡死 |
+| **Linux x86_64 桌面** | Debian 12 XFCE 1080p + LightDM 自动登录 + `xrdp` + `python3-gi` + `gir1.2-atspi-2.0` + `libxtst6` + `xdotool` + `xclip` + `wmctrl` + `xprop`；嵌套 KVM 需宿主机 `kvm_intel.nested=Y` & `kvm.ignore_msrs=Y` | guest 内运行 `vm-linux-agent.service`（[linux-ui.py](scripts/vm/linux-ui.py) `serve --port 17711`，预热 `Atspi` + `ctypes libXtst`），经 QEMU `hostfwd` `17711:17711` 直连 |
+
+---
+
+## 二、实测性能基线（`n252` 热态 `:8796` 网关 5 轮压测 + 3 轮连跑耐力验真）
+
+| 平台 | 截屏（热 / fresh p50） | UI 树 `snapshot` p50 | 高频交互 p50 | 文件传输 / 其他 | 传输通道 |
+|---|---:|---:|---:|---:|---|
+| **5 平台并行 `/vms/batch`** | **122.9 ms**（5 端并发） | — | — | 100/100 压测 0 错误 | 统一网关 `:8796`（启动自动 `prewarm`） |
+| **Android 16.1 (`a1..a4`)** | — / **86.2 ms** (PNG) | **20.2 ms**（原 3,977ms） | `clipboard` **3.5ms** · `location` **4ms** · 语义点击 **51ms** | `push/pull` 93ms | HTTP/2 gRPC + `MsUiDaemon` + `PersistentAdbShell` |
+| **iOS 27.2 (`ios-1..4`)** | **39.1 ms** (JPEG) / **61.1 ms** (PNG) | **70.6 ms**（AX 树） | 语义点击 **132ms** · `key` **39ms** | `net_log` 33ms | Keep-Alive Streamable MCP (`:7380`) |
+| **macOS 27.3.1 (`m1..m2`)** | — / **62.6 ms** (PNG) | **50.2 ms** 热 / 494ms 冷（含原生 `CGWindowList` 窗口） | `/health` **3.2ms** · `/windows` **18.8ms** · `hotkey` **35ms** | `push/pull` **17ms** · `/apps` **11.7ms** | Hub MCP (`:7381`) + 本地 `tesseract` + 直连 Agent HTTP (`:17781/82`) |
+| **Windows 11 (`w21..w22`)** | **6.9 ms** / **24.7 ms** (1080p PNG) | **137.9 ms** (UIAutomation) | `foreground` **8.2ms** · `scroll` **8.1ms** · `type` **8ms** · 语义点击 **31ms** | `push/pull` **15ms** · `processes` **24.1ms** · `launch` **126ms** | 常驻 VNC RFB + Session-1 HTTP Agent (`:17721/22`) |
+| **Linux x86_64 (`l11`)** | **1.6 ms** / **17.0 ms** (1080p PNG) | **29.4 ms** (AT-SPI2) | `scroll` **6.9ms** · `click` **7.9ms** · 语义点击 **8ms** · `foreground` **11ms** | `push/pull` **12ms** · `launch` **88ms** · MP4 录屏 | 常驻 VNC RFB + HTTP/AT-SPI2/`libXtst` Agent (`:17711`) |
+
+---
+
+## 三、统一 CLI 语义指令参考（`mobile-sandbox vm ...`）
+
+所有 `vm` 子命令默认优先走本机热池网关（`$MOBILE_SANDBOX_URL` 或 `http://127.0.0.1:8796`，享受毫秒级常驻连接池），网关未启动时自动回退直连本地 `VmFleetManager`（也可加 `--direct` 强制直连）。任何动作返回 `ok: false` 或 `verdict: "fail"` 时进程退出码为 `1`，方便脚本与 CI 直接串联。
+
+推荐建一个 PATH 软链（免全局安装）：
 
 ```bash
-node src/cli.mjs doctor     # 探测全部 5 平台（Android / iOS / macOS / Windows / Linux）能力
-npm run vms                 # 查看全平台常驻池状态、CPU/内存占用、活跃连接与租约归属
-npm run cairn:verify        # 零外部依赖校验 spec/sandbox_kernel.ca -> cairn_verified.ts SHA-256 链
-npm run calibrate           # 15 项 Cairn 内核判决与 RL 终止不变量校验
-npm test                    # 全套单元与集成测试（含硬件 gRPC、QMP/x86Sim、5 平台租约、RL VecEnv 与 20 工具 MCP）
-node benchmarks/rl_bench.mjs # 25 项 n252 KVM Android 15 吞吐、延迟与硬件 RPC 实机基准
-npm run e2e:android         # 10 项真机 Android 闭环验活（stdio MCP -> gRPC/Settings/Persona/SMS OTP -> Cairn 闭环）
-npm run e2e:5platforms      # 5 平台实机联调验活（Android/iOS/macOS/Win11/Linux 实时截屏 + 探测 + /vms HTTP 租约闭环）
-npm run audit:5platforms    # 5 平台全量 Action × Observation 信号矩阵实测（像素差分 / UI 树 / 前台 / 剪贴板 / 键鼠热键 / 崩溃日志）
-npm run eval:export         # 导出 benchmarks/ 40 场景 8 大类不透明盲测分片
+ln -sf "$(pwd)/src/cli.mjs" ~/.local/bin/mobile-sandbox
+ln -sf "$(pwd)/src/mcp_server.mjs" ~/.local/bin/mobile-sandbox-mcp
+mobile-sandbox --help
+mobile-sandbox vm --help
+```
+
+### 1. 池状态、防撞车租约与并批
+
+```bash
+mobile-sandbox vm status [--fresh] [--json]                     # 查看全部槽位 STATE / CPU% / RAM / ACTIVE / BUSY(N% CPU) / 租约
+mobile-sandbox vm claim ios-1 --by agent-a --purpose "e2e" --ttl 60
+mobile-sandbox vm release ios-1 --by agent-a
+mobile-sandbox vm batch --json '[{"slot":"ios-1","op":"screenshot","format":"jpeg","fresh":true},{"slot":"win11-21","action":"foreground"}]'
+```
+
+### 2. 观测与抓帧（支持 `fresh` / `settle` 解耦）
+
+```bash
+mobile-sandbox vm screenshot win11-21 --out ./win.png --fresh   # 绕过缓存即时抓帧（不阻塞等待动画）
+mobile-sandbox vm screenshot ios-1 --format jpeg --fresh --settle --out ./ios.jpg
+mobile-sandbox vm snapshot linux-11 --max 60 --table            # 输出编号 UI 节点表（@eN / @oN / @wN）
+mobile-sandbox vm foreground macos-1                            # 别名: fg
+mobile-sandbox vm logs android-a1 --lines 50                    # 含 crash / ANR 计数
+mobile-sandbox vm processes win11-21                            # 别名: ps
+mobile-sandbox vm apps macos-1
+mobile-sandbox vm network linux-11
+```
+
+### 3. 全 5 平台语义与坐标交互（自动区分 `target` 与 `x y`）
+
+`tap` / `click` / `double-click` / `right-click` 统一支持 **语义定位**（`@eN`、`@oN`、`@wN` 或控件文本标签，缓存未命中自动刷新 `snapshot` 并返回 `matched` 坐标）与 **像素坐标**（传入两个数字或显式 `--x`/`--y`）：
+
+```bash
+# 语义点击（全 5 平台一致）
+mobile-sandbox vm tap android-a1 "Search Settings"
+mobile-sandbox vm tap ios-1 General
+mobile-sandbox vm click win11-21 "Text Editor"
+mobile-sandbox vm click macos-1 @w1                             # 点原生 CGWindowList 窗口
+mobile-sandbox vm click linux-11 @e1 --right                    # 或 vm right-click / vm double-click
+
+# 像素坐标、拖拽、滑屏与滚轮
+mobile-sandbox vm tap android-a1 270 202
+mobile-sandbox vm swipe ios-1 up
+mobile-sandbox vm scroll win11-21 down --amount 3 --x 960 --y 540
+mobile-sandbox vm drag linux-11 400 300 600 300 --steps 8
+
+# 键盘（全 5 平台支持 UTF-8/中文）、组合热键、系统按键、启动与剪贴板
+mobile-sandbox vm type win11-21 "你好 mobile-sandbox"
+mobile-sandbox vm key macos-1 escape
+mobile-sandbox vm hotkey macos-1 cmd+space
+mobile-sandbox vm button android-a1 home
+mobile-sandbox vm launch android-a1 com.android.settings        # 自动识别 URL / 包名 / 桌面应用名
+mobile-sandbox vm launch win11-21 notepad.exe
+mobile-sandbox vm launch macos-1 https://example.com
+mobile-sandbox vm clipboard linux-11 set "跨平台中文剪贴板"
+mobile-sandbox vm clipboard linux-11 get
+mobile-sandbox vm location ios-1 39.9042 116.4074               # 负数经度如 -122.4194 安全解析
+```
+
+### 4. 文件互传、检查点、确定性验证、MP4 录屏与命令执行
+
+```bash
+# 文件互传（8 MiB 安全上限，本地相对路径自动按调用方 cwd 解析）
+mobile-sandbox vm push win11-21 ./fixture.json 'C:\Windows\Temp\fixture.json'
+mobile-sandbox vm pull win11-21 'C:\Windows\Temp\fixture.json' ./pulled.json
+mobile-sandbox vm push linux-11 ./run.sh /tmp/run.sh
+
+# 快照检查点（Android gRPC / iOS & macOS sim_saved / Win11 & Linux CoW overlay）
+mobile-sandbox vm checkpoint linux-11 list
+mobile-sandbox vm checkpoint linux-11 save clean_base
+mobile-sandbox vm checkpoint linux-11 restore clean_base
+mobile-sandbox vm checkpoint linux-11 delete clean_base
+
+# 跨 5 平台确定性断言（verdict=fail 时自动退出码 1）
+mobile-sandbox vm verify win11-21 --foreground notepad --ui Notepad --clipboard "验证"
+
+# 统一宿主 ffmpeg H.264 MP4 录屏
+mobile-sandbox vm record linux-11 start --out ./demo.mp4 --fps 6 --max-secs 30
+mobile-sandbox vm record linux-11 stop
+
+# 远端命令执行 & 原始 28 动作 JSON 透传
+mobile-sandbox vm exec macos-1 -- sw_vers -productVersion
+mobile-sandbox vm action android-a1 --json '{"action":"foreground"}'
+```
+
+---
+
+## 四、快速开始与全量验收
+
+### 1. 环境自检与一键验收（零外部 npm 依赖）
+
+```bash
+npm run doctor              # 探测全部 5 平台（KVM / QEMU / OVMF / swtpm / ADB / x86Sim Hub / 黄金底包）
+npm run vms                 # 查看 19 槽位实时状态、CPU/内存、连接数、BUSY 负载与租约
+npm run check:ci            # 完整本地 CI（bash/python/perl 语法 + 87 单测 + Registry + Cairn Z3 校验与 lint）
+npm run audit:5platforms    # 5 平台 67 项全量 Action × Observation 实机矩阵验收（含语义点击/文件互传/录屏/验证）
+npm run e2e:5platforms      # 5 平台基础联调与 /vms/batch 验活
+npm run e2e:android         # Android 10 项 stdio MCP -> gRPC -> Cairn 闭环验活
+npm run bench:5platforms    # 5 平台连接池与增量帧缓冲加速基准
+npm run calibrate           # 15 项 Cairn Z3 内核判决与 RL 终止不变量校验
 ```
 
 修改 [spec/sandbox_kernel.ca](spec/sandbox_kernel.ca) 后（需本机安装 `cairnc`）：
 
 ```bash
-npm run cairn:build     # Z3 + LLVM 重新证明并同步 src/generated/cairn_verified.ts + cairn.proof.json
+npm run cairn:build         # Z3 + LLVM 重新证明并同步 src/generated/cairn_verified.ts + cairn.proof.json
 ```
 
-输出会明确探测：Android（`/dev/kvm`、`/dev/binder`、`docker`、`adb` 与推荐后端）以及 iOS（macOS `xcrun`/`simslim`/`lume`/`tart` 或 Linux 无头 Swift/C-FFI）。
-
-### 2. Docker 一键启动（Linux + `/dev/kvm`）
+### 2. 启动常驻网关与接入 AI Agent（stdio MCP）
 
 ```bash
-cd docker
-docker compose up -d --build
-# 无 /dev/kvm 的宿主机改用软件 MTTCG-2 profile：
-# docker compose --profile tcg up -d --build
-curl -s http://127.0.0.1:8796/health
+node src/cli.mjs serve --host 127.0.0.1 --port 8796   # 启动即后台 prewarm 全部空闲槽位连接池
 ```
 
-多槽位部署中，未指定槽位的 `/health` 会探测全部槽位，优先选择首个 `RUNNING`（其次为其他可连接槽位），并返回 `fleet_online`、`fleet_offline`、`fleet_size` 与逐槽位 `slots` 摘要。`?phone_id=u1` 严格探测并返回指定槽位，不会自动切换到 `u3`；原有 `?phone=u1` 参数继续兼容。
-
-宿主机已加载 `binder_linux` 内核模块且需更高密度时，可启用可选 `redroid` 后端：
-
-```bash
-docker compose --profile redroid up -d
-```
-
-### 3. 免 Docker 宿主机运行（如 Kernel 5.4 / 无 Docker 的 KVM 主机）
-
-```bash
-# 1. 启动基座模拟器（无 /dev/kvm 时自动降级 MTTCG-2 -tb-size 512）
-MOBILE_SANDBOX_AVD_HOME=/data/avd MOBILE_SANDBOX_AVD=sandbox_u1 ./scripts/android-launch.sh
-
-# 2. 25ms / ~266MB QCOW2 CoW 克隆新隔离手机
-MOBILE_SANDBOX_AVD_HOME=/data/avd ./scripts/android-clone.sh sandbox_u2 sandbox_u1
-
-# 3. 启动网关（或直连已有 gRPC 端口，如 pa-phone-u1 的 8554）
-MOBILE_SANDBOX_GRPC_URL=http://127.0.0.1:8554 node src/cli.mjs serve
-```
-
-### 4. 接入 AI Agent（stdio MCP）
+MCP 配置（20 个标准工具：18 个 Android 专用工具 + `sandbox_vm_fleet` + 28 动作 `sandbox_vm_control`）：
 
 ```json
 {
@@ -91,96 +195,52 @@ MOBILE_SANDBOX_GRPC_URL=http://127.0.0.1:8554 node src/cli.mjs serve
 }
 ```
 
-提供 20 个标准工具：18 个 Android 移动端工具（`mobile_screenshot`、`mobile_tap`、`mobile_swipe`、`mobile_gesture`、`mobile_type`、`mobile_clipboard`、`mobile_launch`、`mobile_app`、`mobile_device`、`mobile_notifications`、`mobile_logcat`、`mobile_sms_send`、`mobile_sms_inbox`、`mobile_snapshot`、`mobile_persona`、`mobile_run_task`、`mobile_verify`、`mobile_env`）以及 2 个跨 5 平台常驻池工具（`sandbox_vm_fleet`、`sandbox_vm_control`）。
+### 3. 5 平台免 root 建池与持久化模板（[scripts/vm/](scripts/vm/)）
 
-### 4.5 全 5 平台常驻池一键建池、看使用率与租约隔离
-
-本仓内置全部 5 平台的免 root KVM / `x86Sim` 建池脚本与 systemd 模板（[scripts/vm/](scripts/vm/)）：
-
-| 平台 | 运行形态 | 建池脚本 / 模板 | 默认入口 |
-| --- | --- | --- | --- |
-| **Android** | Android 16.1 (API 36.1) / Android 15 KVM + gRPC 快照 | [scripts/vm/android-pool-launch.sh](scripts/vm/android-pool-launch.sh) · [vm-android@.service](scripts/vm/systemd/vm-android@.service) | ADB `5570..5576` / gRPC `8570..8576` |
-| **iOS** | iOS 27.2（iPhone 17 Pro，`x86Sim` 池 + Hub） | [x86sim-pool.service](scripts/vm/systemd/x86sim-pool.service) · [x86sim-hub-ios.service](scripts/vm/systemd/x86sim-hub-ios.service) | `http://127.0.0.1:7380`（`ios-1..4`） |
-| **macOS** | macOS 27.3.1（MacBook Air M1，`x86Sim` + `X86SIM_RETAIL_GPU=1` 虚拟 Metal） | [x86sim-macos.service](scripts/vm/systemd/x86sim-macos.service) · [x86sim-hub-macos.service](scripts/vm/systemd/x86sim-hub-macos.service) | `http://127.0.0.1:7381`（`macos-1..2`） |
-| **Windows** | Windows 11 24H2 LTSC KVM（OVMF Secure Boot + `swtpm` TPM 2.0 + 无人值守封装 + 5 项 slirp/KVM 加固） | [scripts/vm/vm-pool.sh](scripts/vm/vm-pool.sh) · [build-win11-unattend.py](scripts/vm/build-win11-unattend.py) · [win-firstboot.ps1](scripts/vm/win-firstboot.ps1) · [win-seal-golden.ps1](scripts/vm/win-seal-golden.ps1) | SSH `22221..22222` / RDP `33921..33922` / QMP |
-| **Linux** | Debian 12/13 x86_64 KVM（1080p XFCE + 嵌套 KVM）+ 远端 ARM64 `aarch64` 池 | [scripts/vm/vm-pool.sh](scripts/vm/vm-pool.sh) · [scripts/vm/arm64-pool.sh](scripts/vm/arm64-pool.sh) · [vm-pool@.service](scripts/vm/systemd/vm-pool@.service) · [arm64-vm@.service](scripts/vm/systemd/arm64-vm@.service) | SSH `22211..22214` / 远端 `22301..22302` |
+| 平台 | 运行形态 | 建池脚本与 systemd 模板 | 默认本机端口 |
+|---|---|---|---|
+| **Android** | Android 16.1 (API 36.1) / 15 KVM + `MsUiDaemon` | [android-pool-launch.sh](scripts/vm/android-pool-launch.sh) · [vm-android@.service](scripts/vm/systemd/vm-android@.service) | ADB `5570..5576` / gRPC `8570..8576` |
+| **iOS** | iOS 27.2 (`iPhone 17 Pro`, `x86Sim` 池 + Hub) | [x86sim-pool.service](scripts/vm/systemd/x86sim-pool.service) · [x86sim-hub-ios.service](scripts/vm/systemd/x86sim-hub-ios.service) | Hub `:7380` (`ios-1..4`) |
+| **macOS** | macOS 27.3.1 (M1 零售 + 虚拟 Metal + Perl 代理 + 桥接) | [x86sim-macos.service](scripts/vm/systemd/x86sim-macos.service) · [x86sim-hub-macos.service](scripts/vm/systemd/x86sim-hub-macos.service) · [macos-desktop-agent.pl](scripts/vm/macos-desktop-agent.pl) · [macos-agent-bridge.py](scripts/vm/macos-agent-bridge.py) · [vm-macos-agent-bridge.service](scripts/vm/systemd/vm-macos-agent-bridge.service) | Hub `:7381` / Agent `:17781..17782` |
+| **Windows** | Windows 11 24H2 LTSC KVM（OVMF TPM2 + `swtpm` + VirtIO + Session-1 代理） | [vm-pool.sh](scripts/vm/vm-pool.sh) · [build-win11-unattend.py](scripts/vm/build-win11-unattend.py) · [win-desktop-agent.ps1](scripts/vm/win-desktop-agent.ps1) · [win-firstboot.ps1](scripts/vm/win-firstboot.ps1) · [win-seal-golden.ps1](scripts/vm/win-seal-golden.ps1) · [vm-pool@.service](scripts/vm/systemd/vm-pool@.service) | SSH `22221..22222` / RDP `33921..33922` / VNC `5921..5922` / Agent `17721..17722` |
+| **Linux** | Debian 12 XFCE + 嵌套 KVM + HTTP/AT-SPI2/`libXtst` 代理；远端 ARM64 TCG | [vm-pool.sh](scripts/vm/vm-pool.sh) · [linux-ui.py](scripts/vm/linux-ui.py) · [vm-linux-agent.service](scripts/vm/systemd/vm-linux-agent.service) · [arm64-pool.sh](scripts/vm/arm64-pool.sh) · [arm64-vm@.service](scripts/vm/systemd/arm64-vm@.service) | SSH `22211..22214` / VNC `5911` / Agent `17711` / ARM64 `22301..22302` |
 
 ```bash
-# 预览或初始化 5 平台目录、SSH 密钥与 user systemd 模板
-./scripts/vm/setup-5platforms.sh --platform all           # 默认 --dry-run
-./scripts/vm/setup-5platforms.sh --platform all --apply   # 落盘目录、密钥与 systemd 模板
-
-# 查看全 5 平台实时使用情况（状态 / CPU% / RAM_MB / 外部连接 / 租约归属）
-node src/cli.mjs vm status
-curl -s http://127.0.0.1:8796/vms | jq .summary
-
-# 占槽 / 截屏 / 执行 / 释槽（多 Agent 原子锁防撞车）
-node src/cli.mjs vm claim ios-1 --by agent-a --purpose "iOS checkout test" --ttl 60
-node src/cli.mjs vm screenshot macos-1 --out ./macos.png
-node src/cli.mjs vm exec win11-21 -- hostname
-node src/cli.mjs vm release ios-1 --by agent-a
-
-# 一键实机验证全部 5 平台在线 + 真截屏 + /vms HTTP 租约与并行 /vms/batch
-npm run e2e:5platforms
-# 全 5 平台全量 Action × Observation 信号矩阵实测（UI 树 / 前台 / 剪贴板 / 启动 / 键鼠 / 滚动 / 日志 / 进程 / 快照 / 验证器 / 录屏）
-npm run audit:5platforms
-# 全 5 平台连接池与增量帧缓冲实机性能基准（对比冷路径加速比）
-npm run bench:5platforms
+./scripts/vm/setup-5platforms.sh --platform all           # 预览目录、SSH 密钥与 user systemd 模板
+./scripts/vm/setup-5platforms.sh --platform all --apply   # 落盘全部模板
 ```
 
-新增子路径导出：
-- `@thinkseek/mobile-sandbox/desktop`（常驻 `PersistentQmpClient`、RFB 3.8 增量 `PersistentVncClient`、常驻 `PersistentSshShell`、快速 Filter-0 PNG）
-- `@thinkseek/mobile-sandbox/x86sim`（Keep-Alive HTTP/Streamable MCP 直连 `x86Sim Hub` + CLI 自动回退）
-- `@thinkseek/mobile-sandbox/vm-fleet`（批量 `systemd` + SWR 租约同步叠加、5 平台连接池、`POST /vms/batch` 并行控制）
-
-### 5. RL 环境（Gym/VecEnv）与高密度 Worker 池
+### 4. Docker / 免 Docker Android 与 RL Gym/VecEnv
 
 ```bash
-# 从 golden AVD 在 /dev/shm tmpfs 一键拉起 4 个隔离 CoW worker（输出 MOBILE_SANDBOX_FLEET_JSON）
-./scripts/android-pool.sh up --golden pa_phone_golden --count 4 --ram-mb 2048 --cores 2 --snapshot pa_ready
-./scripts/android-pool.sh status
-./scripts/android-pool.sh down
+# Docker 一键启动 Android KVM（无 /dev/kvm 可改用 --profile tcg；有 binder_linux 可用 --profile redroid）
+cd docker && docker compose up -d --build
 
-# 通过 HTTP 调用 RL 环境（支持 hybrid | vision | rgb888 | tree）
+# 免 Docker 高密度 /dev/shm tmpfs 4-worker Android CoW 池
+./scripts/android-pool.sh up --golden pa_phone_golden --count 4 --ram-mb 2048 --cores 2 --snapshot pa_ready
+
+# RL HTTP 接口（hybrid | vision | rgb888 | tree；单槽 hybrid 10.6 steps/s，tree 14.6 steps/s）
 curl -s -X POST http://127.0.0.1:8796/env/reset -H 'Content-Type: application/json' \
   -d '{"snapshot":"pa_ready","obs_mode":"hybrid","disable_animations":true,"max_steps":30,"detect_crashes":true}'
-curl -s -X POST http://127.0.0.1:8796/env/step -H 'Content-Type: application/json' \
-  -d '{"action":"tap","element_id":1}'
-curl -s -X POST http://127.0.0.1:8796/env/batch -H 'Content-Type: application/json' \
-  -d '{"ops":[{"phone_id":"u1","op":"step","action":"back"},{"phone_id":"u2","op":"observe","obs_mode":"tree"}]}'
+curl -s -X POST http://127.0.0.1:8796/env/step -H 'Content-Type: application/json' -d '{"action":"tap","element_id":1}'
 ```
 
-核心新增模块与导出：
-- `@thinkseek/mobile-sandbox/fast-hierarchy`（常驻 `MsUiDaemon`，热态 `27.6 ms`）
-- `@thinkseek/mobile-sandbox/adb-shell`（复用 `adb shell -T`）
-- `@thinkseek/mobile-sandbox/rl`（`RlEnvironmentManager` + `POST /env/{reset,step,observe,batch}` + `GET /env/{trajectory,stats}`）
-- `driver_ios.mjs` 补齐 `push`、`privacy`、`pbcopy`/`pbpaste`、`location`、`appearance`、`status_bar`、`terminate`、`uninstall`、`get_app_container`、`clone`、`addmedia`（macOS 生效，Linux 如实返回 `ios_host_required`）。
+子路径导出：`@thinkseek/mobile-sandbox/{grpc,perception,fast-hierarchy,adb-shell,agent,android,ios,desktop,x86sim,vm-fleet,evidence,kernel,vault,verifier,gateway,rl,mcp}`。
 
-## 真实测试账号与状态管理
+---
 
-| 能力 | 命令示例 | 说明 |
-| --- | --- | --- |
-| **本地测试账号库** | `MOBILE_SANDBOX_ACCOUNT_PASSWORD=... node src/cli.mjs vault set demo --app pkg --user tester --phone 13800138000 --snapshot logged_in` | 严格 `0600` 写入 `.gitignore` 的 `vault.json`，列表输出自动掩码 |
-| **OTP 短信注入/读取** | `node src/cli.mjs sms send --from 10690001 --text "OTP 482910"` / `sms inbox` | 走 `adb emu sms send` 与 `content://sms/inbox`，仅用于授权测试应用 |
-| **设备画像** | `node src/cli.mjs persona --tz Asia/Shanghai --locale zh-CN --lat 31.23 --lon 121.47` | 设置时区、语言与 GPS 坐标 |
-| **快照固化/恢复** | `node src/cli.mjs snapshot save logged_in` / `snapshot load logged_in` | 把注册登录后的真实状态存为可瞬时回滚快照 |
-| **双模视觉执行** | `node src/cli.mjs agent --goal "打开设置并查看系统版本" --perception hybrid` | 同步喂 gRPC 截图 + 编号 UI 节点表，支持 `element_id` 接地 |
-| **iOS Simulator 瘦身** | `./scripts/ios-simslim.sh <UDID> --dry-run`（仅 Apple Silicon macOS） | 默认白名单保留 `securityd`/`apsd`/`pasteboardd`/`nsurlsessiond`/`cookied`，瘦身后登录态与推送不坏 |
+## 五、账号、OTP、快照与安全边界
 
-## Local CI & GitHub Actions
+- **本地测试账号库**：`MOBILE_SANDBOX_ACCOUNT_PASSWORD=... mobile-sandbox vault set demo --app pkg --user tester --phone 13800138000 --snapshot logged_in`（严格 `0600` 写入 `.gitignore` 的 `vault.json`，列表输出自动掩码）。
+- **OTP / 画像 / 快照**：支持 `sms send/inbox`、`persona --tz --locale --lat --lon`、`snapshot save/load` 与 `agent --goal ... --verify-*` 闭环自纠。
+- **网络与权限最小化**：全部端口仅绑 `127.0.0.1`；全部桌面 HTTP 代理（`:17711` / `:17721-22` / `:17781-82`）严格白名单仅放行 `127.0.0.1` 与 QEMU slirp 宿主 `10.0.2.2`；网关校验 `Host`/`Origin`/`Sec-Fetch-Site`（`403`）、拦截 `text/plain` 简单跨站 POST（`415`）、APK 路径强制 `realpath` 监狱、支持可选 `MOBILE_SANDBOX_TOKEN`（`timingSafeEqual`）。
+- **人工接管硬熔断**：遇到 CAPTCHA、滑块、人机校验、支付确认或真实密码自动返回 `need_human`，绝不绕过风控。
+- **零秘密入仓**：`vault.json`、`*.avd/`、`*.qcow2`、`*.apk`、`*.jks`、`.env`、`*.key` 全部 `.gitignore`。
 
-运行与远端 CI 完全一致的单一门禁入口（校验 Node >= 22、全部 `scripts/*.sh` 语法、`npm test`、`npm run check:registry`，以及在装有 `cairnc` 时执行可选 `npm run cairn:verify`）：
+## 六、Local CI 与 GitHub Actions
 
 ```bash
-npm run check:ci        # 等价于 bash scripts/check-ci.sh
+npm run check:ci    # 单一门禁入口（等价于 GitHub Actions .github/workflows/ci.yml）
 ```
 
-GitHub Actions 工作流 [.github/workflows/ci.yml](.github/workflows/ci.yml) 已启用，会在每个 PR 与 `main` 推送上自动执行 `bash scripts/check-ci.sh`。
-
-## 安全边界
-
-- **本地访问加固**：默认仅绑定 `127.0.0.1`；校验 `Host`/`Origin`/`Sec-Fetch-Site`（`403`）、拦截 `text/plain` 简单跨域 POST（`415`）、APK 安装路径强制 `realpath` 目录监狱、支持可选 `MOBILE_SANDBOX_TOKEN`（`timingSafeEqual`）。
-- **人工接管硬熔断**：`vision_agent.mjs` 遇到 CAPTCHA、滑块、人机校验、支付确认或真实密码自动转为 `need_human`，绝不绕过反爬或风控。
-- **零秘密入仓**：`vault.json`、`*.avd/`、`*.qcow2`、`*.apk`、`*.jks`、`.env` 全部默认 `.gitignore`。
-
-竞品对照详情见 [BENCHMARK.md](BENCHMARK.md)。
+竞品与历史基线对照见 [BENCHMARK.md](BENCHMARK.md)。
