@@ -41,6 +41,7 @@
     "calibrate": "node src/cli.mjs calibrate",
     "e2e:android": "node scripts/e2e-android.mjs",
     "e2e:5platforms": "node scripts/e2e-5platforms.mjs",
+    "audit:5platforms": "node scripts/audit-5platforms-matrix.mjs",
     "bench:5platforms": "node benchmarks/vm_5platform_bench.mjs",
     "eval:export": "node benchmarks/eval_baseline.mjs --export-dir ./artifacts/eval-40 --count 40 --seed 20261225 --shards 4",
     "serve": "node src/cli.mjs serve",

@@ -65,6 +65,16 @@ if (-not (Get-ScheduledTask -TaskName "VmPool-RdpDisconnectToConsole" -ErrorActi
     Register-ScheduledTask -TaskName "VmPool-RdpDisconnectToConsole" -Action $action -Principal $principal -Trigger $cimTrigger -Force | Out-Null
 }
 
+# 2b. Register Console Session-1 Desktop Automation Agent when installed
+$desktopAgent = "C:\ProgramData\vm-pool\desktop-agent.ps1"
+if ((Test-Path $desktopAgent) -and (-not (Get-ScheduledTask -TaskName "VmPool-DesktopAgent" -ErrorAction SilentlyContinue))) {
+    $daAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$desktopAgent`""
+    $daTrigger = New-ScheduledTaskTrigger -AtLogOn -User "Administrator"
+    $daPrincipal = New-ScheduledTaskPrincipal -UserId "Administrator" -LogonType Interactive -RunLevel Highest
+    $daSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 99 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskName "VmPool-DesktopAgent" -Action $daAction -Trigger $daTrigger -Principal $daPrincipal -Settings $daSettings -Force | Out-Null
+}
+
 # 3. Pure-IPv6 host slirp mitigation (eliminate 20s IPv4 timeout while keeping 10.0.2.2 host link)
 if ($PureIPv6Host) {
     $nic = Get-NetAdapter | Where-Object Status -eq "Up" | Select-Object -First 1

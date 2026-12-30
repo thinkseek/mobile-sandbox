@@ -17,6 +17,15 @@ import { promisify } from "node:util";
 import { EmulatorGrpcClient, findAdbBin } from "./grpc_client.mjs";
 import { PersistentAdbShell } from "./adb_shell.mjs";
 import {
+  listPackages,
+  openAndroidUrl,
+  parseResumedActivity,
+  readLogcat,
+  scanCrashAndAnr,
+} from "./driver_android.mjs";
+import { dumpAndroidHierarchy, formatElementTable, parseUiHierarchy } from "./hybrid_perception.mjs";
+import { launchAndroidPackage } from "./vision_agent.mjs";
+import {
   PersistentQmpClient,
   PersistentSshShell,
   PersistentVncClient,
@@ -25,11 +34,30 @@ import {
   qmpSendKey,
   sshExec,
 } from "./driver_desktop.mjs";
-import { createX86SimDriver } from "./driver_x86sim.mjs";
+import { createX86SimDriver, shellQuote } from "./driver_x86sim.mjs";
 
 const execFileAsync = promisify(execFile);
 
 export const VM_PLATFORMS = Object.freeze(["android", "ios", "macos", "windows", "linux"]);
+export const VM_CONTROL_ACTIONS = Object.freeze([
+  "screenshot", "snapshot", "foreground",
+  "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
+  "type", "key", "hotkey", "button", "launch", "clipboard", "location",
+  "logs", "processes", "apps", "network", "exec", "batch",
+]);
+const READ_ONLY_ACTIONS = new Set(["snapshot", "foreground", "logs", "processes", "apps", "network"]);
+const ANDROID_BUTTON_MAP = Object.freeze({
+  home: "GoHome",
+  back: "GoBack",
+  recents: "AppSwitch",
+  overview: "AppSwitch",
+  power: "Power",
+  lock: "Power",
+  volup: "AudioVolumeUp",
+  voldown: "AudioVolumeDown",
+  enter: "Enter",
+  menu: "Menu",
+});
 const SLOT_ID_RE = /^[a-z0-9][a-z0-9_-]{1,40}$/;
 
 function nowIso() {
@@ -301,6 +329,7 @@ export function createVmFleetManager(opts = {}) {
   const qmpPool = new Map();
   const vncPool = new Map();
   const sshShellPool = new Map();
+  const winDirectPortState = new Map();
   const frameEpochs = new Map();
   const frameCache = new Map();
 
@@ -698,44 +727,333 @@ export function createVmFleetManager(opts = {}) {
 
   const captureSlotScreenshot = async (slot, opts = {}) => (await captureSlotFrame(slot, opts)).buffer;
 
-  const execSlotAction = async (slot, { action, target, x, y, width, height, text, key, command, button = "left", after = "none", steps } = {}) => {
+  const winDesktopCall = async (slot, target, method, route, body = null, { timeoutMs = 12_000 } = {}) => {
+    const directPort = 17700 + Number(target.vmid || 0);
+    if (directPort > 17700 && winDirectPortState.get(slot) !== false) {
+      try {
+        const res = await fetchImpl(`http://127.0.0.1:${directPort}${route}`, {
+          method,
+          ...(body !== null ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+          signal: AbortSignal.timeout(winDirectPortState.has(slot) ? timeoutMs : 350),
+        });
+        winDirectPortState.set(slot, true);
+        const parsed = await res.json();
+        return { ...parsed, transport: "win-agent-http" };
+      } catch {
+        if (!winDirectPortState.has(slot)) winDirectPortState.set(slot, false);
+      }
+    }
+    const bodyB64 = body !== null ? Buffer.from(JSON.stringify(body), "utf8").toString("base64") : "";
+    const ps = [
+      `$req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:17777${route}")`,
+      `$req.Method = "${method}"`,
+      `$req.Timeout = ${Math.max(2000, timeoutMs)}`,
+      bodyB64
+        ? `$req.ContentType = "application/json; charset=utf-8"; $b = [Convert]::FromBase64String("${bodyB64}"); $req.ContentLength = $b.Length; $s = $req.GetRequestStream(); $s.Write($b, 0, $b.Length); $s.Close()`
+        : "",
+      `try { $resp = $req.GetResponse() } catch [System.Net.WebException] { if ($_.Exception.Response) { $resp = $_.Exception.Response } else { throw } }`,
+      `$ms = New-Object System.IO.MemoryStream; $resp.GetResponseStream().CopyTo($ms); $resp.Close()`,
+      `[Console]::Out.WriteLine("__WINAGENT_B64__" + [Convert]::ToBase64String($ms.ToArray()))`,
+    ].filter(Boolean).join("; ");
+    const out = useFastPools
+      ? await getSshShell(slot, target).exec(ps, { timeoutMs: timeoutMs + 5000 })
+      : await sshExec({ host: "127.0.0.1", port: target.sshPort, user: target.sshUser, keyPath: cfg.keyPath, command: `powershell -NoProfile -Command ${shellQuote(ps)}`, timeoutMs: timeoutMs + 5000, execFileImpl });
+    const m = /__WINAGENT_B64__([A-Za-z0-9+/=]+)/.exec(String(out.stdout || ""));
+    if (!m) {
+      throw new Error(`Windows Session-1 Desktop Agent unreachable on ${slot}: ${(out.stderr || out.stdout || "").trim().slice(0, 200)}`);
+    }
+    const parsed = JSON.parse(Buffer.from(m[1], "base64").toString("utf8") || "{}");
+    return { ...parsed, transport: "win-agent-ssh" };
+  };
+
+  const linuxUiCall = async (slot, target, argv, { timeoutMs = 12_000 } = {}) => {
+    const cmd = `/usr/local/bin/vm-linux-ui.py ${argv.map(shellQuote).join(" ")}`;
+    const out = useFastPools
+      ? await getSshShell(slot, target).exec(cmd, { timeoutMs })
+      : await sshExec({ host: "127.0.0.1", port: target.sshPort, user: target.sshUser, keyPath: cfg.keyPath, command: cmd, timeoutMs, execFileImpl });
+    const txt = String(out.stdout || "").trim();
+    const jsonStart = txt.indexOf("{");
+    if (jsonStart < 0) throw new Error(`Linux UI helper failed on ${slot}: ${(out.stderr || txt).slice(0, 200)}`);
+    const parsed = JSON.parse(txt.slice(jsonStart));
+    return { ...parsed, transport: "linux-ui-ssh" };
+  };
+
+  const execSlotAction = async (slot, payload = {}) => {
+    const {
+      action, target, x, y, x2, y2, width, height, text, key, keys, command,
+      button = "left", after = "none", steps, direction, amount, dy,
+      app, url, bundle_id, bundleId, args, lines, filter, lat, lon,
+      subaction, mode, scope, max, compact, diff, ocr,
+    } = payload || {};
+    const pkgName = payload?.package || bundle_id || bundleId || app || "";
     const t = resolveSlotTarget(slot);
-    if (action !== "snapshot") bumpEpoch(slot);
+    const isReadOnly = READ_ONLY_ACTIONS.has(action) || (action === "clipboard" && (subaction === "get" || mode === "get" || (subaction !== "set" && mode !== "set" && text === undefined)));
+    if (!isReadOnly) bumpEpoch(slot);
+
     if (t.platform === "ios" || t.platform === "macos") {
-      if (action === "snapshot") return await t.driver.snapshot(t.phone);
-      if (action === "tap") return await t.driver.tap(t.phone, target, { after });
-      if (action === "click") return await t.driver.pointer(t.phone, { x, y, action: "click", button });
+      const pW = width || (t.platform === "macos" ? 1280 : 402);
+      const pH = height || (t.platform === "macos" ? 800 : 874);
+      if (action === "snapshot") return await t.driver.snapshot(t.phone, { compact: compact !== false, diff: Boolean(diff), ocr: Boolean(ocr), maxElements: Number(max) || 80 });
+      if (action === "foreground") {
+        if (t.platform === "ios") {
+          const [snap, procs] = await Promise.all([
+            t.driver.snapshot(t.phone, { compact: true }).catch(() => null),
+            t.driver.processes(t.phone).catch(() => ({ processes: [] })),
+          ]);
+          const firstLine = String(snap?.snapshot || "").split(/\r?\n/).find((l) => l.trim()) || "";
+          return { ok: true, platform: "ios", phone: t.phone, header: firstLine, process_count: (procs.processes || []).length, transport: snap?.transport || "hub-mcp" };
+        }
+        const procs = await t.driver.processes(t.phone);
+        const apps = (procs.processes || [])
+          .filter((p) => /\.app\/|Finder|Dock|Safari|Terminal|TextEdit|System Settings|oge-native/i.test(`${p.name || ""} ${p.path || ""}`))
+          .slice(0, 20);
+        return { ok: true, platform: "macos", phone: t.phone, apps, limitation: "foreground_window_inferred_from_processes_on_retail_macos", transport: procs.transport };
+      }
+      if (action === "tap") {
+        if (target) return await t.driver.tap(t.phone, target, { after });
+        if (Number.isFinite(Number(x)) && Number.isFinite(Number(y))) {
+          return t.platform === "ios"
+            ? await t.driver.tap(t.phone, `${Math.round(Number(x))},${Math.round(Number(y))}`, { after })
+            : await t.driver.pointer(t.phone, { x, y, width: pW, height: pH, action: "click", button });
+        }
+        throw Object.assign(new Error("tap requires target or x,y"), { status: 400, code: "invalid_action" });
+      }
+      if (action === "click") return await t.driver.pointer(t.phone, { x, y, width: pW, height: pH, action: "click", button });
+      if (action === "double_click") return await t.driver.pointer(t.phone, { x, y, width: pW, height: pH, action: "double-click", button });
+      if (action === "right_click") return await t.driver.pointer(t.phone, { x, y, width: pW, height: pH, action: "right-click", button: "right" });
+      if (action === "drag") return await t.driver.pointer(t.phone, { x, y, x2, y2, width: pW, height: pH, action: "drag", button, steps });
+      if (action === "swipe") return await t.driver.swipe(t.phone, { direction, x1: payload?.x1 ?? x, y1: payload?.y1 ?? y, x2, y2, after });
+      if (action === "scroll") return await t.driver.scroll(t.phone, { direction: direction || "down", amount: amount || 3, x, y, width: pW, height: pH, after });
       if (action === "type") return await t.driver.type(t.phone, text);
       if (action === "key") return await t.driver.key(t.phone, key);
+      if (action === "hotkey") return await t.driver.hotkey(t.phone, keys || key);
+      if (action === "button") return await t.driver.button(t.phone, payload?.name || key || "home", { ms: payload?.ms });
+      if (action === "launch") return await t.driver.launch(t.phone, { bundleId: pkgName, url, args, after });
+      if (action === "clipboard") {
+        const cAct = subaction || mode || (text !== undefined ? "set" : "get");
+        return await t.driver.clipboard(t.phone, { action: cAct, text });
+      }
+      if (action === "location") return await t.driver.location(t.phone, { action: subaction || "set", lat, lon });
+      if (action === "logs") return await t.driver.logs(t.phone, { bundleId: pkgName || "com.apple.Preferences", lines: lines || 50, filter });
+      if (action === "processes") return await t.driver.processes(t.phone);
+      if (action === "apps") return await t.driver.apps(t.phone);
+      if (action === "network") return await t.driver.network(t.phone, { lines: lines || 50 });
       if (action === "batch") return await t.driver.batch(t.phone, steps, { after });
       throw Object.assign(new Error(`unsupported x86sim action: ${action}`), { status: 400, code: "invalid_action" });
     }
-    if (t.platform === "windows" || t.platform === "linux") {
-      if (action === "click") {
-        const mOpts = { x, y, ...(width ? { width } : {}), ...(height ? { height } : {}), click: true, button };
-        return useFastPools ? await getQmpClient(slot, t.qmpSock).mouse(mOpts) : await qmpMouse(t.qmpSock, mOpts);
+
+    if (t.platform === "windows") {
+      if (action === "exec") {
+        return useFastPools
+          ? await getSshShell(slot, t).exec(command)
+          : await sshExec({ host: "127.0.0.1", port: t.sshPort, user: t.sshUser, keyPath: cfg.keyPath, command, execFileImpl });
+      }
+      if (action === "snapshot") return await winDesktopCall(slot, t, "GET", `/snapshot?max=${Math.max(5, Math.min(200, Math.trunc(Number(max) || 80)))}`);
+      if (action === "foreground") return await winDesktopCall(slot, t, "GET", "/foreground");
+      if (action === "logs") return await winDesktopCall(slot, t, "GET", `/logs?lines=${Math.max(1, Math.min(100, Math.trunc(Number(lines) || 20)))}`);
+      if (action === "processes" || action === "apps") return await winDesktopCall(slot, t, "GET", "/processes");
+      if (action === "clipboard") {
+        const cAct = subaction || mode || (text !== undefined ? "set" : "get");
+        return cAct === "set"
+          ? await winDesktopCall(slot, t, "POST", "/clipboard", { text: String(text ?? "") })
+          : await winDesktopCall(slot, t, "GET", "/clipboard");
+      }
+      if (action === "launch") return await winDesktopCall(slot, t, "POST", "/launch", { app: app || payload?.package || "", url: url || "", args: Array.isArray(args) ? args.join(" ") : (args || "") });
+      if (action === "tap" || action === "click") {
+        if (!useFastPools && !opts.winDesktopPreferAgent) {
+          const mOpts = { x, y, ...(width ? { width } : {}), ...(height ? { height } : {}), click: true, button };
+          return await qmpMouse(t.qmpSock, mOpts);
+        }
+        try {
+          return await winDesktopCall(slot, t, "POST", "/input", { action: "click", x, y, button });
+        } catch {
+          const mOpts = { x, y, ...(width ? { width } : {}), ...(height ? { height } : {}), click: true, button };
+          return useFastPools ? await getQmpClient(slot, t.qmpSock).mouse(mOpts) : await qmpMouse(t.qmpSock, mOpts);
+        }
+      }
+      if (action === "double_click") return await winDesktopCall(slot, t, "POST", "/input", { action: "double_click", x, y, button });
+      if (action === "right_click") return await winDesktopCall(slot, t, "POST", "/input", { action: "right_click", x, y, button: "right" });
+      if (action === "drag" || (action === "swipe" && Number.isFinite(Number(x2)) && Number.isFinite(Number(y2)))) {
+        return await winDesktopCall(slot, t, "POST", "/input", { action: "drag", x: payload?.x1 ?? x, y: payload?.y1 ?? y, x2, y2, button, steps: steps || 10 });
+      }
+      if (action === "scroll" || action === "swipe") {
+        return await winDesktopCall(slot, t, "POST", "/input", { action: "scroll", x: x ?? 960, y: y ?? 540, direction: direction || "down", amount: amount || 3, dy });
+      }
+      if (action === "type") return await winDesktopCall(slot, t, "POST", "/input", { action: "type", text: String(text ?? "") });
+      if (action === "key") {
+        if (!useFastPools && !opts.winDesktopPreferAgent) return await qmpSendKey(t.qmpSock, key);
+        try {
+          return await winDesktopCall(slot, t, "POST", "/input", { action: "key", key: String(key || "") });
+        } catch {
+          return useFastPools ? await getQmpClient(slot, t.qmpSock).sendKey(key) : await qmpSendKey(t.qmpSock, key);
+        }
+      }
+      if (action === "hotkey") return await winDesktopCall(slot, t, "POST", "/input", { action: "hotkey", keys: keys || key });
+      if (action === "button") {
+        const b = String(payload?.name || key || "home").toLowerCase();
+        if (b === "home") return await winDesktopCall(slot, t, "POST", "/input", { action: "hotkey", keys: "win+d" });
+        if (b === "back") return await winDesktopCall(slot, t, "POST", "/input", { action: "hotkey", keys: "alt+left" });
+        return await winDesktopCall(slot, t, "POST", "/input", { action: "key", key: "win" });
+      }
+      if (action === "network") {
+        const r = await execSlotAction(slot, { action: "exec", command: "(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Select-Object -First 25 LocalAddress,LocalPort,RemoteAddress,RemotePort) | ConvertTo-Json -Compress" });
+        return { ok: true, platform: "windows", connections: r.stdout.trim(), transport: r.transport };
+      }
+      throw Object.assign(new Error(`unsupported windows VM action: ${action}`), { status: 400, code: "invalid_action" });
+    }
+
+    if (t.platform === "linux") {
+      if (action === "exec") {
+        return useFastPools
+          ? await getSshShell(slot, t).exec(command)
+          : await sshExec({ host: "127.0.0.1", port: t.sshPort, user: t.sshUser, keyPath: cfg.keyPath, command, execFileImpl });
+      }
+      if (action === "snapshot") return await linuxUiCall(slot, t, ["snapshot", "--max", String(Math.max(5, Math.min(200, Math.trunc(Number(max) || 80))))]);
+      if (action === "foreground") return await linuxUiCall(slot, t, ["foreground"]);
+      if (action === "logs") return await linuxUiCall(slot, t, ["logs", "--lines", String(Math.max(1, Math.min(100, Math.trunc(Number(lines) || 25))))]);
+      if (action === "processes" || action === "apps") return await linuxUiCall(slot, t, ["processes"]);
+      if (action === "clipboard") {
+        const cAct = subaction || mode || (text !== undefined ? "set" : "get");
+        if (cAct === "set") {
+          const b64 = Buffer.from(String(text ?? ""), "utf8").toString("base64");
+          return await linuxUiCall(slot, t, ["clipboard-set", "--text-b64", b64]);
+        }
+        return await linuxUiCall(slot, t, ["clipboard-get"]);
+      }
+      if (action === "launch") {
+        const lArgs = ["launch"];
+        if (url) lArgs.push("--url", String(url));
+        else if (app || payload?.package) lArgs.push("--app", String(app || payload?.package));
+        if (Array.isArray(args)) lArgs.push(...args.map(String));
+        return await linuxUiCall(slot, t, lArgs);
+      }
+      if (action === "tap" || action === "click") {
+        if (!useFastPools) {
+          const mOpts = { x, y, ...(width ? { width } : {}), ...(height ? { height } : {}), click: true, button };
+          return await qmpMouse(t.qmpSock, mOpts);
+        }
+        try {
+          return await linuxUiCall(slot, t, ["click", "--x", String(Math.round(Number(x))), "--y", String(Math.round(Number(y))), "--button", String(button || "left"), "--count", "1"]);
+        } catch {
+          const mOpts = { x, y, ...(width ? { width } : {}), ...(height ? { height } : {}), click: true, button };
+          return await getQmpClient(slot, t.qmpSock).mouse(mOpts);
+        }
+      }
+      if (action === "double_click") {
+        return await linuxUiCall(slot, t, ["click", "--x", String(Math.round(Number(x))), "--y", String(Math.round(Number(y))), "--button", String(button || "left"), "--count", "2"]);
+      }
+      if (action === "right_click") {
+        return await linuxUiCall(slot, t, ["click", "--x", String(Math.round(Number(x))), "--y", String(Math.round(Number(y))), "--button", "right", "--count", "1"]);
+      }
+      if (action === "drag" || (action === "swipe" && Number.isFinite(Number(x2)) && Number.isFinite(Number(y2)))) {
+        return await linuxUiCall(slot, t, [
+          "drag",
+          "--x", String(Math.round(Number(payload?.x1 ?? x))), "--y", String(Math.round(Number(payload?.y1 ?? y))),
+          "--x2", String(Math.round(Number(x2))), "--y2", String(Math.round(Number(y2))),
+          "--steps", String(Math.max(2, Math.min(30, Math.trunc(Number(steps) || 10)))),
+        ]);
+      }
+      if (action === "scroll" || action === "swipe") {
+        return await linuxUiCall(slot, t, [
+          "scroll",
+          "--x", String(x !== undefined ? Math.round(Number(x)) : -1),
+          "--y", String(y !== undefined ? Math.round(Number(y)) : -1),
+          "--direction", String(direction || "down"),
+          "--amount", String(Math.max(1, Math.min(30, Math.trunc(Number(amount) || 3)))),
+        ]);
+      }
+      if (action === "type") {
+        const b64 = Buffer.from(String(text ?? ""), "utf8").toString("base64");
+        return await linuxUiCall(slot, t, ["type", "--text-b64", b64]);
       }
       if (action === "key") {
-        return useFastPools ? await getQmpClient(slot, t.qmpSock).sendKey(key) : await qmpSendKey(t.qmpSock, key);
-      }
-      if (action === "exec") {
-        if (useFastPools) {
-          return await getSshShell(slot, t).exec(command);
+        if (!useFastPools) return await qmpSendKey(t.qmpSock, key);
+        try {
+          return await linuxUiCall(slot, t, ["key", "--key", String(key || "")]);
+        } catch {
+          return await getQmpClient(slot, t.qmpSock).sendKey(key);
         }
-        return await sshExec({ host: "127.0.0.1", port: t.sshPort, user: t.sshUser, keyPath: cfg.keyPath, command, execFileImpl });
       }
-      throw Object.assign(new Error(`unsupported desktop VM action: ${action}`), { status: 400, code: "invalid_action" });
+      if (action === "hotkey") {
+        const combo = Array.isArray(keys) ? keys.join("+") : String(keys || key || "");
+        return await linuxUiCall(slot, t, ["hotkey", "--keys", combo]);
+      }
+      if (action === "button") {
+        const b = String(payload?.name || key || "home").toLowerCase();
+        if (b === "home") return await linuxUiCall(slot, t, ["hotkey", "--keys", "ctrl+alt+d"]);
+        if (b === "back") return await linuxUiCall(slot, t, ["hotkey", "--keys", "alt+left"]);
+        return await linuxUiCall(slot, t, ["key", "--key", "super"]);
+      }
+      if (action === "network") {
+        const r = await execSlotAction(slot, { action: "exec", command: "ss -Htnp state established | head -n 25" });
+        return { ok: true, platform: "linux", connections: r.stdout.trim(), transport: r.transport };
+      }
+      throw Object.assign(new Error(`unsupported linux VM action: ${action}`), { status: 400, code: "invalid_action" });
     }
+
     if (t.platform === "android") {
-      if (action === "exec") {
-        if (useFastPools) {
-          const r = await getAndroidShell(slot, t).exec(String(command || ""), { serial: t.serial, timeoutMs: 20_000 });
+      const adbShell = useFastPools ? getAndroidShell(slot, t) : null;
+      const runShell = async (cmd, timeoutMs = 20_000) => {
+        if (adbShell) {
+          const r = await adbShell.exec(String(cmd || ""), { serial: t.serial, timeoutMs });
           return { ok: r.exitCode === 0, exitCode: r.exitCode, serial: t.serial, stdout: String(r.stdout || ""), stderr: String(r.stderr || ""), transport: "persistent-adb" };
         }
-        const { stdout, stderr } = await execFileImpl(cfg.adbBin, ["-s", t.serial, "shell", String(command || "")], { timeout: 20_000 });
+        const { stdout, stderr } = await execFileImpl(cfg.adbBin, ["-s", t.serial, "shell", String(cmd || "")], { timeout: timeoutMs });
         return { ok: true, serial: t.serial, stdout: String(stdout || ""), stderr: String(stderr || ""), transport: "adb" };
+      };
+      if (action === "exec") return await runShell(command);
+      if (action === "snapshot") {
+        const xml = await dumpAndroidHierarchy({ adbBin: cfg.adbBin, serial: t.serial, adbShell });
+        const elements = parseUiHierarchy(xml, { maxElements: Math.max(5, Math.min(200, Math.trunc(Number(max) || 60))) });
+        return {
+          ok: true,
+          platform: "android",
+          serial: t.serial,
+          count: elements.length,
+          elements,
+          snapshot: formatElementTable(elements),
+          transport: adbShell ? "persistent-adb" : "adb",
+        };
       }
-      if (action === "tap") {
+      if (action === "foreground") {
+        const r = await runShell("dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | head -n 5", 8000);
+        const component = String(parseResumedActivity(r.stdout) || "");
+        const [pkg = "", activity = ""] = component.split("/");
+        return { ok: true, platform: "android", serial: t.serial, package: pkg, activity, component, raw: r.stdout.trim(), transport: r.transport };
+      }
+      if (action === "logs") {
+        const [logRes, crashRes] = await Promise.all([
+          readLogcat({ lines: Math.max(1, Math.min(200, Math.trunc(Number(lines) || 50))), filter: filter || "", adbBin: cfg.adbBin, serial: t.serial, adbShell }),
+          scanCrashAndAnr({ lines: 200, adbBin: cfg.adbBin, serial: t.serial, adbShell }),
+        ]);
+        return {
+          ok: true,
+          platform: "android",
+          serial: t.serial,
+          crashes: crashRes.crash_count || 0,
+          anrs: crashRes.anr_count || 0,
+          entries: logRes.lines || [],
+          count: (logRes.lines || []).length,
+          transport: adbShell ? "persistent-adb" : "adb",
+        };
+      }
+      if (action === "processes") {
+        const r = await runShell("ps -A -o PID,RSS,NAME | head -n 40", 8000);
+        const procs = r.stdout.trim().split(/\r?\n/).slice(1).map((l) => {
+          const p = l.trim().split(/\s+/);
+          return p.length >= 3 ? { pid: Number(p[0]), mem_mb: Math.round(Number(p[1]) / 1024), name: p.slice(2).join(" ") } : { raw: l };
+        });
+        return { ok: true, platform: "android", serial: t.serial, count: procs.length, processes: procs, transport: r.transport };
+      }
+      if (action === "apps") {
+        const res = await listPackages({ scope: scope || "all", adbBin: cfg.adbBin, serial: t.serial, adbShell });
+        return { ok: true, platform: "android", serial: t.serial, ...res };
+      }
+      if (action === "network") {
+        const r = await runShell("ip addr show wlan0; dumpsys connectivity | head -n 20", 8000);
+        return { ok: true, platform: "android", serial: t.serial, output: r.stdout.trim(), transport: r.transport };
+      }
+      if (action === "tap" || action === "click") {
         if (useFastPools && t.grpcPort) {
           await getAndroidGrpc(slot, t).tap(Math.round(Number(x)), Math.round(Number(y)));
           return { ok: true, serial: t.serial, x: Number(x), y: Number(y), transport: "android-grpc" };
@@ -743,13 +1061,68 @@ export function createVmFleetManager(opts = {}) {
         await execFileImpl(cfg.adbBin, ["-s", t.serial, "shell", "input", "tap", String(Math.round(Number(x))), String(Math.round(Number(y)))], { timeout: 10_000 });
         return { ok: true, serial: t.serial, x: Number(x), y: Number(y), transport: "adb" };
       }
+      if (action === "double_click" && useFastPools && t.grpcPort) {
+        await getAndroidGrpc(slot, t).doubleTap(Math.round(Number(x)), Math.round(Number(y)));
+        return { ok: true, serial: t.serial, action: "double_click", x: Number(x), y: Number(y), transport: "android-grpc" };
+      }
+      if (action === "right_click" && useFastPools && t.grpcPort) {
+        await getAndroidGrpc(slot, t).longPress(Math.round(Number(x)), Math.round(Number(y)));
+        return { ok: true, serial: t.serial, action: "long_press", x: Number(x), y: Number(y), transport: "android-grpc" };
+      }
+      if (action === "drag" && useFastPools && t.grpcPort) {
+        await getAndroidGrpc(slot, t).drag(Math.round(Number(payload?.x1 ?? x)), Math.round(Number(payload?.y1 ?? y)), Math.round(Number(x2)), Math.round(Number(y2)), { steps: steps || 12 });
+        return { ok: true, serial: t.serial, action: "drag", transport: "android-grpc" };
+      }
+      if ((action === "swipe" || action === "scroll") && useFastPools && t.grpcPort) {
+        let sx1 = Number(payload?.x1 ?? x), sy1 = Number(payload?.y1 ?? y), sx2 = Number(x2), sy2 = Number(y2);
+        if (![sx1, sy1, sx2, sy2].every(Number.isFinite)) {
+          const dir = String(direction || "up").toLowerCase();
+          if (dir === "up" || (action === "scroll" && dir === "down")) { sx1 = 270; sy1 = 720; sx2 = 270; sy2 = 240; }
+          else if (dir === "down" || (action === "scroll" && dir === "up")) { sx1 = 270; sy1 = 240; sx2 = 270; sy2 = 720; }
+          else if (dir === "left") { sx1 = 440; sy1 = 480; sx2 = 100; sy2 = 480; }
+          else { sx1 = 100; sy1 = 480; sx2 = 440; sy2 = 480; }
+        }
+        await getAndroidGrpc(slot, t).swipe(Math.round(sx1), Math.round(sy1), Math.round(sx2), Math.round(sy2), steps || 8);
+        return { ok: true, serial: t.serial, action, x1: sx1, y1: sy1, x2: sx2, y2: sy2, transport: "android-grpc" };
+      }
       if (action === "key" && useFastPools && t.grpcPort) {
         await getAndroidGrpc(slot, t).sendKey({ key: String(key || "") });
         return { ok: true, serial: t.serial, key: String(key || ""), transport: "android-grpc" };
       }
+      if (action === "button" && useFastPools && t.grpcPort) {
+        const mapped = ANDROID_BUTTON_MAP[String(payload?.name || key || "home").toLowerCase()] || String(payload?.name || key || "GoHome");
+        await getAndroidGrpc(slot, t).sendKey({ key: mapped });
+        return { ok: true, serial: t.serial, button: mapped, transport: "android-grpc" };
+      }
+      if (action === "hotkey" && useFastPools && t.grpcPort) {
+        const mapped = ANDROID_BUTTON_MAP[String(keys || key || "").toLowerCase()] || String(keys || key || "GoHome");
+        await getAndroidGrpc(slot, t).sendKey({ key: mapped });
+        return { ok: true, serial: t.serial, key: mapped, transport: "android-grpc" };
+      }
       if (action === "type" && useFastPools && t.grpcPort) {
-        await getAndroidGrpc(slot, t).typeText(String(text || ""), { adbSerial: t.serial, adbShell: getAndroidShell(slot, t) });
+        await getAndroidGrpc(slot, t).typeText(String(text || ""), { adbSerial: t.serial, adbShell });
         return { ok: true, serial: t.serial, typed: true, transport: "android-grpc" };
+      }
+      if (action === "launch") {
+        if (url) {
+          const r = await openAndroidUrl(String(url), { adbBin: cfg.adbBin, serial: t.serial, adbShell });
+          return { ok: true, serial: t.serial, url: String(url), ...r };
+        }
+        const r = await launchAndroidPackage(String(pkgName), { adbBin: cfg.adbBin, adbSerial: t.serial, adbShell });
+        return { ok: true, serial: t.serial, package: String(pkgName), ...r };
+      }
+      if (action === "clipboard" && useFastPools && t.grpcPort) {
+        const cAct = subaction || mode || (text !== undefined ? "set" : "get");
+        if (cAct === "set") {
+          await getAndroidGrpc(slot, t).setClipboard(String(text ?? ""));
+          return { ok: true, serial: t.serial, action: "set", length: String(text ?? "").length, transport: "android-grpc" };
+        }
+        const got = await getAndroidGrpc(slot, t).getClipboard();
+        return { ok: true, serial: t.serial, action: "get", text: got, transport: "android-grpc" };
+      }
+      if (action === "location" && useFastPools && t.grpcPort) {
+        await getAndroidGrpc(slot, t).setGps({ latitude: Number(lat), longitude: Number(lon) });
+        return { ok: true, serial: t.serial, lat: Number(lat), lon: Number(lon), transport: "android-grpc" };
       }
       throw Object.assign(new Error(`unsupported android vm action: ${action}`), { status: 400, code: "invalid_action" });
     }

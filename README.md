@@ -32,6 +32,7 @@ npm test                    # 全套单元与集成测试（含硬件 gRPC、QMP
 node benchmarks/rl_bench.mjs # 25 项 n252 KVM Android 15 吞吐、延迟与硬件 RPC 实机基准
 npm run e2e:android         # 10 项真机 Android 闭环验活（stdio MCP -> gRPC/Settings/Persona/SMS OTP -> Cairn 闭环）
 npm run e2e:5platforms      # 5 平台实机联调验活（Android/iOS/macOS/Win11/Linux 实时截屏 + 探测 + /vms HTTP 租约闭环）
+npm run audit:5platforms    # 5 平台全量 Action × Observation 信号矩阵实测（像素差分 / UI 树 / 前台 / 剪贴板 / 键鼠热键 / 崩溃日志）
 npm run eval:export         # 导出 benchmarks/ 40 场景 8 大类不透明盲测分片
 ```
 
@@ -121,6 +122,8 @@ node src/cli.mjs vm release ios-1 --by agent-a
 
 # 一键实机验证全部 5 平台在线 + 真截屏 + /vms HTTP 租约与并行 /vms/batch
 npm run e2e:5platforms
+# 全 5 平台全量 Action × Observation 信号矩阵实测（UI 树 / 前台 / 剪贴板 / 启动 / 键鼠 / 滚动 / 日志 / 进程）
+npm run audit:5platforms
 # 全 5 平台连接池与增量帧缓冲实机性能基准（对比冷路径加速比）
 npm run bench:5platforms
 ```
