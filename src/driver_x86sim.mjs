@@ -157,9 +157,9 @@ function createKeepAliveHttpClient(baseUrl, token) {
   return { request, close: () => agent.destroy() };
 }
 
-function spawnPipe(bin, args, inputBuf, { timeoutMs = 12_000, spawnImpl = spawn } = {}) {
+function spawnPipe(bin, args, inputBuf, { timeoutMs = 12_000, spawnImpl = spawn, env = undefined } = {}) {
   return new Promise((resolve, reject) => {
-    const p = spawnImpl(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const p = spawnImpl(bin, args, { stdio: ["pipe", "pipe", "pipe"], ...(env ? { env } : {}) });
     const outChunks = [];
     const errChunks = [];
     let settled = false;
@@ -188,6 +188,21 @@ function spawnPipe(bin, args, inputBuf, { timeoutMs = 12_000, spawnImpl = spawn 
   });
 }
 
+function findLocalTesseract() {
+  for (const c of [
+    process.env.MOBILE_SANDBOX_TESSERACT_BIN,
+    "/data01/vm-tools/bin/tesseract",
+    "/usr/bin/tesseract",
+    "/usr/local/bin/tesseract",
+  ].filter(Boolean)) {
+    try {
+      fs.accessSync(c, fs.constants.X_OK);
+      return c;
+    } catch {}
+  }
+  return "";
+}
+
 export function createX86SimDriver({
   sshHost = "127.0.0.1",
   sshPort = 0,
@@ -198,6 +213,7 @@ export function createX86SimDriver({
   hubTokenPath = "",
   preferHub = true,
   x86simBin = "x86sim",
+  tesseractBin = "",
   defaultWidth = 1280,
   defaultHeight = 800,
   env = {},
@@ -281,7 +297,12 @@ export function createX86SimDriver({
     return String(item?.text || "");
   };
 
+  const localTess = tesseractBin || findLocalTesseract();
   const ocrCache = new Map();
+  const retailNoAxPhones = new Set();
+  const retailNoTypePhones = new Set();
+  const procCache = new Map();
+  const PROC_CACHE_TTL_MS = 5000;
   const ocrImageBuffer = async (imgBuf, { maxElements = 80, coordScale = 1 } = {}) => {
     const hash = crypto.createHash("sha256").update(imgBuf).digest("hex").slice(0, 16);
     const cacheKey = `${hash}:${maxElements}:${coordScale}`;
@@ -290,6 +311,14 @@ export function createX86SimDriver({
     let els;
     if (ocrImpl) {
       els = parseTsvOcr(await ocrImpl(imgBuf), { maxElements, coordScale });
+    } else if (localTess) {
+      // Zero-SSH host-local tesseract (~70-110ms on n252 vs ~500-750ms over SSH to vm-14).
+      const { stdout } = await spawnPipe(localTess, ["stdin", "stdout", "--psm", "11", "tsv"], imgBuf, {
+        timeoutMs: 12_000,
+        spawnImpl,
+        env: { ...process.env, OMP_THREAD_LIMIT: "2" },
+      });
+      els = parseTsvOcr(stdout, { maxElements, coordScale });
     } else {
       const cmd = "OMP_THREAD_LIMIT=1 tesseract stdin stdout --psm 11 tsv 2>/dev/null";
       if (sshPort > 0) {
@@ -394,10 +423,10 @@ export function createX86SimDriver({
       return { ok: true, phone: clean, output: stdout.trim(), transport: "cli" };
     },
 
-    async snapshot(phone, { compact = true, diff = false, ocr = false, maxElements = 80 } = {}) {
+    async snapshot(phone, { compact = true, diff = false, ocr = false, maxElements = 80, includeProcesses = true } = {}) {
       const clean = validatePhoneName(phone);
-      let retailErr = "";
-      if (hasMcp()) {
+      let retailErr = retailNoAxPhones.has(clean) ? "cached_retail_no_ax" : "";
+      if (!retailErr && hasMcp()) {
         try {
           const r = await mcpCall("snapshot", {
             phone: clean,
@@ -411,15 +440,24 @@ export function createX86SimDriver({
           }
           if (r?.isError) {
             const errTxt = extractText(r).trim();
-            if (RETAIL_UNSUPPORTED_RE.test(errTxt)) retailErr = errTxt;
+            if (RETAIL_UNSUPPORTED_RE.test(errTxt)) {
+              retailErr = errTxt;
+              retailNoAxPhones.add(clean);
+            }
           }
         } catch {}
       }
       if (retailErr) {
-        // Retail macOS fast fallback: scale=3 (853x533 JPEG, 2.25x fewer pixels, scaled x1.5 back to 1280x800) + frame-hash cache + running GUI processes
+        // Retail macOS fast fallback: scale=3 (853x533 JPEG, 2.25x fewer pixels, scaled x1.5 back to 1280x800) + frame-hash cache + cached GUI processes
+        const cachedProc = procCache.get(clean);
+        const procPromise = !includeProcesses
+          ? Promise.resolve({ ok: true, processes: [] })
+          : (cachedProc && Date.now() - cachedProc.at < PROC_CACHE_TTL_MS)
+            ? Promise.resolve(cachedProc.res)
+            : driver.processes(clean).then((res) => { procCache.set(clean, { at: Date.now(), res }); return res; }).catch(() => ({ ok: false, processes: [] }));
         const [imgBuf, procRes] = await Promise.all([
-          driver.screenshot(clean, { format: "jpeg", scale: 3 }),
-          driver.processes(clean).catch(() => ({ ok: false, processes: [] })),
+          driver.screenshot(clean, { format: "jpeg", scale: 3, settle: false }),
+          procPromise,
         ]);
         const elements = await ocrImageBuffer(imgBuf, { maxElements, coordScale: 1.5 }).catch(() => []);
         const snapLines = elements.map((e) => `${e.ref} [${e.role}] "${e.name}" (${e.cx},${e.cy})`);
@@ -435,7 +473,7 @@ export function createX86SimDriver({
           elements,
           apps,
           snapshot: snapLines.join("\n"),
-          transport: "hub-mcp+ocr",
+          transport: localTess ? "hub-mcp+local-ocr" : "hub-mcp+ocr",
         };
       }
       const args = ["--phone", clean, "snapshot", ...(compact ? ["--compact"] : [])];
@@ -608,15 +646,17 @@ export function createX86SimDriver({
     async type(phone, text) {
       const clean = validatePhoneName(phone);
       const str = String(text ?? "");
-      let retailErr = "";
-      if (hasMcp()) {
+      let retailErr = retailNoTypePhones.has(clean) ? "cached_retail_no_type" : "";
+      if (!retailErr && hasMcp()) {
         try {
           const r = await mcpCall("type", { phone: clean, text: str }, { timeoutMs: 10_000 });
           if (r && !r.isError) return { ok: true, phone: clean, method: "native-type", output: extractText(r).trim(), transport: "hub-mcp" };
           if (r?.isError) {
             const errTxt = extractText(r).trim();
-            if (RETAIL_UNSUPPORTED_RE.test(errTxt)) retailErr = errTxt;
-            else return { ok: false, phone: clean, error: errTxt, transport: "hub-mcp" };
+            if (RETAIL_UNSUPPORTED_RE.test(errTxt)) {
+              retailErr = errTxt;
+              retailNoTypePhones.add(clean);
+            } else return { ok: false, phone: clean, error: errTxt, transport: "hub-mcp" };
           }
         } catch {}
       }

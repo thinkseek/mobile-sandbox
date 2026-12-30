@@ -274,7 +274,8 @@ async function auditMacos(fleet, slot) {
     ? (snap.data?.method === "ocr+processes" ? "FALLBACK_PASS" : "PASS")
     : "FAIL";
   record("snapshot_ui_tree", snapStatus, {
-    ms: snap.ms, warm_ms: snapWarm.ms, method: snap.data?.method, count: snap.data?.count || 0,
+    ms: snap.ms, warm_ms: snapWarm.ms, method: snap.data?.method, transport: snap.data?.transport, count: snap.data?.count || 0,
+    window_count: snap.data?.window_count || 0,
     foreground_app: snap.data?.foreground?.app || null,
     sample: (snap.data?.elements || []).slice(0, 5).map((e) => `${e.name}@(${e.cx},${e.cy})`),
   });
@@ -574,7 +575,7 @@ async function auditLinux(fleet, slot) {
   await sleep(400);
   const fgAfterClose = await fleet.execSlotAction(slot, { action: "foreground" });
   record("pointer_scroll_hotkey", clk.ok && dbl.ok && rclk.ok && sc.ok && drag.ok && hk.ok && !/terminal/i.test(String(fgAfterClose.wm_class || "")) ? "PASS" : "FAIL", {
-    click_ms: clk.ms, scroll_ms: sc.ms, hotkey_closed_terminal: !/terminal/i.test(String(fgAfterClose.wm_class || "")),
+    click_ms: clk.ms, scroll_ms: sc.ms, drag_ms: drag.ms, transport: clk.data?.transport, method: clk.data?.method, hotkey_closed_terminal: !/terminal/i.test(String(fgAfterClose.wm_class || "")),
   });
 
   // 7. Logs (journalctl + crash scan), Processes, Network, Exec

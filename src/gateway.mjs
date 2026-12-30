@@ -1058,9 +1058,10 @@ export function createSandboxGateway({
         const width = Number(urlObj.searchParams.get("width") || 0);
         const height = Number(urlObj.searchParams.get("height") || 0);
         const fresh = urlObj.searchParams.get("fresh") === "1" || urlObj.searchParams.get("fresh") === "true";
+        const settle = urlObj.searchParams.get("settle") === "1" || urlObj.searchParams.get("settle") === "true";
         const source = String(urlObj.searchParams.get("source") || "auto").toLowerCase();
         const frame = typeof fleetMgr.captureSlotFrame === "function"
-          ? await fleetMgr.captureSlotFrame(slotName, { format, width, height, fresh, source })
+          ? await fleetMgr.captureSlotFrame(slotName, { format, width, height, fresh, settle, source })
           : { buffer: await fleetMgr.captureSlotScreenshot(slotName), contentType: "image/png", format: "png", cached: false, transport: "default" };
         res.writeHead(200, {
           "Content-Type": frame.contentType || "image/png",

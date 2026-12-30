@@ -156,6 +156,7 @@ async function main() {
     const gw = createSandboxGateway({ host, port, vmFleetBackgroundRefreshMs: 2500 });
     await new Promise((r) => gw.server.listen(port, host, r));
     console.log(`mobile-sandbox gateway listening on http://${host}:${port}`);
+    gw.vmFleet?.prewarm?.().catch(() => {});
     for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { gw.close().then(() => process.exit(0)); });
     return;
   }

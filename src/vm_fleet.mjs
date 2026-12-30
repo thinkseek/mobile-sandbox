@@ -404,6 +404,7 @@ export function createVmFleetManager(opts = {}) {
   const sshShellPool = new Map();
   const winDirectPortState = new Map();
   const macDirectPortState = new Map();
+  const linuxDirectPortState = new Map();
   const activeRecorders = new Map();
   const lastSnapshotElements = new Map();
   const frameEpochs = new Map();
@@ -732,7 +733,7 @@ export function createVmFleetManager(opts = {}) {
     throw Object.assign(new Error(`unknown slot: ${slot}`), { status: 404, code: "slot_not_found" });
   };
 
-  const captureSlotFrame = async (slot, { format = "png", width = 0, height = 0, fresh = false, source = "auto" } = {}) => {
+  const captureSlotFrame = async (slot, { format = "png", width = 0, height = 0, fresh = false, settle = false, source = "auto" } = {}) => {
     const t = resolveSlotTarget(slot);
     const fmt = (format === "jpeg" || format === "rgb888") ? format : "png";
     const w = width > 0 ? Math.min(2560, Math.trunc(Number(width))) : 0;
@@ -750,7 +751,9 @@ export function createVmFleetManager(opts = {}) {
     let frame;
     if (t.platform === "ios" || t.platform === "macos") {
       const xFmt = fmt === "jpeg" ? "jpeg" : "png";
-      const buf = await t.driver.screenshot(t.phone, { format: xFmt, settle: Boolean(fresh) });
+      // Decouple `fresh` (bypass local frameCache) from `settle` (620ms animation wait):
+      // instant live framebuffer reads drop from ~675ms -> ~24-58ms while keeping opt-in `settle: true`.
+      const buf = await t.driver.screenshot(t.phone, { format: xFmt, settle: Boolean(settle) });
       frame = {
         buffer: buf,
         format: xFmt,
@@ -867,6 +870,28 @@ export function createVmFleetManager(opts = {}) {
     return { ...parsed, transport: "win-agent-ssh" };
   };
 
+  const linuxDesktopCall = async (slot, target, method, route, body = null, { timeoutMs = 12_000 } = {}) => {
+    if (!useFastPools && !opts.linuxDesktopPreferAgent) return null;
+    const directPort = target?.vmid ? 17700 + Number(target.vmid) : 0;
+    if (directPort <= 17700 || linuxDirectPortState.get(slot) === false) return null;
+    try {
+      const res = await fetchImpl(`http://127.0.0.1:${directPort}${route}`, {
+        method,
+        ...(body !== null ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      linuxDirectPortState.set(slot, true);
+      const parsed = await res.json();
+      return { ...parsed, transport: "linux-agent-http" };
+    } catch (err) {
+      const code = err?.cause?.code || err?.code || "";
+      if (!linuxDirectPortState.has(slot) && (code === "ECONNREFUSED" || code === "ECONNRESET" || /fetch failed/i.test(String(err?.message || "")))) {
+        linuxDirectPortState.set(slot, false);
+      }
+      return null;
+    }
+  };
+
   const linuxUiCall = async (slot, target, argv, { timeoutMs = 12_000 } = {}) => {
     const cmd = `/usr/local/bin/vm-linux-ui.py ${argv.map(shellQuote).join(" ")}`;
     const out = useFastPools
@@ -966,7 +991,7 @@ export function createVmFleetManager(opts = {}) {
       : path.join(artifactsDir, `rec-${slot}-${Date.now()}.mp4`);
     if (!outPath.endsWith(".mp4")) throw Object.assign(new Error("record output must end with .mp4"), { status: 400, code: "invalid_path" });
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
-    const firstFrame = await captureSlotFrame(slot, { format: "png", fresh: false });
+    const firstFrame = await captureSlotFrame(slot, { format: "png", fresh: true, settle: false });
     const proc = (opts.spawnImpl || spawn)(ffmpegBin, [
       "-y", "-loglevel", "error",
       "-f", "image2pipe", "-vcodec", "png", "-r", String(cleanFps), "-i", "pipe:0",
@@ -990,7 +1015,7 @@ export function createVmFleetManager(opts = {}) {
       if (rec.stopped || rec.busy || closed) return;
       rec.busy = true;
       try {
-        const f = await captureSlotFrame(slot, { format: "png", fresh: false });
+        const f = await captureSlotFrame(slot, { format: "png", fresh: true, settle: false });
         await pushFrame(f.buffer);
       } catch {} finally {
         rec.busy = false;
@@ -1152,6 +1177,8 @@ export function createVmFleetManager(opts = {}) {
         return await macosDesktopCall(slot, target, "POST", "/file/push", { remote_path: remotePath, content_base64: b64 }, { timeoutMs: 25_000 });
       }
       if (target.platform === "linux") {
+        const direct = await linuxDesktopCall(slot, target, "POST", "/file/push", { remote_path: remotePath, content_base64: b64 }, { timeoutMs: 25_000 });
+        if (direct) return direct;
         const dir = path.posix.dirname(remotePath);
         const cmd = `mkdir -p ${shellQuote(dir)} && printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(remotePath)}`;
         const r = await execSlotAction(slot, { action: "exec", command: cmd });
@@ -1176,14 +1203,22 @@ export function createVmFleetManager(opts = {}) {
     } else if (target.platform === "macos") {
       res = await macosDesktopCall(slot, target, "POST", "/file/pull", { remote_path: remotePath }, { timeoutMs: 25_000 });
     } else if (target.platform === "linux" || target.platform === "android") {
-      const cmd = `base64 -w0 ${shellQuote(remotePath)} 2>/dev/null || base64 ${shellQuote(remotePath)} | tr -d '\\r\\n'`;
-      const r = await execSlotAction(slot, { action: "exec", command: cmd });
-      const b64 = String(r.stdout || "").replace(/\s+/g, "");
-      if (!r.ok || !b64) {
-        return { ok: false, platform: target.platform, remote_path: remotePath, error: "file_not_found_or_empty" };
+      if (target.platform === "linux") {
+        const direct = await linuxDesktopCall(slot, target, "POST", "/file/pull", { remote_path: remotePath }, { timeoutMs: 25_000 });
+        if (direct) {
+          res = direct;
+        }
       }
-      const raw = Buffer.from(b64, "base64");
-      res = { ok: true, platform: target.platform, remote_path: remotePath, bytes: raw.length, content_base64: b64, transport: r.transport };
+      if (!res) {
+        const cmd = `base64 -w0 ${shellQuote(remotePath)} 2>/dev/null || base64 ${shellQuote(remotePath)} | tr -d '\\r\\n'`;
+        const r = await execSlotAction(slot, { action: "exec", command: cmd });
+        const b64 = String(r.stdout || "").replace(/\s+/g, "");
+        if (!r.ok || !b64) {
+          return { ok: false, platform: target.platform, remote_path: remotePath, error: "file_not_found_or_empty" };
+        }
+        const raw = Buffer.from(b64, "base64");
+        res = { ok: true, platform: target.platform, remote_path: remotePath, bytes: raw.length, content_base64: b64, transport: r.transport };
+      }
     } else {
       return { ok: false, platform: target.platform, error: "file_pull_unsupported_on_ios_without_app_container" };
     }
@@ -1248,12 +1283,36 @@ export function createVmFleetManager(opts = {}) {
         return await t.driver.saved(t.phone, { action: subaction || mode || "list", name: payload?.name || "", newPhone: payload?.new_phone || t.phone, replace: payload?.replace !== false });
       }
       if (action === "snapshot") {
+        if (t.platform === "macos") {
+          // Run local OCR snapshot + fast cached native CGWindowList (/windows ~10-20ms) in parallel,
+          // skipping slow 750ms sim_processes & 600ms lsappinfo forks on the hot snapshot path.
+          const [snap, winRes] = await Promise.all([
+            t.driver.snapshot(t.phone, { compact: compact !== false, diff: Boolean(diff), ocr: Boolean(ocr), maxElements: Number(max) || 80, includeProcesses: false }),
+            macosDesktopCall(slot, t, "GET", "/windows").catch(() => null),
+          ]);
+          const windows = Array.isArray(winRes?.windows) ? winRes.windows : [];
+          const frontWin = windows.find((w) => Number(w.layer) === 0 && w.owner) || windows[0] || null;
+          const fg = frontWin
+            ? { ok: true, platform: "macos", app: frontWin.owner, pid: frontWin.pid, title: frontWin.name || frontWin.owner, method: "cgwindowlist" }
+            : await macosDesktopCall(slot, t, "GET", "/foreground").catch(() => null);
+          const winEls = windows.map((w, i) => ({
+            ref: `@w${i + 1}`,
+            role: "window",
+            name: w.name ? `${w.owner}: ${w.name}` : w.owner,
+            owner: w.owner,
+            pid: w.pid,
+            x: w.x, y: w.y, w: w.w, h: w.h, cx: w.cx, cy: w.cy,
+          }));
+          const combined = [...(Array.isArray(snap?.elements) ? snap.elements : []), ...winEls];
+          if (combined.length) lastSnapshotElements.set(slot, combined);
+          return {
+            ...snap,
+            ...(fg?.ok ? { foreground: fg } : {}),
+            ...(windows.length ? { windows, window_count: windows.length } : {}),
+          };
+        }
         const snap = await t.driver.snapshot(t.phone, { compact: compact !== false, diff: Boolean(diff), ocr: Boolean(ocr), maxElements: Number(max) || 80 });
         if (Array.isArray(snap?.elements)) lastSnapshotElements.set(slot, snap.elements);
-        if (t.platform === "macos") {
-          const fg = await macosDesktopCall(slot, t, "GET", "/foreground").catch(() => null);
-          if (fg?.ok) return { ...snap, foreground: fg };
-        }
         return snap;
       }
       if (action === "foreground") {
@@ -1424,27 +1483,46 @@ export function createVmFleetManager(opts = {}) {
     if (t.platform === "linux") {
       if (action === "checkpoint") return await handleDesktopCheckpoint(slot, t, { subaction: subaction || mode || "list", name: payload?.name });
       if (action === "exec") {
+        const direct = await linuxDesktopCall(slot, t, "POST", "/exec", { command: String(command || "") }, { timeoutMs: 25_000 });
+        if (direct) return direct;
         return useFastPools
           ? await getSshShell(slot, t).exec(command)
           : await sshExec({ host: "127.0.0.1", port: t.sshPort, user: t.sshUser, keyPath: cfg.keyPath, command, execFileImpl });
       }
       if (action === "snapshot") {
-        const snap = await linuxUiCall(slot, t, ["snapshot", "--max", String(Math.max(5, Math.min(200, Math.trunc(Number(max) || 80))))]);
+        const mx = Math.max(5, Math.min(200, Math.trunc(Number(max) || 80)));
+        const snap = (await linuxDesktopCall(slot, t, "GET", `/snapshot?max=${mx}`))
+          || (await linuxUiCall(slot, t, ["snapshot", "--max", String(mx)]));
         if (Array.isArray(snap?.elements)) lastSnapshotElements.set(slot, snap.elements);
         return snap;
       }
-      if (action === "foreground") return await linuxUiCall(slot, t, ["foreground"]);
-      if (action === "logs") return await linuxUiCall(slot, t, ["logs", "--lines", String(Math.max(1, Math.min(100, Math.trunc(Number(lines) || 25))))]);
-      if (action === "processes" || action === "apps") return await linuxUiCall(slot, t, ["processes"]);
+      if (action === "foreground") {
+        return (await linuxDesktopCall(slot, t, "GET", "/foreground")) || (await linuxUiCall(slot, t, ["foreground"]));
+      }
+      if (action === "logs") {
+        const ln = Math.max(1, Math.min(100, Math.trunc(Number(lines) || 25)));
+        return (await linuxDesktopCall(slot, t, "GET", `/logs?lines=${ln}`)) || (await linuxUiCall(slot, t, ["logs", "--lines", String(ln)]));
+      }
+      if (action === "processes" || action === "apps") {
+        return (await linuxDesktopCall(slot, t, "GET", "/processes")) || (await linuxUiCall(slot, t, ["processes"]));
+      }
       if (action === "clipboard") {
         const cAct = subaction || mode || (text !== undefined ? "set" : "get");
         if (cAct === "set") {
+          const direct = await linuxDesktopCall(slot, t, "POST", "/clipboard", { text: String(text ?? "") });
+          if (direct) return direct;
           const b64 = Buffer.from(String(text ?? ""), "utf8").toString("base64");
           return await linuxUiCall(slot, t, ["clipboard-set", "--text-b64", b64]);
         }
-        return await linuxUiCall(slot, t, ["clipboard-get"]);
+        return (await linuxDesktopCall(slot, t, "GET", "/clipboard")) || (await linuxUiCall(slot, t, ["clipboard-get"]));
       }
       if (action === "launch") {
+        const direct = await linuxDesktopCall(slot, t, "POST", "/launch", {
+          app: app || payload?.package || "",
+          url: url || "",
+          args: Array.isArray(args) ? args.map(String) : [],
+        });
+        if (direct) return direct;
         const lArgs = ["launch"];
         if (url) lArgs.push("--url", String(url));
         else if (app || payload?.package) lArgs.push("--app", String(app || payload?.package));
@@ -1452,10 +1530,12 @@ export function createVmFleetManager(opts = {}) {
         return await linuxUiCall(slot, t, lArgs);
       }
       if (action === "tap" || action === "click") {
-        if (!useFastPools) {
+        if (!useFastPools && !opts.linuxDesktopPreferAgent) {
           const mOpts = { x, y, ...(width ? { width } : {}), ...(height ? { height } : {}), click: true, button };
           return withMatched(await qmpMouse(t.qmpSock, mOpts));
         }
+        const direct = await linuxDesktopCall(slot, t, "POST", "/input", { action: "click", x: Math.round(Number(x)), y: Math.round(Number(y)), button: String(button || "left"), count: 1 });
+        if (direct) return withMatched(direct);
         try {
           return withMatched(await linuxUiCall(slot, t, ["click", "--x", String(Math.round(Number(x))), "--y", String(Math.round(Number(y))), "--button", String(button || "left"), "--count", "1"]));
         } catch {
@@ -1464,34 +1544,42 @@ export function createVmFleetManager(opts = {}) {
         }
       }
       if (action === "double_click") {
+        const direct = await linuxDesktopCall(slot, t, "POST", "/input", { action: "double_click", x: Math.round(Number(x)), y: Math.round(Number(y)), button: String(button || "left"), count: 2 });
+        if (direct) return withMatched(direct);
         return withMatched(await linuxUiCall(slot, t, ["click", "--x", String(Math.round(Number(x))), "--y", String(Math.round(Number(y))), "--button", String(button || "left"), "--count", "2"]));
       }
       if (action === "right_click") {
+        const direct = await linuxDesktopCall(slot, t, "POST", "/input", { action: "right_click", x: Math.round(Number(x)), y: Math.round(Number(y)), button: "right", count: 1 });
+        if (direct) return withMatched(direct);
         return withMatched(await linuxUiCall(slot, t, ["click", "--x", String(Math.round(Number(x))), "--y", String(Math.round(Number(y))), "--button", "right", "--count", "1"]));
       }
       if (action === "drag" || (action === "swipe" && Number.isFinite(Number(x2)) && Number.isFinite(Number(y2)))) {
-        return await linuxUiCall(slot, t, [
-          "drag",
-          "--x", String(Math.round(Number(payload?.x1 ?? x))), "--y", String(Math.round(Number(payload?.y1 ?? y))),
-          "--x2", String(Math.round(Number(x2))), "--y2", String(Math.round(Number(y2))),
-          "--steps", String(Math.max(2, Math.min(30, Math.trunc(Number(steps) || 10)))),
-        ]);
+        const dx1 = Math.round(Number(payload?.x1 ?? x)), dy1 = Math.round(Number(payload?.y1 ?? y));
+        const dx2 = Math.round(Number(x2)), dy2 = Math.round(Number(y2));
+        const st = Math.max(2, Math.min(30, Math.trunc(Number(steps) || 10)));
+        const direct = await linuxDesktopCall(slot, t, "POST", "/input", { action: "drag", x: dx1, y: dy1, x2: dx2, y2: dy2, button: String(button || "left"), steps: st });
+        if (direct) return direct;
+        return await linuxUiCall(slot, t, ["drag", "--x", String(dx1), "--y", String(dy1), "--x2", String(dx2), "--y2", String(dy2), "--steps", String(st)]);
       }
       if (action === "scroll" || action === "swipe") {
-        return await linuxUiCall(slot, t, [
-          "scroll",
-          "--x", String(x !== undefined ? Math.round(Number(x)) : -1),
-          "--y", String(y !== undefined ? Math.round(Number(y)) : -1),
-          "--direction", String(direction || "down"),
-          "--amount", String(Math.max(1, Math.min(30, Math.trunc(Number(amount) || 3)))),
-        ]);
+        const sx = x !== undefined ? Math.round(Number(x)) : -1;
+        const sy = y !== undefined ? Math.round(Number(y)) : -1;
+        const sdir = String(direction || "down");
+        const samt = Math.max(1, Math.min(30, Math.trunc(Number(amount) || 3)));
+        const direct = await linuxDesktopCall(slot, t, "POST", "/input", { action: "scroll", x: sx, y: sy, direction: sdir, amount: samt });
+        if (direct) return direct;
+        return await linuxUiCall(slot, t, ["scroll", "--x", String(sx), "--y", String(sy), "--direction", sdir, "--amount", String(samt)]);
       }
       if (action === "type") {
+        const direct = await linuxDesktopCall(slot, t, "POST", "/input", { action: "type", text: String(text ?? "") });
+        if (direct) return direct;
         const b64 = Buffer.from(String(text ?? ""), "utf8").toString("base64");
         return await linuxUiCall(slot, t, ["type", "--text-b64", b64]);
       }
       if (action === "key") {
-        if (!useFastPools) return await qmpSendKey(t.qmpSock, key);
+        if (!useFastPools && !opts.linuxDesktopPreferAgent) return await qmpSendKey(t.qmpSock, key);
+        const direct = await linuxDesktopCall(slot, t, "POST", "/input", { action: "key", key: String(key || "") });
+        if (direct) return direct;
         try {
           return await linuxUiCall(slot, t, ["key", "--key", String(key || "")]);
         } catch {
@@ -1500,13 +1588,15 @@ export function createVmFleetManager(opts = {}) {
       }
       if (action === "hotkey") {
         const combo = Array.isArray(keys) ? keys.join("+") : String(keys || key || "");
+        const direct = await linuxDesktopCall(slot, t, "POST", "/input", { action: "hotkey", keys: combo });
+        if (direct) return direct;
         return await linuxUiCall(slot, t, ["hotkey", "--keys", combo]);
       }
       if (action === "button") {
         const b = String(payload?.name || key || "home").toLowerCase();
-        if (b === "home") return await linuxUiCall(slot, t, ["hotkey", "--keys", "ctrl+alt+d"]);
-        if (b === "back") return await linuxUiCall(slot, t, ["hotkey", "--keys", "alt+left"]);
-        return await linuxUiCall(slot, t, ["key", "--key", "super"]);
+        if (b === "home") return (await linuxDesktopCall(slot, t, "POST", "/input", { action: "hotkey", keys: "ctrl+alt+d" })) || (await linuxUiCall(slot, t, ["hotkey", "--keys", "ctrl+alt+d"]));
+        if (b === "back") return (await linuxDesktopCall(slot, t, "POST", "/input", { action: "hotkey", keys: "alt+left" })) || (await linuxUiCall(slot, t, ["hotkey", "--keys", "alt+left"]));
+        return (await linuxDesktopCall(slot, t, "POST", "/input", { action: "key", key: "super" })) || (await linuxUiCall(slot, t, ["key", "--key", "super"]));
       }
       if (action === "network") {
         const r = await execSlotAction(slot, { action: "exec", command: "ss -Htnp state established | head -n 25" });
@@ -1725,6 +1815,41 @@ export function createVmFleetManager(opts = {}) {
     frameCache.clear();
   };
 
+  // Non-blocking warm-up of VNC framebuffers, x86Sim MCP sessions, and idle Android MsUiDaemons
+  // so request #1 on the live gateway hits hot RAM/HTTP/daemon paths immediately (never touches BUSY slots).
+  const prewarm = async () => {
+    if (!useFastPools || closed) return { ok: true, skipped: true };
+    const warmed = [];
+    const status = await getFleetStatus().catch(() => null);
+    const busySet = new Set(
+      (status?.slots || [])
+        .filter((s) => /^BUSY|^IN_USE|^PA_PROD/.test(String(s.usage || "")))
+        .map((s) => s.slot),
+    );
+    const tasks = [];
+    for (const vmid of cfg.win11VmIds) {
+      const slot = `win11-${vmid}`;
+      tasks.push(
+        captureSlotFrame(slot, { format: "png", fresh: false }).then(() => warmed.push(`${slot}:vnc`)).catch(() => {}),
+      );
+    }
+    for (const lv of cfg.linuxVms.filter((x) => !x.role)) {
+      tasks.push(
+        captureSlotFrame(lv.slot, { format: "png", fresh: false }).then(() => warmed.push(`${lv.slot}:vnc`)).catch(() => {}),
+      );
+    }
+    tasks.push(iosDriver.listDevices().then(() => warmed.push("ios-hub")).catch(() => {}));
+    tasks.push(macosDriver.listDevices().then(() => warmed.push("macos-hub")).catch(() => {}));
+    for (const idx of cfg.androidPoolSlots) {
+      const slot = `android-a${idx}`;
+      if (busySet.has(slot)) continue;
+      const d = getAndroidUiDaemon(slot);
+      if (d?.warmUp) tasks.push(d.warmUp().then(() => warmed.push(`${slot}:ui-daemon`)).catch(() => {}));
+    }
+    await Promise.allSettled(tasks);
+    return { ok: true, warmed, skipped_busy: [...busySet] };
+  };
+
   return {
     cfg,
     iosDriver,
@@ -1737,6 +1862,7 @@ export function createVmFleetManager(opts = {}) {
     captureSlotScreenshot,
     execSlotAction,
     execBatch,
+    prewarm,
     close,
   };
 }
