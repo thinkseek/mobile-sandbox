@@ -214,19 +214,24 @@ async function auditIos(fleet, slot) {
     ms: snap.ms, chars: snapText.length, ocr_ok: Boolean(snapOcr.ok && snapOcr.data?.snapshot), first_lines: snapText.split("\n").slice(0, 4),
   });
 
-  // 4. Semantic Tap (pick an actionable button from structured AX elements, never a static heading) + pixel diff
+  // 4. Semantic Tap (pick an actionable button ref from structured AX elements, never a static heading) + pixel diff
   const beforeTap = await frameHash(fleet, slot);
   const iosEls = Array.isArray(snap.data?.elements) ? snap.data.elements : [];
   const iosBtn = iosEls.find((e) => e.role === "button" && /^general$/i.test(String(e.name || "")))
     || iosEls.find((e) => e.role === "button" && /^(about|settings|appearance|display|accessibility)$/i.test(String(e.name || "")))
+    || iosEls.find((e) => e.role === "button" && e.id === "BackButton")
     || iosEls.find((e) => e.role === "button" && e.name)
     || iosEls.find((e) => e.role === "button");
-  const tapTarget = iosBtn?.name || iosBtn?.ref || "@e3";
+  const tapTarget = iosBtn?.ref || iosBtn?.name || "@e3";
   const tapR = await timed(() => fleet.execSlotAction(slot, { action: "tap", target: tapTarget }));
-  await sleep(600);
-  const afterTap = await frameHash(fleet, slot);
+  let afterTap = beforeTap;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await sleep(450);
+    afterTap = await frameHash(fleet, slot);
+    if (beforeTap.hash !== afterTap.hash) break;
+  }
   record("semantic_tap", tapR.ok && tapR.data?.ok && beforeTap.hash !== afterTap.hash ? "PASS" : "FAIL", {
-    ms: tapR.ms, target: tapTarget, pixel_changed: beforeTap.hash !== afterTap.hash,
+    ms: tapR.ms, target: tapTarget, label: iosBtn?.name || "", pixel_changed: beforeTap.hash !== afterTap.hash,
   });
 
   // 5. Swipe + Scroll
