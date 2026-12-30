@@ -8684,9 +8684,18 @@ test("5-platform v4 extreme perf: Linux direct HTTP agent, macOS CGWindowList + 
     assert.equal(mWinClk.matched.cy, 300);
     assert.equal(macPtrCalls[0].opts.x, 250);
 
-    // prewarm returns cleanly in non-pool mode
+    // prewarm returns cleanly in non-pool mode, and parseEstablishedCounts excludes gateway's own pooled VNC sockets
     const pw = await fleet.prewarm();
     assert.equal(pw.ok, true);
+    const { parseEstablishedCounts } = await import("../src/vm_fleet.mjs");
+    const ssSample = [
+      `0 0 127.0.0.1:5921 127.0.0.1:51000 users:(("qemu-system-x86",pid=900,fd=12))`,
+      `0 0 127.0.0.1:51000 127.0.0.1:5921 users:(("node",pid=${process.pid},fd=22))`,
+      `0 0 127.0.0.1:5921 127.0.0.1:52000 users:(("qemu-system-x86",pid=900,fd=13))`,
+      `0 0 127.0.0.1:52000 127.0.0.1:5921 users:(("vncviewer",pid=99999,fd=5))`,
+    ].join("\n");
+    const connMap = parseEstablishedCounts(ssSample);
+    assert.equal(connMap.get(5921), 1, "gateway's own prewarm VNC socket must be excluded while external viewer counts");
   } finally {
     fleet.close();
   }

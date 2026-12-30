@@ -162,18 +162,20 @@ export function parseSystemdBatch(stdout, unitNames = []) {
   return out;
 }
 
-export function parseEstablishedCounts(ssOutput) {
+export function parseEstablishedCounts(ssOutput, { ignorePids = [process.pid] } = {}) {
   const counts = new Map();
-  const peerSelfQemu = new Set();
+  const peerSelf = new Set();
   const lines = String(ssOutput || "").split("\n");
   const loopRe = /^(?:127\.0\.0\.1|\[::1\]|::ffff:127\.0\.0\.1):(\d+)$/;
+  const pidRes = (ignorePids || []).filter((p) => Number.isInteger(p) && p > 0).map((p) => `pid=${p},`);
   for (const line of lines) {
     const parts = line.trim().split(/\s+/);
     if (parts.length < 5) continue;
     const [, , localAddr, peerAddr, proc] = parts;
-    if (proc.includes("qemu-system")) {
+    const isIgnoredClient = proc.includes("qemu-system") || pidRes.some((tag) => proc.includes(tag));
+    if (isIgnoredClient) {
       const m = loopRe.exec(peerAddr);
-      if (m) peerSelfQemu.add(`${m[1]}|${localAddr}`);
+      if (m) peerSelf.add(`${m[1]}|${localAddr}`);
     }
   }
   for (const line of lines) {
@@ -182,7 +184,7 @@ export function parseEstablishedCounts(ssOutput) {
     const [, , localAddr, peerAddr] = parts;
     const m = loopRe.exec(localAddr);
     if (!m) continue;
-    if (peerSelfQemu.has(`${m[1]}|${peerAddr}`)) continue;
+    if (peerSelf.has(`${m[1]}|${peerAddr}`)) continue;
     const p = Number(m[1]);
     counts.set(p, (counts.get(p) || 0) + 1);
   }
