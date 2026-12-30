@@ -26,7 +26,14 @@ Get-NetAdapter | ForEach-Object {
     Disable-NetAdapterLso -Name $_.Name -IPv4 -IPv6 -ErrorAction SilentlyContinue
 }
 
-# 2. Keep 1080p console active: disable power/sleep/lock + ensure RDP-disconnect tscon task exists
+# 2. High Performance power plan, disable software DWM blur/animations & background bloat, keep 1080p console active
+powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null | Out-Null
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name EnableTransparency -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
+foreach ($svc in @("WSearch", "DiagTrack", "SysMain", "wuauserv", "MapsBroker", "WerSvc")) {
+    Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue
+}
+Add-MpPreference -ExclusionPath "C:\Windows\Temp","C:\ProgramData\vm-pool","C:\Users" -ErrorAction SilentlyContinue
+Set-MpPreference -ScanAvgCPULoadFactor 5 -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
 powercfg /change standby-timeout-ac 0 | Out-Null
 powercfg /change monitor-timeout-ac 0 | Out-Null
 powercfg /change hibernate-timeout-ac 0 | Out-Null

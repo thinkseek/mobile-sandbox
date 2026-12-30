@@ -246,6 +246,8 @@ EOF
     [[ -n "$ram" ]] || ram="${VM_RAM:-16G}"
     [[ -n "$nested" ]] || nested="${VM_NESTED:-0}"
     [[ -n "$extra_fwds" ]] || extra_fwds="${VM_EXTRA_FWDS:-}"
+    virtio_mode="${VM_VIRTIO:-0}"
+    vga_mode="${VM_VGA:-}"
     if [[ -f "$dir/qemu.pid" ]] && kill -0 "$(cat "$dir/qemu.pid")" 2>/dev/null; then
       die "vm-$id already running (pid $(cat "$dir/qemu.pid"))"
     fi
@@ -282,16 +284,47 @@ EOF
         -device "virtio-rng-pci,rng=rng0"
       )
       net_dev="virtio-net-pci"
+      [[ -n "$vga_mode" ]] || vga_mode="virtio"
       [[ -n "$seed_iso" ]] && extra_args+=(-drive "file=$seed_iso,media=cdrom,readonly=on")
       [[ -z "$seed_iso" && -f "$dir/seed.iso" ]] && extra_args+=(-drive "file=$dir/seed.iso,media=cdrom,readonly=on")
     else
       code_fd="$OVMF_CODE"
       machine_arg="q35,accel=kvm,smm=on"
       cpu_arg="host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer,hv_tlbflush,hv_ipi,hv_frequencies,hv_stimer_direct,hv_reset,hv_runtime"
-      drive_args=(
-        -drive "file=$dir/disk.qcow2,format=qcow2,if=ide,cache=none,aio=native,discard=unmap,detect-zeroes=unmap"
-      )
-      net_dev="e1000e"
+      if [[ "$virtio_mode" == "1" ]]; then
+        drive_args=(
+          -object "iothread,id=iothread0"
+          -drive "file=$dir/disk.qcow2,format=qcow2,if=none,id=hd0,cache=none,aio=native,discard=unmap,detect-zeroes=unmap"
+          -device "virtio-blk-pci,drive=hd0,iothread=iothread0,num-queues=4,bootindex=1"
+          -object "rng-random,filename=/dev/urandom,id=rng0"
+          -device "virtio-rng-pci,rng=rng0"
+        )
+        net_dev="virtio-net-pci"
+        [[ -n "$vga_mode" ]] || vga_mode="virtio"
+      elif [[ "$virtio_mode" == "probe" ]]; then
+        [[ -f "$dir/virtio-probe.img" ]] || "$QEMU_IMG" create -f raw "$dir/virtio-probe.img" 1M >/dev/null
+        drive_args=(
+          -object "iothread,id=iothread0"
+          -drive "file=$dir/disk.qcow2,format=qcow2,if=ide,cache=none,aio=native,discard=unmap,detect-zeroes=unmap"
+          -drive "file=$dir/virtio-probe.img,format=raw,if=none,id=vprobe0"
+          -device "virtio-blk-pci,drive=vprobe0,iothread=iothread0"
+          -object "rng-random,filename=/dev/urandom,id=rng0"
+          -device "virtio-rng-pci,rng=rng0"
+        )
+        net_dev="virtio-net-pci"
+        [[ -n "$vga_mode" ]] || vga_mode="virtio"
+      else
+        drive_args=(
+          -drive "file=$dir/disk.qcow2,format=qcow2,if=ide,cache=none,aio=native,discard=unmap,detect-zeroes=unmap"
+        )
+        net_dev="e1000e"
+        [[ -n "$vga_mode" ]] || vga_mode="std"
+      fi
+    fi
+    if [[ "$vga_mode" == "virtio" ]]; then
+      vga_arg="virtio-vga,edid=on,xres=1920,yres=1080,max_hostmem=268435456"
+    else
+      vga_arg="VGA,vgamem_mb=64,edid=on,xres=1920,yres=1080"
     fi
     [[ -S "$dir/tpm/swtpm-sock" ]] && extra_args+=(-chardev "socket,id=chrtpm,path=$dir/tpm/swtpm-sock" -tpmdev "emulator,id=tpm0,chardev=chrtpm" -device "tpm-crb,tpmdev=tpm0")
     rm -f "$dir/qmp.sock"
@@ -305,7 +338,7 @@ EOF
       -drive "if=pflash,format=raw,readonly=on,file=$code_fd"
       -drive "if=pflash,format=raw,file=$dir/vars.fd"
       "${drive_args[@]}"
-      -device VGA,vgamem_mb=64,edid=on,xres=1920,yres=1080
+      -device "$vga_arg"
       -usb -device usb-tablet
       -netdev "$netdev_arg"
       -device "${net_dev},netdev=net0"
