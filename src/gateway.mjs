@@ -44,6 +44,7 @@ import { UiHierarchyDaemon, fastHierarchyEnabled, resolveHierarchyDumper } from 
 import { PersistentAdbShell } from "./adb_shell.mjs";
 import { RlEnvironmentManager, decodeBinaryRlPayload, encodeBinaryRlPayload } from "./rl_env.mjs";
 export { decodeBinaryRlPayload, encodeBinaryRlPayload };
+import { MultiOsRlEnvManager } from "./vm_rl_env.mjs";
 import { launchAndroidPackage, runVerifiedLoop, runVisionTask, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
 import { captureAndroidEvidence } from "./evidence_collector.mjs";
 import { normalizeVerifyConfig, verifyTask } from "./verifier.mjs";
@@ -485,6 +486,7 @@ export function createSandboxGateway({
     frameCacheMs: vmFleetFrameCacheMs,
     backgroundRefreshMs: vmFleetBackgroundRefreshMs,
   });
+  const vmRlEnv = new MultiOsRlEnvManager({ fleetMgr });
   if (vlmReasoningEffort !== undefined && vlmReasoningEffort !== null && typeof vlmReasoningEffort !== "string") {
     throw new Error("invalid vlmReasoningEffort: must be a string (none|minimal|low|medium|high)");
   }
@@ -1094,6 +1096,7 @@ export function createSandboxGateway({
         const b = await readJsonBody(req);
         const owner = String(b.by || getRequestOwner(req, b, urlObj) || "").trim();
         const r = fleetMgr.releaseSlot(b.slot, { by: owner, force: Boolean(b.force) });
+        if (r.ok) vmRlEnv.clearSlot(b.slot);
         return sendJson(res, r.status || (r.ok ? 200 : 409), r);
       }
       if (method === "GET" && (pathname === "/vms/frame.png" || pathname === "/vms/frame")) {
@@ -1155,6 +1158,51 @@ export function createSandboxGateway({
         }
         const out = await fleetMgr.execBatch(b.ops);
         return sendJson(res, out.ok ? 200 : 207, out);
+      }
+      if (pathname.startsWith("/vms/env/")) {
+        const sub = pathname.slice("/vms/env/".length);
+        if (method === "GET" && sub === "stats") {
+          return sendJson(res, 200, vmRlEnv.getStats());
+        }
+        if (method === "GET" && sub === "trajectory") {
+          const slotName = String(urlObj.searchParams.get("slot") || "").trim();
+          const owner = getRequestOwner(req, null, urlObj);
+          const deniedVm = checkVmRouteLease(slotName, owner);
+          if (deniedVm) return sendJson(res, deniedVm.status, deniedVm.body);
+          return sendJson(res, 200, vmRlEnv.getTrajectory(slotName));
+        }
+        if (method === "POST" && (sub === "reset" || sub === "step" || sub === "observe")) {
+          const b = await readJsonBody(req);
+          const slotName = String(b.slot || urlObj.searchParams.get("slot") || "").trim();
+          const owner = getRequestOwner(req, b, urlObj);
+          const deniedVm = checkVmRouteLease(slotName, owner);
+          if (deniedVm) return sendJson(res, deniedVm.status, deniedVm.body);
+          const binaryOut = wantsBinaryRlResponse(req, b);
+          const r = sub === "reset"
+            ? await vmRlEnv.reset(slotName, b, { binaryFrame: binaryOut })
+            : sub === "step"
+              ? await vmRlEnv.step(slotName, b, { binaryFrame: binaryOut })
+              : await vmRlEnv.observe(slotName, b, { binaryFrame: binaryOut });
+          if (binaryOut) {
+            return sendBinaryRl(res, 200, r);
+          }
+          return sendJson(res, 200, r);
+        }
+        if (method === "POST" && sub === "batch") {
+          const b = await readJsonBody(req);
+          const headerOwner = getRequestOwner(req, b, urlObj);
+          if (Array.isArray(b.ops)) {
+            for (const item of b.ops) {
+              const slotName = String(item?.slot || "").trim();
+              const itemOwner = String(item?.owner || item?.by || headerOwner || "").trim();
+              const deniedVm = checkVmRouteLease(slotName, itemOwner);
+              if (deniedVm) return sendJson(res, deniedVm.status, deniedVm.body);
+            }
+          }
+          const binaryOut = wantsBinaryRlResponse(req, b);
+          const out = await vmRlEnv.batch(b.ops, { binaryFrame: binaryOut });
+          return binaryOut ? sendBinaryRl(res, out.ok ? 200 : 207, out) : sendJson(res, out.ok ? 200 : 207, out);
+        }
       }
       if (method === "POST" && pathname === "/env/batch") {
         const b = await readJsonBody(req);
@@ -1707,5 +1755,5 @@ export function createSandboxGateway({
       server.closeAllConnections?.();
     });
   };
-  return { server, slots, close, rlEnv, vmFleet: fleetMgr };
+  return { server, slots, close, rlEnv, vmRlEnv, vmFleet: fleetMgr };
 }

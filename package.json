@@ -24,6 +24,8 @@
     "./desktop": "./src/driver_desktop.mjs",
     "./x86sim": "./src/driver_x86sim.mjs",
     "./vm-contract": "./src/vm_contract.mjs",
+    "./vm-verifier": "./src/vm_verifier.mjs",
+    "./vm-rl": "./src/vm_rl_env.mjs",
     "./vm-fleet": "./src/vm_fleet.mjs",
     "./vault": "./src/vault.mjs",
     "./verifier": "./src/verifier.mjs",

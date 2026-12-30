@@ -12,6 +12,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
@@ -53,19 +54,20 @@ import {
   resolveNorm1000Coords,
   resolveSlotViewport,
 } from "./vm_contract.mjs";
+import { captureVerifyBaseline, verifySlotWithCairn } from "./vm_verifier.mjs";
 
 const execFileAsync = promisify(execFile);
 
 export { PLATFORM_CAPABILITIES, getPlatformCapabilities };
 export const VM_PLATFORMS = Object.freeze(["android", "ios", "macos", "windows", "linux"]);
 export const VM_CONTROL_ACTIONS = Object.freeze([
-  "capabilities", "screenshot", "snapshot", "foreground",
+  "capabilities", "baseline", "screenshot", "snapshot", "foreground",
   "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
   "type", "key", "hotkey", "button", "launch", "clipboard", "location",
   "logs", "processes", "apps", "network",
   "checkpoint", "verify", "record", "file_push", "file_pull", "exec", "batch",
 ]);
-const READ_ONLY_ACTIONS = new Set(["capabilities", "snapshot", "foreground", "logs", "processes", "apps", "network", "verify", "file_pull"]);
+const READ_ONLY_ACTIONS = new Set(["capabilities", "baseline", "snapshot", "foreground", "logs", "processes", "apps", "network", "verify", "file_pull"]);
 const INTERACTIVE_WRITE_ACTIONS = new Set(["tap", "click", "double_click", "right_click", "swipe", "scroll", "drag", "type", "key", "hotkey", "button", "launch"]);
 const CHECKPOINT_NAME_RE = /^[a-zA-Z0-9._-]{1,48}$/;
 const MAX_FILE_TRANSFER_BYTES = 8 * 1024 * 1024;
@@ -241,46 +243,69 @@ export function sumProcTreeStats(psOutput, rootPid) {
   return { cpu_pct: Math.round(cpu * 10) / 10, ram_mib: Math.round(rssKb / 1024) };
 }
 
-export function defaultFleetCatalog({ vmToolsDir = process.env.MOBILE_SANDBOX_VM_TOOLS_DIR || "/data01/vm-tools" } = {}) {
-  const keyPath = path.join(vmToolsDir, "keys/vm_ed25519");
-  return {
-    vmToolsDir,
+export function defaultFleetCatalog({ vmToolsDir = process.env.MOBILE_SANDBOX_VM_TOOLS_DIR || "/data01/vm-tools", fleetConfigPath = "" } = {}) {
+  const cfgFile = String(fleetConfigPath || process.env.MOBILE_SANDBOX_FLEET_CONFIG || "").trim();
+  const autoFile = path.join(vmToolsDir, "fleet.json");
+  let external = null;
+  const resolvedCfgFile = cfgFile || (fs.existsSync(autoFile) ? autoFile : "");
+  if (resolvedCfgFile && fs.existsSync(resolvedCfgFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(resolvedCfgFile, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) external = parsed;
+    } catch (err) {
+      if (cfgFile) throw Object.assign(new Error(`invalid fleet config ${cfgFile}: ${err.message}`), { status: 500, code: "invalid_fleet_config" });
+    }
+  }
+  const effectiveDir = String(external?.vmToolsDir || vmToolsDir);
+  const keyPath = String(external?.keyPath || path.join(effectiveDir, "keys/vm_ed25519"));
+  const hostName = String(external?.hostName || process.env.MOBILE_SANDBOX_HOST_NAME || "n252");
+  const sshUser = String(external?.sshUser || process.env.MOBILE_SANDBOX_SSH_USER || "tiger");
+  const winSshUser = String(external?.winSshUser || process.env.MOBILE_SANDBOX_WIN_SSH_USER || "Administrator");
+  const base = {
+    hostName,
+    sshUser,
+    winSshUser,
+    vmToolsDir: effectiveDir,
     keyPath,
-    leasesFile: path.join(vmToolsDir, "state/leases.json"),
-    adbBin: process.env.MOBILE_SANDBOX_ADB || findAdbBin() || "/data01/android-dev/sdk/platform-tools/adb",
-    mobileSandboxUrl: process.env.MOBILE_SANDBOX_URL || "http://127.0.0.1:8796",
+    leasesFile: String(external?.leasesFile || path.join(effectiveDir, "state/leases.json")),
+    adbBin: String(external?.adbBin || process.env.MOBILE_SANDBOX_ADB || findAdbBin() || "/data01/android-dev/sdk/platform-tools/adb"),
+    mobileSandboxUrl: String(external?.mobileSandboxUrl || process.env.MOBILE_SANDBOX_URL || "http://127.0.0.1:8796"),
     iosHost: {
       sshPort: 22213,
       hubUrl: process.env.MOBILE_SANDBOX_IOS_HUB_URL || "http://127.0.0.1:7380",
       hubToken: process.env.MOBILE_SANDBOX_IOS_HUB_TOKEN || "",
-      hubTokenPath: path.join(vmToolsDir, "keys/x86sim-ios-hub.txt"),
+      hubTokenPath: path.join(effectiveDir, "keys/x86sim-ios-hub.txt"),
       pool: "ios",
       slots: ["ios-1", "ios-2", "ios-3", "ios-4"],
+      ...(external?.iosHost || {}),
     },
     macosHost: {
       sshPort: 22214,
       hubUrl: process.env.MOBILE_SANDBOX_MACOS_HUB_URL || "http://127.0.0.1:7381",
       hubToken: process.env.MOBILE_SANDBOX_MACOS_HUB_TOKEN || "",
-      hubTokenPath: path.join(vmToolsDir, "keys/x86sim-macos-hub.txt"),
+      hubTokenPath: path.join(effectiveDir, "keys/x86sim-macos-hub.txt"),
       env: { X86SIM_RETAIL_GPU: "1" },
       slots: ["macos-1", "macos-2"],
+      ...(external?.macosHost || {}),
     },
-    androidProd: [
+    androidProd: Array.isArray(external?.androidProd) ? external.androidProd : [
       { slot: "android-u1", id: "u1", unit: "pa-phone-u1.service", os: "Android 15 Play", adbPort: 5564, grpcPort: 8554 },
       { slot: "android-u2", id: "u2", unit: "pa-phone-u2.service", os: "Android 15 Play", adbPort: 5566, grpcPort: 8556 },
     ],
-    androidPoolSlots: [1, 2, 3, 4],
-    win11VmIds: [21, 22],
-    linuxVms: [
+    androidPoolSlots: Array.isArray(external?.androidPoolSlots) ? external.androidPoolSlots : [1, 2, 3, 4],
+    win11VmIds: Array.isArray(external?.win11VmIds) ? external.win11VmIds : [21, 22],
+    linuxVms: Array.isArray(external?.linuxVms) ? external.linuxVms : [
       { vmid: 11, slot: "linux-11", os: "Debian 12 XFCE+KVM", role: "" },
       { vmid: 13, slot: "linux-13", os: "Debian 13 iOS-Hub", role: "HOSTS_4x_IOS27" },
       { vmid: 14, slot: "linux-14", os: "Debian 13 macOS-Hub", role: "HOSTS_2x_MACOS27" },
     ],
-    arm64Remote: [
+    arm64Remote: Array.isArray(external?.arm64Remote) ? external.arm64Remote : [
       { slot: "arm64-1", host: "n199", unit: "n199:arm64-vm@1", endpoint: "n199:127.0.0.1:22301" },
       { slot: "arm64-2", host: "n199", unit: "n199:arm64-vm@2", endpoint: "n199:127.0.0.1:22302" },
     ],
+    ...(resolvedCfgFile && external ? { configFile: resolvedCfgFile } : {}),
   };
+  return base;
 }
 
 export function loadLeases(leasesFile, { nowMs = Date.now(), strict = false } = {}) {
@@ -457,6 +482,8 @@ export function createVmFleetManager(opts = {}) {
     ...(cfg.arm64Remote || []).map((r) => r.slot),
   ]);
   const lastViewportBySlot = new Map();
+  const slotBaselines = new Map();
+  const checkpointLocks = new Set();
   const isDirectPortCooling = (map, slot) => {
     const st = map.get(slot);
     return Boolean(st && st.ok === false && Date.now() < st.retryAfter);
@@ -645,12 +672,13 @@ export function createVmFleetManager(opts = {}) {
       slots.push({ slot, host, platform, os: osName, unit, state, cpu_pct, ram_mib, active_conns, lease, usage, endpoint, _baseUsage: baseUsage });
     };
 
+    const hostLabel = cfg.hostName || os.hostname();
     for (const p of cfg.androidProd) {
       const u = unitOf(p.unit);
       const st = sumProcTreeStats(psOut, u.pid);
       const vmState = msSlots.get(p.id)?.vm_state || (adbOnline.has(`emulator-${p.adbPort}`) ? "ONLINE" : "");
       pushSlot({
-        slot: p.slot, host: "n252", platform: "android", os: p.os, unit: p.unit, state: u.state,
+        slot: p.slot, host: hostLabel, platform: "android", os: p.os, unit: p.unit, state: u.state,
         ...st, endpoint: `adb:${p.adbPort} grpc:${p.grpcPort}`, extra: vmState ? `PA_PROD(${vmState})` : "PA_PROD",
       });
     }
@@ -664,7 +692,7 @@ export function createVmFleetManager(opts = {}) {
       const st = sumProcTreeStats(psOut, u.pid);
       const extra = adbOnline.has(`emulator-${adbP}`) ? "" : (u.state === "active" ? "BOOTING" : "");
       pushSlot({
-        slot: `android-a${idx}`, host: "n252", platform: "android", os: "Android 16.1 (36.1)", unit, state: u.state,
+        slot: `android-a${idx}`, host: hostLabel, platform: "android", os: "Android 16.1 (36.1)", unit, state: u.state,
         ...st, ports: [grpcP], endpoint: `adb:${adbP} grpc:${grpcP}`, extra,
       });
     }
@@ -674,7 +702,7 @@ export function createVmFleetManager(opts = {}) {
       const pl = iosPoolMap.get(name) || {};
       const extra = pl.holder ? `POOL_TAKEN(${pl.holder})` : "";
       pushSlot({
-        slot: name, host: "n252(vm-13)", platform: "ios",
+        slot: name, host: `${hostLabel}(vm-13)`, platform: "ios",
         os: `${dev.os || "iOS 27.2"} ${dev.model || "iPhone 17 Pro"}`,
         unit: "vm-13:x86sim-pool", state: dev.state || "offline",
         cpu_pct: Math.round(Number(dev.cpu_pct || 0) * 10) / 10,
@@ -686,7 +714,7 @@ export function createVmFleetManager(opts = {}) {
     for (const name of cfg.macosHost.slots) {
       const dev = macMap.get(name) || {};
       pushSlot({
-        slot: name, host: "n252(vm-14)", platform: "macos",
+        slot: name, host: `${hostLabel}(vm-14)`, platform: "macos",
         os: `${dev.os || "macOS 27.3.1"} M1`,
         unit: "vm-14:x86sim-macos", state: dev.state || "offline",
         cpu_pct: Math.round(Number(dev.cpu_pct || 0) * 10) / 10,
@@ -703,7 +731,7 @@ export function createVmFleetManager(opts = {}) {
       const st = sumProcTreeStats(psOut, u.pid);
       const sshP = 22200 + vmid, rdpP = 33900 + vmid, vncP = 5900 + vmid;
       pushSlot({
-        slot: `win11-${vmid}`, host: "n252", platform: "windows", os: "Win11 24H2 LTSC", unit, state: u.state,
+        slot: `win11-${vmid}`, host: hostLabel, platform: "windows", os: "Win11 24H2 LTSC", unit, state: u.state,
         ...st, ports: [sshP, rdpP, vncP], endpoint: `ssh:${sshP} rdp:${rdpP} vnc:${vncP}`,
       });
     }
@@ -716,7 +744,7 @@ export function createVmFleetManager(opts = {}) {
       const st = sumProcTreeStats(psOut, u.pid);
       const sshP = 22200 + lv.vmid, rdpP = 33900 + lv.vmid, vncP = 5900 + lv.vmid;
       pushSlot({
-        slot: lv.slot, host: "n252", platform: "linux", os: lv.os, unit, state: u.state,
+        slot: lv.slot, host: hostLabel, platform: "linux", os: lv.os, unit, state: u.state,
         ...st, ports: [sshP, rdpP, vncP], endpoint: `ssh:${sshP} rdp:${rdpP} vnc:${vncP}`, extra: lv.role,
       });
     }
@@ -804,7 +832,7 @@ export function createVmFleetManager(opts = {}) {
         vmid: id,
         sshPort: 22200 + id,
         vncPort: 5900 + id,
-        sshUser: "Administrator",
+        sshUser: cfg.winSshUser || "Administrator",
         qmpSock: path.join(cfg.vmToolsDir, `instances/vm-${id}/qmp.sock`),
       };
     }
@@ -817,7 +845,7 @@ export function createVmFleetManager(opts = {}) {
         vmid: id,
         sshPort: 22200 + id,
         vncPort: 5900 + id,
-        sshUser: "tiger",
+        sshUser: cfg.sshUser || "tiger",
         isHostVm: Boolean(lv?.role),
         role: lv?.role || "",
         qmpSock: path.join(cfg.vmToolsDir, `instances/vm-${id}/qmp.sock`),
@@ -1172,7 +1200,41 @@ export function createVmFleetManager(opts = {}) {
     return { ok: true, slot, recording: true, path: outPath, fps: cleanFps, max_secs: maxSec };
   };
 
-  const handleDesktopCheckpoint = async (slot, target, { subaction = "list", name = "" } = {}) => {
+  const atomicCopyFile = async (src, dst) => {
+    const tmp = `${dst}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      await fs.promises.copyFile(src, tmp, fs.constants.COPYFILE_FICLONE);
+    } catch {
+      await fs.promises.copyFile(src, tmp);
+    }
+    await fs.promises.rename(tmp, dst);
+  };
+
+  const waitForDesktopReady = async (slot, target, { timeoutMs = 60_000 } = {}) => {
+    const start = Date.now();
+    const deadline = start + Math.max(2000, Math.min(120_000, Number(timeoutMs) || 60_000));
+    const directPort = 17700 + Number(target.vmid || 0);
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetchImpl(`http://127.0.0.1:${directPort}/health`, {
+          headers: agentHeaders(false),
+          signal: AbortSignal.timeout(2000),
+        });
+        if (res.ok) {
+          const j = await res.json().catch(() => null);
+          if (j?.ok) {
+            if (target.platform === "windows") markDirectPortOk(winDirectPortState, slot);
+            else markDirectPortOk(linuxDirectPortState, slot);
+            return { ready: true, ready_ms: Date.now() - start, health: j };
+          }
+        }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 800));
+    }
+    return { ready: false, ready_ms: Date.now() - start };
+  };
+
+  const handleDesktopCheckpoint = async (slot, target, { subaction = "list", name = "", wait_ready = true, ready_timeout_ms = 60_000 } = {}) => {
     const act = String(subaction || "list").toLowerCase();
     const instDir = path.join(cfg.vmToolsDir, `instances/vm-${target.vmid}`);
     const cpRoot = path.join(instDir, "checkpoints");
@@ -1185,123 +1247,100 @@ export function createVmFleetManager(opts = {}) {
         try { meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8")); } catch {}
         let bytes = 0;
         try { bytes = fs.statSync(path.join(dir, "disk.qcow2")).size; } catch {}
-        return { name: n, bytes, created_at: meta.created_at || null };
+        return { name: n, bytes, qmp_frozen: Boolean(meta.qmp_frozen), created_at: meta.created_at || null };
       });
       return { ok: true, slot, platform: target.platform, count: checkpoints.length, checkpoints };
     }
     const cleanName = String(name || "").trim();
     if (!CHECKPOINT_NAME_RE.test(cleanName)) throw Object.assign(new Error(`invalid checkpoint name: ${name}`), { status: 400, code: "invalid_checkpoint_name" });
-    const cpDir = path.join(cpRoot, cleanName);
-    if (act === "delete") {
-      const existed = fs.existsSync(cpDir);
-      if (existed) fs.rmSync(cpDir, { recursive: true, force: true });
-      return { ok: true, slot, platform: target.platform, action: "delete", name: cleanName, deleted: existed };
+    if (checkpointLocks.has(slot)) {
+      throw Object.assign(new Error(`checkpoint operation already in progress for ${slot}`), { status: 409, code: "checkpoint_busy", slot });
     }
-    if (act === "save") {
-      // Flush guest filesystem buffers before copying the CoW overlay disk
-      const flushCmd = target.platform === "windows" ? "Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue" : "sync";
-      await execSlotAction(slot, { action: "exec", command: flushCmd }).catch(() => {});
-      fs.mkdirSync(cpDir, { recursive: true });
-      const srcDisk = path.join(instDir, "disk.qcow2");
-      const srcVars = path.join(instDir, "vars.fd");
-      await fs.promises.copyFile(srcDisk, path.join(cpDir, "disk.qcow2"));
-      if (fs.existsSync(srcVars)) await fs.promises.copyFile(srcVars, path.join(cpDir, "vars.fd"));
-      const bytes = fs.statSync(path.join(cpDir, "disk.qcow2")).size;
-      fs.writeFileSync(path.join(cpDir, "meta.json"), `${JSON.stringify({ slot, platform: target.platform, name: cleanName, bytes, created_at: nowIso() }, null, 2)}\n`);
-      return { ok: true, slot, platform: target.platform, action: "save", name: cleanName, bytes };
+    checkpointLocks.add(slot);
+    try {
+      const cpDir = path.join(cpRoot, cleanName);
+      if (act === "delete") {
+        const existed = fs.existsSync(cpDir);
+        if (existed) fs.rmSync(cpDir, { recursive: true, force: true });
+        return { ok: true, slot, platform: target.platform, action: "delete", name: cleanName, deleted: existed };
+      }
+      if (act === "save") {
+        // Flush guest buffers, freeze vCPUs via QMP `stop` (prevents qcow2 L1/L2 tearing),
+        // atomically copy disk+vars, and always resume via QMP `cont`.
+        const flushCmd = target.platform === "windows" ? "Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue" : "sync";
+        await execSlotAction(slot, { action: "exec", command: flushCmd }).catch(() => {});
+        fs.mkdirSync(cpDir, { recursive: true });
+        const srcDisk = path.join(instDir, "disk.qcow2");
+        const srcVars = path.join(instDir, "vars.fd");
+        let qmpFrozen = false;
+        let qmpClient = null;
+        if (fs.existsSync(target.qmpSock)) {
+          try {
+            qmpClient = useFastPools ? getQmpClient(slot, target.qmpSock) : new PersistentQmpClient(target.qmpSock);
+            await qmpClient.stop({ timeoutMs: 5000 });
+            qmpFrozen = true;
+          } catch {}
+        }
+        try {
+          await atomicCopyFile(srcDisk, path.join(cpDir, "disk.qcow2"));
+          if (fs.existsSync(srcVars)) await atomicCopyFile(srcVars, path.join(cpDir, "vars.fd"));
+        } finally {
+          if (qmpFrozen && qmpClient) {
+            await qmpClient.cont({ timeoutMs: 5000 }).catch(() => {});
+            if (!useFastPools) qmpClient.close();
+          }
+        }
+        const bytes = fs.statSync(path.join(cpDir, "disk.qcow2")).size;
+        fs.writeFileSync(path.join(cpDir, "meta.json"), `${JSON.stringify({ slot, platform: target.platform, name: cleanName, bytes, qmp_frozen: qmpFrozen, created_at: nowIso() }, null, 2)}\n`);
+        return { ok: true, slot, platform: target.platform, action: "save", name: cleanName, bytes, qmp_frozen: qmpFrozen };
+      }
+      if (act === "restore") {
+        const cpDisk = path.join(cpDir, "disk.qcow2");
+        if (!fs.existsSync(cpDisk)) throw Object.assign(new Error(`checkpoint not found: ${cleanName}`), { status: 404, code: "checkpoint_not_found" });
+        const unit = `vm-pool@${target.vmid}.service`;
+        qmpPool.get(slot)?.close(); qmpPool.delete(slot);
+        vncPool.get(slot)?.close(); vncPool.delete(slot);
+        sshShellPool.get(slot)?.close(); sshShellPool.delete(slot);
+        winDirectPortState.delete(slot);
+        linuxDirectPortState.delete(slot);
+        lastSnapshotElements.delete(slot);
+        slotBaselines.delete(slot);
+        const stopRes = await runCmd("systemctl", ["--user", "stop", unit], { timeoutMs: 45_000, execFileImpl });
+        if (!stopRes.ok) {
+          throw Object.assign(new Error(`failed to stop ${unit} before restore: ${stopRes.stderr || stopRes.stdout}`), { status: 500, code: "checkpoint_stop_failed" });
+        }
+        await atomicCopyFile(cpDisk, path.join(instDir, "disk.qcow2"));
+        if (fs.existsSync(path.join(cpDir, "vars.fd"))) {
+          await atomicCopyFile(path.join(cpDir, "vars.fd"), path.join(instDir, "vars.fd"));
+        }
+        const startRes = await runCmd("systemctl", ["--user", "start", unit], { timeoutMs: 30_000, execFileImpl });
+        if (!startRes.ok) {
+          throw Object.assign(new Error(`failed to start ${unit} after restore: ${startRes.stderr || startRes.stdout}`), { status: 500, code: "checkpoint_start_failed" });
+        }
+        const shouldWait = wait_ready !== false && !opts.execFileImpl;
+        const readiness = shouldWait
+          ? await waitForDesktopReady(slot, target, { timeoutMs: ready_timeout_ms })
+          : { ready: true, ready_ms: 0, skipped: true };
+        return {
+          ok: readiness.ready,
+          slot,
+          platform: target.platform,
+          action: "restore",
+          name: cleanName,
+          unit,
+          ready: readiness.ready,
+          ready_ms: readiness.ready_ms,
+        };
+      }
+      throw Object.assign(new Error(`invalid checkpoint subaction: ${subaction}`), { status: 400, code: "invalid_action" });
+    } finally {
+      checkpointLocks.delete(slot);
     }
-    if (act === "restore") {
-      const cpDisk = path.join(cpDir, "disk.qcow2");
-      if (!fs.existsSync(cpDisk)) throw Object.assign(new Error(`checkpoint not found: ${cleanName}`), { status: 404, code: "checkpoint_not_found" });
-      const unit = `vm-pool@${target.vmid}.service`;
-      // Release pooled connections and stale caches before stopping VM
-      qmpPool.get(slot)?.close(); qmpPool.delete(slot);
-      vncPool.get(slot)?.close(); vncPool.delete(slot);
-      sshShellPool.get(slot)?.close(); sshShellPool.delete(slot);
-      winDirectPortState.delete(slot);
-      linuxDirectPortState.delete(slot);
-      lastSnapshotElements.delete(slot);
-      const stopRes = await runCmd("systemctl", ["--user", "stop", unit], { timeoutMs: 45_000, execFileImpl });
-      if (!stopRes.ok) {
-        throw Object.assign(new Error(`failed to stop ${unit} before restore: ${stopRes.stderr || stopRes.stdout}`), { status: 500, code: "checkpoint_stop_failed" });
-      }
-      await fs.promises.copyFile(cpDisk, path.join(instDir, "disk.qcow2"));
-      if (fs.existsSync(path.join(cpDir, "vars.fd"))) {
-        await fs.promises.copyFile(path.join(cpDir, "vars.fd"), path.join(instDir, "vars.fd"));
-      }
-      const startRes = await runCmd("systemctl", ["--user", "start", unit], { timeoutMs: 30_000, execFileImpl });
-      if (!startRes.ok) {
-        throw Object.assign(new Error(`failed to start ${unit} after restore: ${startRes.stderr || startRes.stdout}`), { status: 500, code: "checkpoint_start_failed" });
-      }
-      return { ok: true, slot, platform: target.platform, action: "restore", name: cleanName, unit };
-    }
-    throw Object.assign(new Error(`invalid checkpoint subaction: ${subaction}`), { status: 400, code: "invalid_action" });
   };
 
   const handleVerify = async (slot, target, payload = {}) => {
-    const expFg = String(payload.expected_foreground || "").trim();
-    const expUi = Array.isArray(payload.expected_ui_text) ? payload.expected_ui_text.map(String).filter(Boolean) : [];
-    const forbUi = Array.isArray(payload.forbidden_ui_text) ? payload.forbidden_ui_text.map(String).filter(Boolean) : [];
-    const expClip = payload.expected_clipboard !== undefined ? String(payload.expected_clipboard) : null;
-    const reqNoCrash = payload.require_no_crash !== false;
-    const beforeHash = String(payload.before_frame_hash || "").trim();
-
-    const [fgRes, snapRes, clipRes, logRes, frameRes] = await Promise.all([
-      expFg ? execSlotAction(slot, { action: "foreground" }).catch((e) => ({ ok: false, error: e.message })) : Promise.resolve(null),
-      (expUi.length || forbUi.length) ? execSlotAction(slot, { action: "snapshot", max: 80 }).catch((e) => ({ ok: false, error: e.message })) : Promise.resolve(null),
-      expClip !== null ? execSlotAction(slot, { action: "clipboard", subaction: "get" }).catch((e) => ({ ok: false, error: e.message })) : Promise.resolve(null),
-      reqNoCrash ? execSlotAction(slot, { action: "logs", lines: 30 }).catch((e) => ({ ok: false, error: e.message })) : Promise.resolve(null),
-      beforeHash ? captureSlotFrame(slot, { format: "png", fresh: true }).catch((e) => ({ error: e.message })) : Promise.resolve(null),
-    ]);
-
-    const checks = {};
-    const failed = [];
-    const mark = (k, passed, detail = {}) => {
-      checks[k] = { ok: Boolean(passed), ...detail };
-      if (!passed) failed.push(k);
-    };
-
-    if (expFg) {
-      const fgHay = [fgRes?.package, fgRes?.activity, fgRes?.process, fgRes?.title, fgRes?.app, fgRes?.bundle_id, fgRes?.wm_class, fgRes?.header]
-        .filter(Boolean).join(" ").toLowerCase();
-      mark("expected_foreground", Boolean(fgRes?.ok && fgHay.includes(expFg.toLowerCase())), { expected: expFg, actual: fgHay.slice(0, 160) });
-    }
-    if (expUi.length || forbUi.length) {
-      const uiHay = [
-        String(snapRes?.snapshot || ""),
-        ...(snapRes?.elements || []).map((e) => `${e.name || ""} ${e.text || ""} ${e.desc || ""} ${e.value || ""}`),
-      ].join("\n").toLowerCase();
-      if (expUi.length) {
-        const missing = expUi.filter((t) => !uiHay.includes(t.toLowerCase()));
-        mark("expected_ui_text", Boolean(snapRes?.ok && missing.length === 0), { expected: expUi, missing });
-      }
-      if (forbUi.length) {
-        const present = forbUi.filter((t) => uiHay.includes(t.toLowerCase()));
-        mark("forbidden_ui_text_absent", Boolean(snapRes?.ok && present.length === 0), { forbidden: forbUi, present });
-      }
-    }
-    if (expClip !== null) {
-      const actualClip = String(clipRes?.text ?? "");
-      mark("expected_clipboard", Boolean(clipRes?.ok && actualClip.includes(expClip)), { expected: expClip, actual: actualClip.slice(0, 160) });
-    }
-    if (reqNoCrash) {
-      const crashes = Number(logRes?.crashes || 0);
-      const anrs = Number(logRes?.anrs || 0);
-      mark("no_crash", Boolean(logRes?.ok !== false && crashes === 0 && anrs === 0), { crashes, anrs });
-    }
-    if (beforeHash) {
-      const afterHash = frameRes?.buffer ? crypto.createHash("sha256").update(frameRes.buffer).digest("hex").slice(0, 16) : "";
-      mark("pixel_changed", Boolean(afterHash && afterHash !== beforeHash), { before: beforeHash, after: afterHash });
-    }
-
-    return {
-      ok: true,
-      verdict: failed.length === 0 ? "pass" : "fail",
-      platform: target.platform,
-      slot,
-      checks,
-      failed_checks: failed,
-    };
+    const baseline = payload?.baseline || slotBaselines.get(slot) || null;
+    return await verifySlotWithCairn(slot, target, payload, { execSlotAction, captureSlotFrame, baseline });
   };
 
   const resolveTransferLocalPath = (rawPath, { allowMissing = false } = {}) => {
@@ -1434,6 +1473,11 @@ export function createVmFleetManager(opts = {}) {
     const pkgName = payload?.package || bundle_id || bundleId || app || "";
 
     if (action === "capabilities") return getCapabilities(slot);
+    if (action === "baseline") {
+      const b = await captureVerifyBaseline(slot, t, { execSlotAction, captureSlotFrame });
+      slotBaselines.set(slot, b);
+      return b;
+    }
     if (action === "verify") return await handleVerify(slot, t, payload);
     if (action === "record") return await handleRecord(slot, { subaction: subaction || mode || "status", out: payload?.out, fps: payload?.fps, max_secs: payload?.max_secs });
     if (action === "file_push" || action === "file_pull") return await handleFileTransfer(slot, t, action, payload);
@@ -1642,7 +1686,15 @@ export function createVmFleetManager(opts = {}) {
         }
         return await t.driver.logs(t.phone, { bundleId: pkgName || "com.apple.Preferences", lines: lines || 50, filter });
       }
-      if (action === "processes") return await t.driver.processes(t.phone);
+      if (action === "processes") {
+        if (t.platform === "macos") {
+          try {
+            const p = await macosDesktopCall(slot, t, "GET", "/processes");
+            if (p?.ok) return p;
+          } catch {}
+        }
+        return await t.driver.processes(t.phone);
+      }
       if (action === "apps") {
         if (t.platform === "macos") {
           try { return await macosDesktopCall(slot, t, "GET", "/apps"); } catch {}
@@ -1665,7 +1717,7 @@ export function createVmFleetManager(opts = {}) {
     }
 
     if (t.platform === "windows") {
-      if (action === "checkpoint") return await handleDesktopCheckpoint(slot, t, { subaction: subaction || mode || "list", name: payload?.name });
+      if (action === "checkpoint") return await handleDesktopCheckpoint(slot, t, { subaction: subaction || mode || "list", name: payload?.name, wait_ready: payload?.wait_ready, ready_timeout_ms: payload?.ready_timeout_ms });
       if (action === "exec") {
         return useFastPools
           ? await getSshShell(slot, t).exec(command)
@@ -1730,7 +1782,7 @@ export function createVmFleetManager(opts = {}) {
     }
 
     if (t.platform === "linux") {
-      if (action === "checkpoint") return await handleDesktopCheckpoint(slot, t, { subaction: subaction || mode || "list", name: payload?.name });
+      if (action === "checkpoint") return await handleDesktopCheckpoint(slot, t, { subaction: subaction || mode || "list", name: payload?.name, wait_ready: payload?.wait_ready, ready_timeout_ms: payload?.ready_timeout_ms });
       if (action === "exec") {
         const direct = await linuxDesktopCall(slot, t, "POST", "/exec", { command: String(command || "") }, { timeoutMs: 25_000 });
         if (direct) return direct;

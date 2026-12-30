@@ -8,7 +8,7 @@ export const PLATFORM_CAPABILITIES = Object.freeze({
   android: Object.freeze({
     platform: "android",
     actions: Object.freeze([
-      "capabilities", "screenshot", "snapshot", "foreground",
+      "capabilities", "baseline", "screenshot", "snapshot", "foreground",
       "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
       "type", "key", "hotkey", "button", "launch", "clipboard", "location",
       "logs", "processes", "apps", "network",
@@ -22,7 +22,7 @@ export const PLATFORM_CAPABILITIES = Object.freeze({
   ios: Object.freeze({
     platform: "ios",
     actions: Object.freeze([
-      "capabilities", "screenshot", "snapshot", "foreground",
+      "capabilities", "baseline", "screenshot", "snapshot", "foreground",
       "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
       "type", "key", "hotkey", "button", "launch", "clipboard", "location",
       "logs", "processes", "apps", "network",
@@ -36,7 +36,7 @@ export const PLATFORM_CAPABILITIES = Object.freeze({
   macos: Object.freeze({
     platform: "macos",
     actions: Object.freeze([
-      "capabilities", "screenshot", "snapshot", "foreground",
+      "capabilities", "baseline", "screenshot", "snapshot", "foreground",
       "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
       "type", "key", "hotkey", "button", "launch", "clipboard", "location",
       "logs", "processes", "apps", "network",
@@ -50,7 +50,7 @@ export const PLATFORM_CAPABILITIES = Object.freeze({
   windows: Object.freeze({
     platform: "windows",
     actions: Object.freeze([
-      "capabilities", "screenshot", "snapshot", "foreground",
+      "capabilities", "baseline", "screenshot", "snapshot", "foreground",
       "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
       "type", "key", "hotkey", "button", "launch", "clipboard",
       "logs", "processes", "apps", "network",
@@ -64,7 +64,7 @@ export const PLATFORM_CAPABILITIES = Object.freeze({
   linux: Object.freeze({
     platform: "linux",
     actions: Object.freeze([
-      "capabilities", "screenshot", "snapshot", "foreground",
+      "capabilities", "baseline", "screenshot", "snapshot", "foreground",
       "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
       "type", "key", "hotkey", "button", "launch", "clipboard",
       "logs", "processes", "apps", "network",

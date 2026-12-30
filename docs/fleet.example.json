@@ -1,0 +1,27 @@
+{
+  "hostName": "vm-host-01",
+  "vmToolsDir": "/srv/vm-tools",
+  "sshUser": "sandbox",
+  "winSshUser": "Administrator",
+  "adbBin": "/usr/local/android-sdk/platform-tools/adb",
+  "mobileSandboxUrl": "http://127.0.0.1:8796",
+  "androidProd": [],
+  "androidPoolSlots": [1, 2],
+  "win11VmIds": [21],
+  "linuxVms": [
+    { "vmid": 11, "slot": "linux-11", "os": "Debian 12 XFCE+KVM", "role": "" }
+  ],
+  "iosHost": {
+    "sshPort": 22213,
+    "hubUrl": "http://127.0.0.1:7380",
+    "pool": "ios",
+    "slots": ["ios-1", "ios-2"]
+  },
+  "macosHost": {
+    "sshPort": 22214,
+    "hubUrl": "http://127.0.0.1:7381",
+    "env": { "X86SIM_RETAIL_GPU": "1" },
+    "slots": ["macos-1"]
+  },
+  "arm64Remote": []
+}

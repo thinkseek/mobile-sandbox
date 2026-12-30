@@ -141,8 +141,14 @@ mobile-sandbox vm checkpoint linux-11 save clean_base
 mobile-sandbox vm checkpoint linux-11 restore clean_base
 mobile-sandbox vm checkpoint linux-11 delete clean_base
 
-# 跨 5 平台确定性断言（verdict=fail 时自动退出码 1）
+# 跨 5 平台基线 + 实证副作用验证（Cairn Z3 裁决内核，支持增量崩溃差分、文件 SHA-256 与 SQLite 查询）
+mobile-sandbox vm baseline win11-21
 mobile-sandbox vm verify win11-21 --foreground notepad --ui Notepad --clipboard "验证"
+
+# 跨 5 平台同构 Gymnasium / 二进制 RL VecEnv（支持单次 /vms/env/batch 混训多 OS）
+mobile-sandbox vm env reset --slot macos-1 --json '{"obs_mode":"hybrid","max_steps":30}'
+mobile-sandbox vm env step --slot macos-1 --json '{"action":"click","x":500,"y":500,"coord_space":"norm1000"}'
+mobile-sandbox vm env stats
 
 # 统一宿主 ffmpeg H.264 MP4 录屏
 mobile-sandbox vm record linux-11 start --out ./demo.mp4 --fps 6 --max-secs 30
@@ -162,7 +168,7 @@ mobile-sandbox vm action android-a1 --json '{"action":"foreground"}'
 ```bash
 npm run doctor              # 探测全部 5 平台（KVM / QEMU / OVMF / swtpm / ADB / x86Sim Hub / 黄金底包）
 npm run vms                 # 查看 19 槽位实时状态、CPU/内存、连接数、BUSY 负载与租约
-npm run check:ci            # 完整本地 CI（bash/python/perl 语法 + 89 单测 + Registry + Cairn Z3 校验与 lint）
+npm run check:ci            # 完整本地 CI（bash/python/perl 语法 + 90 单测 + Registry + Cairn Z3 校验与 lint）
 npm run audit:5platforms    # 5 平台 67 项全量 Action × Observation 实机矩阵验收（含语义点击/文件互传/录屏/验证）
 npm run e2e:5platforms      # 5 平台基础联调与 /vms/batch 验活
 npm run e2e:android         # Android 10 项 stdio MCP -> gRPC -> Cairn 闭环验活

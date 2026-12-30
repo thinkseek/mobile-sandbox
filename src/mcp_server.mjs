@@ -46,7 +46,7 @@ export const MCP_CORE_TOOLS = Object.freeze([
         action: {
           type: "string",
           enum: [
-            "capabilities", "screenshot", "snapshot", "foreground",
+            "capabilities", "baseline", "screenshot", "snapshot", "foreground",
             "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
             "type", "key", "hotkey", "button", "launch", "clipboard", "location",
             "logs", "processes", "apps", "network",
@@ -96,6 +96,10 @@ export const MCP_CORE_TOOLS = Object.freeze([
         expected_clipboard: { type: "string" },
         require_no_crash: { type: "boolean" },
         before_frame_hash: { type: "string" },
+        file_checks: { type: "array", items: { type: "object" } },
+        sqlite_checks: { type: "array", items: { type: "object" } },
+        process_checks: { type: "array", items: { type: "object" } },
+        wait_ready: { type: "boolean" },
         out: { type: "string" },
         fps: { type: "number" },
         max_secs: { type: "number" },
@@ -237,7 +241,7 @@ export async function handleMcpRequest(msg, {
   const SNAPSHOT_ACTIONS = new Set(["list", "save", "load", "delete"]);
   const APP_POST_ACTIONS = new Set(["launch", "force_stop", "clear_data", "uninstall", "grant_permissions", "revoke_permissions", "intent"]);
   const VM_CONTROL_ACTIONS = new Set([
-    "capabilities", "screenshot", "snapshot", "foreground",
+    "capabilities", "baseline", "screenshot", "snapshot", "foreground",
     "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
     "type", "key", "hotkey", "button", "launch", "clipboard", "location",
     "logs", "processes", "apps", "network",
