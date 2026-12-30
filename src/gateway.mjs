@@ -1069,6 +1069,10 @@ export function createSandboxGateway({
         const fresh = urlObj.searchParams.get("fresh") === "1" || urlObj.searchParams.get("fresh") === "true";
         return sendJson(res, 200, await fleetMgr.getFleetStatus({ fresh }));
       }
+      if (method === "GET" && pathname === "/vms/capabilities") {
+        const slotName = String(urlObj.searchParams.get("slot") || "").trim();
+        return sendJson(res, 200, fleetMgr.getCapabilities(slotName));
+      }
       if (method === "POST" && pathname === "/vms/claim") {
         const b = await readJsonBody(req);
         const slotName = String(b.slot || "").trim();
@@ -1102,9 +1106,10 @@ export function createSandboxGateway({
         const height = Number(urlObj.searchParams.get("height") || 0);
         const fresh = urlObj.searchParams.get("fresh") === "1" || urlObj.searchParams.get("fresh") === "true";
         const settle = urlObj.searchParams.get("settle") === "1" || urlObj.searchParams.get("settle") === "true";
+        const som = urlObj.searchParams.get("som") === "1" || urlObj.searchParams.get("som") === "true";
         const source = String(urlObj.searchParams.get("source") || "auto").toLowerCase();
         const frame = typeof fleetMgr.captureSlotFrame === "function"
-          ? await fleetMgr.captureSlotFrame(slotName, { format, width, height, fresh, settle, source })
+          ? await fleetMgr.captureSlotFrame(slotName, { format, width, height, fresh, settle, source, som })
           : { buffer: await fleetMgr.captureSlotScreenshot(slotName), contentType: "image/png", format: "png", cached: false, transport: "default" };
         res.writeHead(200, {
           "Content-Type": frame.contentType || "image/png",
@@ -1114,6 +1119,13 @@ export function createSandboxGateway({
           "X-Frame-Format": frame.format || "png",
           "X-Frame-Cached": frame.cached ? "1" : "0",
           "X-Frame-Transport": frame.transport || "default",
+          ...(frame.width ? { "X-Frame-Width": String(frame.width) } : {}),
+          ...(frame.height ? { "X-Frame-Height": String(frame.height) } : {}),
+          ...(frame.viewport?.width ? { "X-Viewport-Width": String(frame.viewport.width) } : {}),
+          ...(frame.viewport?.height ? { "X-Viewport-Height": String(frame.viewport.height) } : {}),
+          ...(frame.viewport?.unit ? { "X-Viewport-Unit": String(frame.viewport.unit) } : {}),
+          ...(frame.frame_hash ? { "X-Frame-Hash": String(frame.frame_hash) } : {}),
+          ...(frame.som ? { "X-Frame-Som": "1" } : {}),
         });
         return res.end(frame.buffer);
       }
@@ -1667,7 +1679,15 @@ export function createSandboxGateway({
       return sendJson(res, 404, { ok: false, error: "not_found" });
     } catch (err) {
       const status = Number(err?.status) || 500;
-      return sendJson(res, status, { ok: false, error: err?.code || "sandbox_error", message: String(err?.message || err) });
+      return sendJson(res, status, {
+        ok: false,
+        error: err?.code || "sandbox_error",
+        message: String(err?.message || err),
+        ...(Array.isArray(err?.candidates) ? { candidates: err.candidates } : {}),
+        ...(Number.isFinite(err?.element_count) ? { element_count: err.element_count } : {}),
+        ...(err?.foreground ? { foreground: err.foreground } : {}),
+        ...(err?.role ? { role: err.role } : {}),
+      });
     }
   });
 

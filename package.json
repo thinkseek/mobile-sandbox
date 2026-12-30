@@ -23,6 +23,7 @@
     "./ios": "./src/driver_ios.mjs",
     "./desktop": "./src/driver_desktop.mjs",
     "./x86sim": "./src/driver_x86sim.mjs",
+    "./vm-contract": "./src/vm_contract.mjs",
     "./vm-fleet": "./src/vm_fleet.mjs",
     "./vault": "./src/vault.mjs",
     "./verifier": "./src/verifier.mjs",

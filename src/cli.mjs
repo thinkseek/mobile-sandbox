@@ -59,11 +59,12 @@ Global options (valid on any vm subcommand):
 
 Fleet & Leases:
   vm status [--fresh] [--json]
+  vm capabilities [slot]
   vm claim <slot> --by <who> [--purpose <desc>] [--ttl <min>] [--force]
   vm release <slot> [--by <who>]
 
 Observation & Capture:
-  vm screenshot <slot> [--out <file>] [--format png|jpeg|rgb888] [--width W] [--height H] [--fresh] [--settle] [--source auto|vnc|qmp]
+  vm screenshot <slot> [--out <file>] [--format png|jpeg|rgb888] [--width W] [--height H] [--fresh] [--settle] [--som] [--source auto|vnc|qmp]
   vm snapshot <slot> [--max N] [--ocr] [--compact|--full] [--diff] [--table]
   vm foreground <slot>                       (alias: fg)
   vm logs <slot> [--lines N] [--filter STR] [--bundle ID]
@@ -103,7 +104,7 @@ Target syntax for tap/click:
   - Coordinates:    two numbers (e.g. 270 202) or explicit --x 270 --y 202`;
 
 const VM_BOOL_FLAGS = new Set([
-  "json", "fresh", "settle", "direct", "force", "double", "right",
+  "json", "fresh", "settle", "som", "norm", "direct", "force", "double", "right",
   "ocr", "compact", "full", "diff", "table", "allow-crash", "no-crash",
   "replace", "no-replace", "help", "h",
 ]);
@@ -198,6 +199,9 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
   if (sub === "status" || sub === "--json") {
     return { kind: "status", fresh: Boolean(flags.fresh), json: sub === "--json" || Boolean(flags.json), transport };
   }
+  if (sub === "capabilities" || sub === "caps") {
+    return { kind: "capabilities", slot: String(positional[0] || "").trim(), transport };
+  }
   if (sub === "claim") {
     const slot = requireSlot(positional[0], sub);
     const by = String(flags.by || "").trim();
@@ -238,6 +242,7 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
         height: Number(flags.height || 0),
         fresh: Boolean(flags.fresh),
         settle: Boolean(flags.settle),
+        som: Boolean(flags.som),
         source: String(flags.source || "auto").toLowerCase(),
       },
       transport,
@@ -252,9 +257,14 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
     return { kind: "batch", ops, transport };
   }
 
-  // All remaining verbs map directly onto the unified 28-action `/vms/action` plane.
+  // All remaining verbs map directly onto the unified `/vms/action` plane.
   const slot = requireSlot(positional[0], sub);
   const rest = positional.slice(1);
+  const commonOpts = {
+    ...(flags.norm || flags["coord-space"] ? { coord_space: flags.norm ? "norm1000" : String(flags["coord-space"]) } : {}),
+    ...(flags.observe ? { observe: String(flags.observe) } : {}),
+    ...(flags["settle-ms"] !== undefined ? { settle_ms: Number(flags["settle-ms"]) } : {}),
+  };
 
   if (sub === "action") {
     const rawJson = typeof flags.json === "string" ? flags.json : rest[0];
@@ -285,7 +295,7 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
     return {
       kind: "action",
       slot,
-      payload: { action: "tap", ...loc, ...(flags.after ? { after: String(flags.after) } : {}) },
+      payload: { action: "tap", ...loc, ...commonOpts, ...(flags.after ? { after: String(flags.after) } : {}) },
       transport,
     };
   }
@@ -302,6 +312,7 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
       payload: {
         action,
         ...loc,
+        ...commonOpts,
         ...(flags.button ? { button: String(flags.button) } : {}),
         ...(flags.width !== undefined ? { width: Number(flags.width) } : {}),
         ...(flags.height !== undefined ? { height: Number(flags.height) } : {}),
@@ -318,6 +329,7 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
       slot,
       payload: {
         action: "drag",
+        ...commonOpts,
         x: Number(rest[0]),
         y: Number(rest[1]),
         x2: Number(rest[2]),
@@ -335,6 +347,7 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
         slot,
         payload: {
           action: "swipe",
+          ...commonOpts,
           x: Number(rest[0]),
           y: Number(rest[1]),
           x2: Number(rest[2]),
@@ -348,7 +361,7 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
     return {
       kind: "action",
       slot,
-      payload: { action: "swipe", direction, ...(flags.steps !== undefined ? { steps: Number(flags.steps) } : {}) },
+      payload: { action: "swipe", ...commonOpts, direction, ...(flags.steps !== undefined ? { steps: Number(flags.steps) } : {}) },
       transport,
     };
   }
@@ -359,6 +372,7 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
       slot,
       payload: {
         action: "scroll",
+        ...commonOpts,
         direction,
         ...(flags.amount !== undefined ? { amount: Number(flags.amount) } : {}),
         ...(flags.x !== undefined ? { x: Number(flags.x) } : {}),
@@ -370,29 +384,29 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
   if (sub === "type") {
     const text = flags.text !== undefined ? String(flags.text) : [...rest, ...extra].join(" ");
     if (!text) throw new Error("vm type requires <slot> <text>");
-    return { kind: "action", slot, payload: { action: "type", text }, transport };
+    return { kind: "action", slot, payload: { action: "type", ...commonOpts, text }, transport };
   }
   if (sub === "key") {
     const key = String(flags.key || rest[0] || "").trim();
     if (!key) throw new Error("vm key requires <slot> <key>");
-    return { kind: "action", slot, payload: { action: "key", key }, transport };
+    return { kind: "action", slot, payload: { action: "key", ...commonOpts, key }, transport };
   }
   if (sub === "hotkey") {
     const keys = String(flags.keys || rest.join("+") || "").trim();
     if (!keys) throw new Error("vm hotkey requires <slot> <combo>");
-    return { kind: "action", slot, payload: { action: "hotkey", keys }, transport };
+    return { kind: "action", slot, payload: { action: "hotkey", ...commonOpts, keys }, transport };
   }
   if (sub === "button") {
     const name = String(flags.name || rest[0] || "home").trim();
     return {
       kind: "action",
       slot,
-      payload: { action: "button", name, ...(flags.ms !== undefined ? { ms: Number(flags.ms) } : {}) },
+      payload: { action: "button", ...commonOpts, name, ...(flags.ms !== undefined ? { ms: Number(flags.ms) } : {}) },
       transport,
     };
   }
   if (sub === "launch") {
-    const payload = { action: "launch" };
+    const payload = { action: "launch", ...commonOpts };
     if (flags.url) payload.url = String(flags.url);
     if (flags.app) payload.app = String(flags.app);
     if (flags.bundle) payload.bundle_id = String(flags.bundle);
@@ -597,6 +611,14 @@ export async function runVmCli(rawArgs, { cwd = process.cwd(), fetchImpl = fetch
         return { ok: gw.data?.ok !== false, exitCode: gw.data?.ok === false ? 1 : 0, via: "gateway" };
       }
       fellBackFromGateway = true;
+    } else if (parsed.kind === "capabilities") {
+      const q = parsed.slot ? `?slot=${encodeURIComponent(parsed.slot)}` : "";
+      const gw = await tryGatewayCall(parsed.transport, `/vms/capabilities${q}`, { fetchImpl });
+      if (!gw.fallback) {
+        stdout(JSON.stringify(gw.data, null, 2));
+        return { ok: gw.data?.ok !== false, exitCode: gw.data?.ok === false ? 1 : 0, via: "gateway" };
+      }
+      fellBackFromGateway = true;
     } else if (parsed.kind === "claim") {
       const gw = await tryGatewayCall(parsed.transport, "/vms/claim", { method: "POST", body: parsed.body, fetchImpl });
       if (!gw.fallback) {
@@ -617,6 +639,7 @@ export async function runVmCli(rawArgs, { cwd = process.cwd(), fetchImpl = fetch
       if (parsed.opts.height > 0) q.set("height", String(parsed.opts.height));
       if (parsed.opts.fresh) q.set("fresh", "1");
       if (parsed.opts.settle) q.set("settle", "1");
+      if (parsed.opts.som) q.set("som", "1");
       if (parsed.opts.source && parsed.opts.source !== "auto") q.set("source", parsed.opts.source);
       const gw = await tryGatewayCall(parsed.transport, `/vms/frame?${q.toString()}`, { rawBinary: true, fetchImpl });
       if (!gw.fallback) {
@@ -685,6 +708,11 @@ export async function runVmCli(rawArgs, { cwd = process.cwd(), fetchImpl = fetch
     if (parsed.kind === "status") {
       const report = await fleet.getFleetStatus({ fresh: parsed.fresh });
       stdout(parsed.json ? JSON.stringify(report, null, 2) : formatFleetTable(report));
+      return { ok: true, exitCode: 0, via: "direct" };
+    }
+    if (parsed.kind === "capabilities") {
+      const caps = fleet.getCapabilities(parsed.slot);
+      stdout(JSON.stringify(caps, null, 2));
       return { ok: true, exitCode: 0, via: "direct" };
     }
     if (parsed.kind === "claim") {

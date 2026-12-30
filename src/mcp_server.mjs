@@ -24,7 +24,7 @@ export const MCP_CORE_TOOLS = Object.freeze([
       type: "object",
       required: ["action"],
       properties: {
-        action: { type: "string", enum: ["status", "claim", "release"] },
+        action: { type: "string", enum: ["status", "capabilities", "claim", "release"] },
         slot: { type: "string" },
         by: { type: "string" },
         owner: { type: "string" },
@@ -46,7 +46,7 @@ export const MCP_CORE_TOOLS = Object.freeze([
         action: {
           type: "string",
           enum: [
-            "screenshot", "snapshot", "foreground",
+            "capabilities", "screenshot", "snapshot", "foreground",
             "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
             "type", "key", "hotkey", "button", "launch", "clipboard", "location",
             "logs", "processes", "apps", "network",
@@ -54,6 +54,10 @@ export const MCP_CORE_TOOLS = Object.freeze([
           ],
         },
         target: { type: "string" },
+        coord_space: { type: "string", enum: ["viewport", "norm1000"] },
+        observe: { type: "string", enum: ["none", "diff", "full"] },
+        settle_ms: { type: "number" },
+        som: { type: "boolean" },
         x: { type: "number" },
         y: { type: "number" },
         x2: { type: "number" },
@@ -233,7 +237,7 @@ export async function handleMcpRequest(msg, {
   const SNAPSHOT_ACTIONS = new Set(["list", "save", "load", "delete"]);
   const APP_POST_ACTIONS = new Set(["launch", "force_stop", "clear_data", "uninstall", "grant_permissions", "revoke_permissions", "intent"]);
   const VM_CONTROL_ACTIONS = new Set([
-    "screenshot", "snapshot", "foreground",
+    "capabilities", "screenshot", "snapshot", "foreground",
     "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
     "type", "key", "hotkey", "button", "launch", "clipboard", "location",
     "logs", "processes", "apps", "network",
@@ -319,6 +323,10 @@ export async function handleMcpRequest(msg, {
     if (name === "mobile_verify") return post("/verify", args);
     if (name === "sandbox_vm_fleet") {
       if (args.action === "status") return request("/vms", { headers: headers(false, callOwner) });
+      if (args.action === "capabilities") {
+        const q = args.slot ? `?slot=${encodeURIComponent(String(args.slot))}` : "";
+        return request(`/vms/capabilities${q}`, { headers: headers(false, callOwner) });
+      }
       if (args.action === "claim") return request("/vms/claim", { method: "POST", headers: headers(true, callOwner), body: JSON.stringify({ slot: args.slot, by: args.by || callOwner, purpose: args.purpose, ttl_min: args.ttl_min, force: Boolean(args.force) }) });
       if (args.action === "release") return request("/vms/release", { method: "POST", headers: headers(true, callOwner), body: JSON.stringify({ slot: args.slot, by: args.by || callOwner, force: Boolean(args.force) }) });
       return invalidAction(args.action);
@@ -338,6 +346,7 @@ export async function handleMcpRequest(msg, {
         if (args.height) q.set("height", String(Number(args.height)));
         if (args.fresh) q.set("fresh", "1");
         if (args.settle) q.set("settle", "1");
+        if (args.som) q.set("som", "1");
         if (args.source && args.source !== "auto") q.set("source", String(args.source));
         const fRes = await fetchImpl(`${base}/vms/frame.png?${q.toString()}`, { headers: headers(false, callOwner), redirect: "error" });
         if (!fRes.ok) {
@@ -346,7 +355,25 @@ export async function handleMcpRequest(msg, {
         }
         const b64 = Buffer.from(await fRes.arrayBuffer()).toString("base64");
         const mimeType = args.format === "jpeg" ? "image/jpeg" : "image/png";
-        return { jsonrpc: "2.0", id, result: { isError: false, content: [{ type: "image", data: b64, mimeType }] } };
+        const content = [{ type: "image", data: b64, mimeType }];
+        const vpW = Number(fRes.headers?.get?.("x-viewport-width") || 0);
+        const vpH = Number(fRes.headers?.get?.("x-viewport-height") || 0);
+        const frameW = Number(fRes.headers?.get?.("x-frame-width") || 0);
+        const frameH = Number(fRes.headers?.get?.("x-frame-height") || 0);
+        const frameHash = fRes.headers?.get?.("x-frame-hash") || "";
+        if (vpW || frameW || frameHash) {
+          content.push({
+            type: "text",
+            text: JSON.stringify({
+              slot,
+              ...(frameW ? { width: frameW, height: frameH } : {}),
+              ...(vpW ? { viewport: { width: vpW, height: vpH, unit: fRes.headers?.get?.("x-viewport-unit") || "px" } } : {}),
+              ...(frameHash ? { frame_hash: frameHash } : {}),
+              ...(args.som ? { som: true } : {}),
+            }),
+          });
+        }
+        return { jsonrpc: "2.0", id, result: { isError: false, content } };
       }
       return request("/vms/action", { method: "POST", headers: headers(true, callOwner), body: JSON.stringify({ ...args, slot }) });
     }
