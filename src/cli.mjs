@@ -832,9 +832,9 @@ async function main() {
     win11VmIds.sort((a, b) => a - b);
     linuxVms.sort((a, b) => a.vmid - b.vmid);
     const detectedAdb = [];
-    if (android?.adb_bin) {
+    if (android?.adb) {
       try {
-        const { stdout } = await execFileAsync(android.adb_bin, ["devices"], { timeout: 3000 });
+        const { stdout } = await execFileAsync(android.adb, ["devices"], { timeout: 3000 });
         for (const line of String(stdout || "").split("\n").slice(1)) {
           const parts = line.trim().split(/\s+/);
           if (parts[1] === "device") detectedAdb.push(parts[0]);
@@ -870,7 +870,7 @@ async function main() {
         hostname: fleetCfg.hostName,
         platform: process.platform,
         kvm_ready: Boolean(desktop?.kvm?.accessible || android?.kvm),
-        adb_bin: android?.adb_bin || null,
+        adb_bin: android?.adb || null,
         adb_devices: detectedAdb,
         qemu_available: Boolean(desktop?.qemu?.available),
       },
@@ -905,7 +905,7 @@ async function main() {
           .catch((e) => ({ reachable: false, error: String(e?.message || e) })),
       ]);
       const kvmOk = Boolean(desktop?.kvm?.accessible || android?.kvm);
-      const ok = kvmOk && Boolean(gwHealth.reachable || android?.adb_bin || desktop?.qemu?.available);
+      const ok = kvmOk && Boolean(gwHealth.reachable || android?.adb || desktop?.qemu?.available);
       console.log(JSON.stringify({ ok, kvm_ready: kvmOk, gateway: { url: gwUrl, ...gwHealth }, platforms: VM_PLATFORMS, android, ios, macos, desktop }, null, 2));
       if (!ok) process.exit(1);
     } finally {

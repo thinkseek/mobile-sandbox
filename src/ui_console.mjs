@@ -99,11 +99,11 @@ export function renderUiConsoleHtml({ title = "Mobile Sandbox · 5-OS Live Fleet
   <div class="brand">
     <span>Mobile Sandbox · 5-OS Fleet</span>
     <span id="summaryPill" class="pill">Connecting…</span>
-    <span id="authPill" class="pill"></span>
+    <span id="authPill" class="pill" style="display:none"></span>
   </div>
   <div class="controls">
-    <input id="ownerInput" type="text" placeholder="Your owner ID (e.g. alice)" size="18" />
-    <input id="tokenInput" type="password" placeholder="API Token (if enabled)" size="18" />
+    <input id="ownerInput" type="text" placeholder="Your name (optional)" size="18" />
+    <input id="tokenInput" type="password" placeholder="API Token" size="18" style="display:none" />
     <button id="saveAuthBtn">Apply</button>
     <button id="autoBtn">Auto: ON</button>
     <button id="refreshBtn" class="primary">Refresh</button>
@@ -179,20 +179,27 @@ export function renderUiConsoleHtml({ title = "Mobile Sandbox · 5-OS Live Fleet
     const r = await apiJson("/auth/whoami", { headers: authHeaders(false) });
     const pill = $("authPill");
     if (r.status === 401) {
+      $("tokenInput").style.display = "";
+      pill.style.display = "";
       pill.className = "pill err";
       pill.textContent = "Auth required";
       return false;
     }
     if (r.ok && r.body) {
-      if (r.body.user) {
-        state.owner = r.body.user;
-        $("ownerInput").value = state.owner;
-        sessionStorage.setItem("ms_owner", state.owner);
+      if (r.body.auth_enabled) {
+        $("tokenInput").style.display = "";
+        pill.style.display = "";
+        if (r.body.user) {
+          state.owner = r.body.user;
+          $("ownerInput").value = state.owner;
+          sessionStorage.setItem("ms_owner", state.owner);
+        }
+        pill.className = "pill ok";
+        pill.textContent = r.body.user ? "User: " + r.body.user : "Auth: " + (r.body.role || "ok");
+      } else {
+        $("tokenInput").style.display = "none";
+        pill.style.display = "none";
       }
-      pill.className = "pill ok";
-      pill.textContent = r.body.auth_enabled
-        ? (r.body.user ? "User: " + r.body.user : "Auth: " + (r.body.role || "ok"))
-        : "Local Open";
     }
     return true;
   }
