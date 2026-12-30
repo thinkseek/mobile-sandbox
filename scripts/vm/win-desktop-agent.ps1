@@ -79,11 +79,13 @@ public static class VmDesktopWin32 {
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
     [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
     [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+    [DllImport("kernel32.dll")] public static extern bool FreeConsole();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
     public static void HideOwnConsole() {
         IntPtr h = GetConsoleWindow();
         if (h != IntPtr.Zero) ShowWindow(h, 0);
+        FreeConsole();
     }
 
     public static int ScreenWidth() { int w = GetSystemMetrics(0); return w > 0 ? w : 1920; }
@@ -459,8 +461,12 @@ function Send-JsonResp($resp, [int]$status, $obj) {
     $resp.OutputStream.Close()
 }
 
+if (-not (Get-NetFirewallRule -DisplayName "VmPool-DesktopAgent" -ErrorAction SilentlyContinue)) {
+    New-NetFirewallRule -DisplayName "VmPool-DesktopAgent" -Direction Inbound -Protocol TCP -LocalPort $Port -RemoteAddress 10.0.2.2 -Action Allow -ErrorAction SilentlyContinue | Out-Null
+}
+
 $listener = New-Object System.Net.HttpListener
-$listener.Prefixes.Add("http://127.0.0.1:$Port/")
+$listener.Prefixes.Add("http://+:$Port/")
 $listener.Start()
 
 try {

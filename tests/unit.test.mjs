@@ -8300,3 +8300,100 @@ test("5-platform unified action/signal matrix: x86Sim tools & retail macOS fallb
   }, { gatewayUrl: "http://127.0.0.1:8796" });
   assert.equal(badMcp.result.isError, true);
 });
+
+test("5-platform v2 upgrades: macOS native agent, shifted HID typing, OCR coordScale, checkpoints, unified verify, and MP4 recording", async () => {
+  const { createX86SimDriver, parseTsvOcr } = await import("../src/driver_x86sim.mjs");
+  const { createVmFleetManager } = await import("../src/vm_fleet.mjs");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-5p-v2-"));
+  try {
+    // 1. parseTsvOcr coordScale multiplies coordinates accurately (scale=3 -> 1.5x to 1280x800)
+    const tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n5\t1\t1\t1\t1\t1\t20\t10\t40\t12\t95\tFinder\n";
+    const scaled = parseTsvOcr(tsv, { coordScale: 1.5 });
+    assert.equal(scaled[0].x, 30);
+    assert.equal(scaled[0].y, 15);
+    assert.equal(scaled[0].w, 60);
+    assert.equal(scaled[0].cx, 60);
+
+    // 2. Shifted HID key synthesis (A -> shift+a, ~ -> shift+`) + sim_saved MCP tool
+    const xCalls = [];
+    const xdrv = createX86SimDriver({
+      ocrImpl: async () => tsv,
+      mcpCallOverride: async (tool, args) => {
+        xCalls.push({ tool, args });
+        if (tool === "type") return { isError: true, content: [{ type: "text", text: "type: not on a retail device yet" }] };
+        if (tool === "sim_saved") return { isError: false, content: [{ type: "text", text: JSON.stringify({ saved: ["base"] }) }] };
+        if (tool === "screenshot") return { isError: false, content: [{ type: "image", data: TINY_PNG.toString("base64"), mimeType: "image/jpeg" }] };
+        return { isError: false, content: [{ type: "text", text: "ok" }] };
+      },
+    });
+    const tRes = await xdrv.type("macos-1", "A~");
+    assert.equal(tRes.method, "hid-key-synth");
+    const sentKeys = xCalls.filter((c) => c.tool === "key").map((c) => c.args.key);
+    assert.deepEqual(sentKeys, ["shift+a", "shift+`"]);
+    const svRes = await xdrv.saved("ios-1", { action: "list" });
+    assert.equal(svRes.ok, true);
+    assert.deepEqual(svRes.data.saved, ["base"]);
+
+    // 3. macOS Desktop Agent direct HTTP + unified verify (pass & fail-closed) + desktop CoW checkpoint save/list/delete
+    const instDir = path.join(tmpDir, "instances", "vm-11");
+    fs.mkdirSync(instDir, { recursive: true });
+    fs.writeFileSync(path.join(instDir, "disk.qcow2"), Buffer.from("fake-qcow2-overlay"));
+    fs.writeFileSync(path.join(instDir, "vars.fd"), Buffer.from("fake-vars"));
+
+    const fleet = createVmFleetManager({
+      vmToolsDir: tmpDir,
+      useFastPools: false,
+      iosDriver: xdrv,
+      macosDriver: xdrv,
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        if (u.includes("127.0.0.1:17781/foreground")) return new Response(JSON.stringify({ ok: true, app: "Calculator", bundle_id: "com.apple.calculator" }), { status: 200 });
+        if (u.includes("127.0.0.1:17781/clipboard") && init?.method === "POST") return new Response(JSON.stringify({ ok: true, length: 4 }), { status: 200 });
+        if (u.includes("127.0.0.1:17781/clipboard")) return new Response(JSON.stringify({ ok: true, text: "中文ok" }), { status: 200 });
+        if (u.includes("127.0.0.1:17781/logs")) return new Response(JSON.stringify({ ok: true, crashes: 0, entries: [] }), { status: 200 });
+        if (u.includes("127.0.0.1:17781/apps")) return new Response(JSON.stringify({ ok: true, count: 2, apps: [{ name: "Calculator" }, { name: "Safari" }] }), { status: 200 });
+        if (u.includes("127.0.0.1:17781/launch")) return new Response(JSON.stringify({ ok: true, launched: "Calculator" }), { status: 200 });
+        if (u.includes("127.0.0.1:17781/exec")) return new Response(JSON.stringify({ ok: true, exit_code: 0, stdout: "27.3.1\n" }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+      execFileImpl: async () => ({ stdout: "", stderr: "" }),
+    });
+    try {
+      const mFg = await fleet.execSlotAction("macos-1", { action: "foreground" });
+      assert.equal(mFg.app, "Calculator");
+      assert.equal(mFg.transport, "macos-agent-http");
+      const mClip = await fleet.execSlotAction("macos-1", { action: "clipboard", subaction: "get" });
+      assert.equal(mClip.text, "中文ok");
+      const mTypeZh = await fleet.execSlotAction("macos-1", { action: "type", text: "你好" });
+      assert.equal(mTypeZh.method, "macos-agent-paste");
+      assert.equal((await fleet.execSlotAction("macos-1", { action: "apps" })).count, 2);
+      assert.equal((await fleet.execSlotAction("macos-1", { action: "exec", command: "sw_vers" })).stdout.trim(), "27.3.1");
+
+      // Unified 5-platform verify: pass and fail-closed
+      const vPass = await fleet.execSlotAction("macos-1", { action: "verify", expected_foreground: "calculator", expected_clipboard: "中文ok", require_no_crash: true });
+      assert.equal(vPass.verdict, "pass");
+      const vFail = await fleet.execSlotAction("macos-1", { action: "verify", expected_foreground: "NonExistentApp", require_no_crash: true });
+      assert.equal(vFail.verdict, "fail");
+      assert.ok(vFail.failed_checks.includes("expected_foreground"));
+
+      // Desktop CoW checkpoint save -> list -> delete
+      const cpSave = await fleet.execSlotAction("linux-11", { action: "checkpoint", subaction: "save", name: "clean_v1" });
+      assert.equal(cpSave.ok, true);
+      const cpList = await fleet.execSlotAction("linux-11", { action: "checkpoint", subaction: "list" });
+      assert.equal(cpList.checkpoints.length, 1);
+      assert.equal(cpList.checkpoints[0].name, "clean_v1");
+      const cpDel = await fleet.execSlotAction("linux-11", { action: "checkpoint", subaction: "delete", name: "clean_v1" });
+      assert.equal(cpDel.deleted, true);
+
+      // Recorder status when idle
+      const recStat = await fleet.execSlotAction("macos-1", { action: "record", subaction: "status" });
+      assert.equal(recStat.recording, false);
+    } finally {
+      fleet.close();
+      xdrv.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

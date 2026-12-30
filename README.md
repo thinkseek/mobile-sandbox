@@ -122,7 +122,7 @@ node src/cli.mjs vm release ios-1 --by agent-a
 
 # 一键实机验证全部 5 平台在线 + 真截屏 + /vms HTTP 租约与并行 /vms/batch
 npm run e2e:5platforms
-# 全 5 平台全量 Action × Observation 信号矩阵实测（UI 树 / 前台 / 剪贴板 / 启动 / 键鼠 / 滚动 / 日志 / 进程）
+# 全 5 平台全量 Action × Observation 信号矩阵实测（UI 树 / 前台 / 剪贴板 / 启动 / 键鼠 / 滚动 / 日志 / 进程 / 快照 / 验证器 / 录屏）
 npm run audit:5platforms
 # 全 5 平台连接池与增量帧缓冲实机性能基准（对比冷路径加速比）
 npm run bench:5platforms
