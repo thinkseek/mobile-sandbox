@@ -38,7 +38,7 @@ export const MCP_TOOLS = Object.freeze([
   { name: "sandbox_vm_fleet", description: "Inspect 5-platform VM fleet status/usage (Android, iOS, macOS, Windows, Linux) or claim/release a slot lease.", inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["status", "claim", "release"] }, slot: { type: "string" }, by: { type: "string" }, purpose: { type: "string" }, ttl_min: { type: "number" }, force: { type: "boolean" } } } },
   {
     name: "sandbox_vm_control",
-    description: "Unified 5-platform control, observation, verification, checkpoints, and MP4 recording (Android, iOS, macOS, Windows, Linux): screenshot, UI tree snapshot, foreground, tap/click/double_click/right_click/swipe/scroll/drag, type/key/hotkey/button, launch app/URL, clipboard, location, logs/crashes, processes, apps, network, checkpoint (list/save/restore/delete), verify, record (start/stop/status), exec, batch.",
+    description: "Unified 5-platform control, observation, semantic target click, file transfer, verification, checkpoints, and MP4 recording (Android, iOS, macOS, Windows, Linux).",
     inputSchema: {
       type: "object",
       required: ["slot", "action"],
@@ -51,7 +51,7 @@ export const MCP_TOOLS = Object.freeze([
             "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
             "type", "key", "hotkey", "button", "launch", "clipboard", "location",
             "logs", "processes", "apps", "network",
-            "checkpoint", "verify", "record", "exec", "batch",
+            "checkpoint", "verify", "record", "file_push", "file_pull", "exec", "batch",
           ],
         },
         target: { type: "string" },
@@ -91,6 +91,9 @@ export const MCP_TOOLS = Object.freeze([
         out: { type: "string" },
         fps: { type: "number" },
         max_secs: { type: "number" },
+        remote_path: { type: "string" },
+        local_path: { type: "string" },
+        content_base64: { type: "string" },
         steps: { type: "array", items: { type: "object" } },
       },
     },
@@ -175,7 +178,7 @@ export async function handleMcpRequest(msg, {
     "tap", "click", "double_click", "right_click", "swipe", "scroll", "drag",
     "type", "key", "hotkey", "button", "launch", "clipboard", "location",
     "logs", "processes", "apps", "network",
-    "checkpoint", "verify", "record", "exec", "batch",
+    "checkpoint", "verify", "record", "file_push", "file_pull", "exec", "batch",
   ]);
   const VM_SLOT_RE = /^[a-z0-9][a-z0-9_-]{1,40}$/;
   const invalidAction = (action) => textOut({ ok: false, error: "invalid_action", tool: name, action: action ?? "" }, true);

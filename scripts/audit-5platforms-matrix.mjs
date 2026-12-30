@@ -40,8 +40,8 @@ async function auditAndroid(fleet, slot) {
   const checks = {};
   const record = (k, status, detail = {}) => { checks[k] = { status, ...detail }; };
 
-  // Clean start at Home and reset Settings to root page for deterministic scrollability
-  await fleet.execSlotAction(slot, { action: "exec", command: "am force-stop com.android.settings" }).catch(() => {});
+  // Clean start at Home and reset Settings (+ Search overlay) to root page for deterministic scrollability
+  await fleet.execSlotAction(slot, { action: "exec", command: "am force-stop com.android.settings; am force-stop com.google.android.settings.intelligence" }).catch(() => {});
   await fleet.execSlotAction(slot, { action: "button", name: "home" });
   await sleep(500);
 
@@ -68,6 +68,15 @@ async function auditAndroid(fleet, slot) {
   record("snapshot_ui_tree", snap.ok && snap.data?.count > 5 ? "PASS" : "FAIL", {
     ms: snap.ms, transport: snap.data?.transport, count: snap.data?.count || 0,
     sample: (snap.data?.elements || []).slice(0, 4).map((e) => e.text || e.desc || e.role),
+  });
+
+  // 3b. Cross-platform semantic target tap (`@eN` or label)
+  const semEl = (snap.data?.elements || []).find((e) => (e.text || e.desc) && e.bounds) || (snap.data?.elements || [])[0];
+  const semTarget = semEl?.text || semEl?.desc || (semEl?.id !== undefined ? `@e${semEl.id}` : "@e1");
+  const semTap = await timed(() => fleet.execSlotAction(slot, { action: "tap", target: semTarget }));
+  await sleep(300);
+  record("semantic_target_tap", semTap.ok && semTap.data?.ok && Number.isFinite(semTap.data?.matched?.cx) ? "PASS" : "FAIL", {
+    ms: semTap.ms, target: semTarget, matched: semTap.data?.matched,
   });
 
   // 4. Swipe / scroll + pixel diff
@@ -125,7 +134,18 @@ async function auditAndroid(fleet, slot) {
     sdk_full: String(ex.data?.stdout || "").trim(),
   });
 
-  // 9. Checkpoint list + unified 5-platform verify
+  // 9. File transfer roundtrip (push + pull UTF-8/Chinese + cleanup)
+  const fpPath = `/data/local/tmp/ms-audit-fp-${process.pid}.txt`;
+  const fpText = `android-file-验证-${Date.now()}`;
+  const fPush = await timed(() => fleet.execSlotAction(slot, { action: "file_push", remote_path: fpPath, content_base64: Buffer.from(fpText, "utf8").toString("base64") }));
+  const fPull = await timed(() => fleet.execSlotAction(slot, { action: "file_pull", remote_path: fpPath }));
+  await fleet.execSlotAction(slot, { action: "exec", command: `rm -f ${fpPath}` }).catch(() => {});
+  const fpDecoded = fPull.data?.content_base64 ? Buffer.from(fPull.data.content_base64, "base64").toString("utf8") : "";
+  record("file_transfer_roundtrip", fPush.ok && fPush.data?.ok && fPull.ok && fPull.data?.ok && fpDecoded === fpText ? "PASS" : "FAIL", {
+    ms: fPush.ms + fPull.ms, bytes: fPull.data?.bytes, matched: fpDecoded === fpText,
+  });
+
+  // 10. Checkpoint list + unified 5-platform verify
   const [cpList, verR] = await Promise.all([
     timed(() => fleet.execSlotAction(slot, { action: "checkpoint", subaction: "list" })),
     timed(() => fleet.execSlotAction(slot, { action: "verify", expected_foreground: "launcher", require_no_crash: true })),
@@ -259,6 +279,15 @@ async function auditMacos(fleet, slot) {
     sample: (snap.data?.elements || []).slice(0, 5).map((e) => `${e.name}@(${e.cx},${e.cy})`),
   });
 
+  // 2b. Cross-platform semantic target click (`@oN` / OCR label) + clean Escape
+  const macTarget = (snap.data?.elements || [])[0]?.ref || "@o1";
+  const macSemClk = await timed(() => fleet.execSlotAction(slot, { action: "click", target: macTarget }));
+  await sleep(250);
+  await fleet.execSlotAction(slot, { action: "key", key: "escape" }).catch(() => {});
+  record("semantic_target_click", macSemClk.ok && macSemClk.data?.ok && Number.isFinite(macSemClk.data?.matched?.cx) ? "PASS" : "FAIL", {
+    ms: macSemClk.ms, target: macTarget, matched: macSemClk.data?.matched,
+  });
+
   // 3. Native Launch Calculator + Foreground + Pixel Diff + Clean Close
   const beforeLaunch = await frameHash(fleet, slot);
   const launch = await timed(() => fleet.execSlotAction(slot, { action: "launch", app: "Calculator" }));
@@ -333,6 +362,22 @@ async function auditMacos(fleet, slot) {
     exec_out: String(ex.data?.stdout || "").trim().replace(/\n/g, " "), verify_verdict: verR.data?.verdict,
   });
 
+  // 8. File transfer roundtrip (push + pull UTF-8/Chinese + cleanup) + secondary macos-2 agent health
+  const fpPath = `/tmp/ms-audit-fp-${process.pid}.txt`;
+  const fpText = `macos-file-验证-${Date.now()}`;
+  const fPush = await timed(() => fleet.execSlotAction(slot, { action: "file_push", remote_path: fpPath, content_base64: Buffer.from(fpText, "utf8").toString("base64") }));
+  const fPull = await timed(() => fleet.execSlotAction(slot, { action: "file_pull", remote_path: fpPath }));
+  await fleet.execSlotAction(slot, { action: "exec", command: `rm -f ${fpPath}` }).catch(() => {});
+  const fpDecoded = fPull.data?.content_base64 ? Buffer.from(fPull.data.content_base64, "base64").toString("utf8") : "";
+  record("file_transfer_roundtrip", fPush.ok && fPush.data?.ok && fPull.ok && fPull.data?.ok && fpDecoded === fpText ? "PASS" : "FAIL", {
+    ms: fPush.ms + fPull.ms, bytes: fPull.data?.bytes, matched: fpDecoded === fpText,
+  });
+
+  const mac2Fg = await timed(() => fleet.execSlotAction("macos-2", { action: "foreground" }));
+  record("macos_2_native_agent", mac2Fg.ok && mac2Fg.data?.ok && /macos-agent/.test(String(mac2Fg.data?.transport || "")) ? "PASS" : "FAIL", {
+    ms: mac2Fg.ms, app: mac2Fg.data?.app, transport: mac2Fg.data?.transport,
+  });
+
   return { slot, platform: "macos", checks };
 }
 
@@ -365,6 +410,15 @@ async function auditWindows(fleet, slot) {
   record("snapshot_ui_tree", snap.ok && snap.data?.ok && (snap.data?.count || 0) >= 5 ? "PASS" : "FAIL", {
     ms: snap.ms, session: snap.data?.session, count: snap.data?.count, windows: (snap.data?.windows || []).length,
     sample: (snap.data?.elements || []).slice(0, 5).map((e) => `${e.role}:${e.name}`),
+  });
+
+  // 3b. Cross-platform semantic target click (UIAutomation label/ref)
+  const winEditEl = (snap.data?.elements || []).find((e) => /text editor|document|edit/i.test(`${e.name || ""} ${e.role || ""}`)) || (snap.data?.elements || [])[0];
+  const winTarget = winEditEl?.name || winEditEl?.ref || "@e1";
+  const winSemClk = await timed(() => fleet.execSlotAction(slot, { action: "click", target: winTarget }));
+  await sleep(120);
+  record("semantic_target_click", winSemClk.ok && winSemClk.data?.ok && Number.isFinite(winSemClk.data?.matched?.cx) ? "PASS" : "FAIL", {
+    ms: winSemClk.ms, target: winTarget, matched: winSemClk.data?.matched,
   });
 
   // 4. End-to-end Unicode/Chinese Typing -> Ctrl+A -> Ctrl+C -> Read Clipboard!
@@ -420,7 +474,18 @@ async function auditWindows(fleet, slot) {
     hostname: String(ex.data?.stdout || "").trim(),
   });
 
-  // 8. Checkpoint list + unified 5-platform verify (while Notepad is open!)
+  // 8. File transfer roundtrip (push + pull UTF-8/Chinese + cleanup)
+  const fpPath = `C:\\Windows\\Temp\\ms-audit-fp-${process.pid}.txt`;
+  const fpText = `win11-file-验证-${Date.now()}`;
+  const fPush = await timed(() => fleet.execSlotAction(slot, { action: "file_push", remote_path: fpPath, content_base64: Buffer.from(fpText, "utf8").toString("base64") }));
+  const fPull = await timed(() => fleet.execSlotAction(slot, { action: "file_pull", remote_path: fpPath }));
+  await fleet.execSlotAction(slot, { action: "exec", command: `Remove-Item -Force -ErrorAction SilentlyContinue '${fpPath}'` }).catch(() => {});
+  const fpDecoded = fPull.data?.content_base64 ? Buffer.from(fPull.data.content_base64, "base64").toString("utf8") : "";
+  record("file_transfer_roundtrip", fPush.ok && fPush.data?.ok && fPull.ok && fPull.data?.ok && fpDecoded === fpText ? "PASS" : "FAIL", {
+    ms: fPush.ms + fPull.ms, bytes: fPull.data?.bytes, matched: fpDecoded === fpText,
+  });
+
+  // 9. Checkpoint list + unified 5-platform verify (while Notepad is open!)
   const [cpList, verR] = await Promise.all([
     timed(() => fleet.execSlotAction(slot, { action: "checkpoint", subaction: "list" })),
     timed(() => fleet.execSlotAction(slot, { action: "verify", expected_foreground: "notepad", expected_ui_text: ["Notepad"], expected_clipboard: clipVal, require_no_crash: true })),
@@ -459,6 +524,18 @@ async function auditLinux(fleet, slot) {
   record("snapshot_ui_tree", snap.ok && snap.data?.ok && (snap.data?.count || 0) >= 4 ? "PASS" : "FAIL", {
     ms: snap.ms, count: snap.data?.count, windows: (snap.data?.windows || []).length,
     sample: (snap.data?.elements || []).slice(0, 5).map((e) => `${e.role}:${e.name}`),
+  });
+
+  // 3b. Cross-platform semantic target click (AT-SPI2 label/ref) — avoid sending Escape into active bash readline
+  const linTermEl = (snap.data?.elements || []).find((e) => /terminal/i.test(`${e.role || ""} ${e.name || ""}`)) || (snap.data?.elements || [])[0];
+  const linTarget = linTermEl?.ref || linTermEl?.name || "@e1";
+  const linSemClk = await timed(() => fleet.execSlotAction(slot, { action: "click", target: linTarget }));
+  await sleep(150);
+  if (/menu/i.test(String(linTermEl?.role || ""))) {
+    await fleet.execSlotAction(slot, { action: "key", key: "escape" }).catch(() => {});
+  }
+  record("semantic_target_click", linSemClk.ok && linSemClk.data?.ok && Number.isFinite(linSemClk.data?.matched?.cx) ? "PASS" : "FAIL", {
+    ms: linSemClk.ms, target: linTarget, matched: linSemClk.data?.matched,
   });
 
   // 4. Clipboard roundtrip (UTF-8 + Chinese)
@@ -515,7 +592,18 @@ async function auditLinux(fleet, slot) {
     uname: String(ex.data?.stdout || "").trim(),
   });
 
-  // 8. Checkpoint list + unified verify + unified MP4 recording check (1s clip, cleaned up!)
+  // 8. File transfer roundtrip (push + pull UTF-8/Chinese + cleanup)
+  const fpPath = `/tmp/ms-audit-fp-${process.pid}.txt`;
+  const fpText = `linux-file-验证-${Date.now()}`;
+  const fPush = await timed(() => fleet.execSlotAction(slot, { action: "file_push", remote_path: fpPath, content_base64: Buffer.from(fpText, "utf8").toString("base64") }));
+  const fPull = await timed(() => fleet.execSlotAction(slot, { action: "file_pull", remote_path: fpPath }));
+  await fleet.execSlotAction(slot, { action: "exec", command: `rm -f ${fpPath}` }).catch(() => {});
+  const fpDecoded = fPull.data?.content_base64 ? Buffer.from(fPull.data.content_base64, "base64").toString("utf8") : "";
+  record("file_transfer_roundtrip", fPush.ok && fPush.data?.ok && fPull.ok && fPull.data?.ok && fpDecoded === fpText ? "PASS" : "FAIL", {
+    ms: fPush.ms + fPull.ms, bytes: fPull.data?.bytes, matched: fpDecoded === fpText,
+  });
+
+  // 9. Checkpoint list + unified verify + unified MP4 recording check (1s clip, cleaned up!)
   const [cpList, verR] = await Promise.all([
     timed(() => fleet.execSlotAction(slot, { action: "checkpoint", subaction: "list" })),
     timed(() => fleet.execSlotAction(slot, { action: "verify", expected_clipboard: clipVal, require_no_crash: true })),

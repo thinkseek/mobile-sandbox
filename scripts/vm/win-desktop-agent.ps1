@@ -522,7 +522,8 @@ try {
                 }
             } elseif ($method -eq "POST" -and $path -eq "/input") {
                 $res = Invoke-DesktopInput $body
-                Send-JsonResp $resp (if ($res.ok) { 200 } else { 400 }) $res
+                $inputStatus = if ($res.ok) { 200 } else { 400 }
+                Send-JsonResp $resp $inputStatus $res
             } elseif ($method -eq "GET" -and $path -eq "/logs") {
                 $linesQ = $req.QueryString["lines"]
                 $limit = if ($linesQ) { [Math]::Max(1, [Math]::Min(100, [int]$linesQ)) } else { 20 }
@@ -547,6 +548,30 @@ try {
                     [ordered]@{ pid = [int]$_.Id; name = $_.ProcessName; title = $_.MainWindowTitle; mem_mb = [int][Math]::Round($_.WorkingSet64 / 1MB) }
                 })
                 Send-JsonResp $resp 200 ([ordered]@{ ok = $true; gui_count = $gui.Count; gui = $gui; top = $top })
+            } elseif ($method -eq "POST" -and $path -eq "/file/push") {
+                $rp = [string]$body.remote_path
+                $b64 = [string]$body.content_base64
+                if (-not $rp) {
+                    Send-JsonResp $resp 400 ([ordered]@{ ok = $false; error = "missing_remote_path" })
+                } else {
+                    $parent = Split-Path -Parent $rp
+                    if ($parent -and (-not (Test-Path $parent))) { New-Item -Force -ItemType Directory $parent | Out-Null }
+                    $bytes = [Convert]::FromBase64String($b64)
+                    [IO.File]::WriteAllBytes($rp, $bytes)
+                    Send-JsonResp $resp 200 ([ordered]@{ ok = $true; remote_path = $rp; bytes = $bytes.Length })
+                }
+            } elseif ($method -eq "POST" -and $path -eq "/file/pull") {
+                $rp = [string]$body.remote_path
+                if (-not $rp -or (-not (Test-Path -LiteralPath $rp -PathType Leaf))) {
+                    Send-JsonResp $resp 404 ([ordered]@{ ok = $false; error = "file_not_found"; remote_path = $rp })
+                } else {
+                    $bytes = [IO.File]::ReadAllBytes($rp)
+                    if ($bytes.Length -gt 8388608) {
+                        Send-JsonResp $resp 413 ([ordered]@{ ok = $false; error = "file_too_large"; bytes = $bytes.Length })
+                    } else {
+                        Send-JsonResp $resp 200 ([ordered]@{ ok = $true; remote_path = $rp; bytes = $bytes.Length; content_base64 = [Convert]::ToBase64String($bytes) })
+                    }
+                }
             } else {
                 Send-JsonResp $resp 404 ([ordered]@{ ok = $false; error = "not_found"; path = $path })
             }

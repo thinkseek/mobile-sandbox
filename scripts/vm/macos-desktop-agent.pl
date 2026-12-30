@@ -8,8 +8,11 @@ use strict;
 use warnings;
 use utf8;
 use Encode qw(encode decode);
+use File::Basename qw(dirname);
+use File::Path qw(make_path);
 use IO::Socket::INET;
 use JSON::PP qw(encode_json decode_json);
+use MIME::Base64 qw(encode_base64 decode_base64);
 
 my $PORT = int($ARGV[0] || 17781);
 $SIG{PIPE} = 'IGNORE';
@@ -231,7 +234,7 @@ while (my $client = $server->accept()) {
             $content_len = int($1) if $h =~ /^Content-Length:\s*(\d+)/i;
         }
         my $raw_body = "";
-        if ($content_len > 0 && $content_len <= 1048576) {
+        if ($content_len > 0 && $content_len <= 12582912) {
             my $rem = $content_len;
             while ($rem > 0) {
                 my $buf = "";
@@ -306,6 +309,37 @@ while (my $client = $server->accept()) {
             } else {
                 my ($rc, $out) = run_cmd("/bin/zsh -lc " . sh_quote($cmd), undef, 15);
                 send_json($client, 200, { ok => ($rc == 0 ? JSON::PP::true : JSON::PP::false), exit_code => $rc, stdout => utf8_str($out) });
+            }
+        } elsif ($method eq 'POST' && $path eq '/file/push') {
+            my $rp = $body->{remote_path} // "";
+            my $b64 = $body->{content_base64} // "";
+            if ($rp eq "") {
+                send_json($client, 400, { ok => JSON::PP::false, error => "missing_remote_path" });
+            } else {
+                my $raw = decode_base64($b64);
+                my $dir = dirname($rp);
+                make_path($dir) if $dir && !-d $dir;
+                if (open my $fh, '>:raw', $rp) {
+                    print $fh $raw;
+                    close $fh;
+                    send_json($client, 200, { ok => JSON::PP::true, remote_path => $rp, bytes => length($raw) });
+                } else {
+                    send_json($client, 500, { ok => JSON::PP::false, error => "write_failed: $!" });
+                }
+            }
+        } elsif ($method eq 'POST' && $path eq '/file/pull') {
+            my $rp = $body->{remote_path} // "";
+            if ($rp eq "" || !-f $rp) {
+                send_json($client, 404, { ok => JSON::PP::false, error => "file_not_found", remote_path => $rp });
+            } elsif ((-s $rp) > 8388608) {
+                send_json($client, 413, { ok => JSON::PP::false, error => "file_too_large", bytes => (-s $rp) });
+            } elsif (open my $fh, '<:raw', $rp) {
+                local $/;
+                my $raw = <$fh> // "";
+                close $fh;
+                send_json($client, 200, { ok => JSON::PP::true, remote_path => $rp, bytes => length($raw), content_base64 => encode_base64($raw, '') });
+            } else {
+                send_json($client, 500, { ok => JSON::PP::false, error => "read_failed: $!" });
             }
         } else {
             send_json($client, 404, { ok => JSON::PP::false, error => "not_found", path => $path });
