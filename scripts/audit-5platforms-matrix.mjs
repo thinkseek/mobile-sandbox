@@ -40,7 +40,8 @@ async function auditAndroid(fleet, slot) {
   const checks = {};
   const record = (k, status, detail = {}) => { checks[k] = { status, ...detail }; };
 
-  // Clean start at Home
+  // Clean start at Home and reset Settings to root page for deterministic scrollability
+  await fleet.execSlotAction(slot, { action: "exec", command: "am force-stop com.android.settings" }).catch(() => {});
   await fleet.execSlotAction(slot, { action: "button", name: "home" });
   await sleep(500);
 
@@ -248,10 +249,10 @@ async function auditMacos(fleet, slot) {
   // 4. Pointer click on Apple Menu (20, 12) + pixel diff + Escape close
   const beforeClick = await frameHash(fleet, slot);
   const clk = await timed(() => fleet.execSlotAction(slot, { action: "click", x: 20, y: 12 }));
-  await sleep(600);
+  await sleep(850);
   const afterClick = await frameHash(fleet, slot);
   await fleet.execSlotAction(slot, { action: "key", key: "escape" });
-  await sleep(700);
+  await sleep(850);
   const afterEsc = await frameHash(fleet, slot);
   record("pointer_click_and_key", clk.ok && clk.data?.ok && beforeClick.hash !== afterClick.hash && afterClick.hash !== afterEsc.hash ? "PASS" : "FAIL", {
     ms: clk.ms, menu_opened_diff: beforeClick.hash !== afterClick.hash, menu_closed_diff: afterClick.hash !== afterEsc.hash,

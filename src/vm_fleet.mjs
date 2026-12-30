@@ -652,7 +652,7 @@ export function createVmFleetManager(opts = {}) {
     let frame;
     if (t.platform === "ios" || t.platform === "macos") {
       const xFmt = fmt === "jpeg" ? "jpeg" : "png";
-      const buf = await t.driver.screenshot(t.phone, { format: xFmt, fresh });
+      const buf = await t.driver.screenshot(t.phone, { format: xFmt, settle: Boolean(fresh) });
       frame = {
         buffer: buf,
         format: xFmt,
