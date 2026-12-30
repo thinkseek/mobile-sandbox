@@ -265,8 +265,10 @@ test("gateway enforces security guards, APK jail, SMS/hierarchy/persona, and MCP
     const init = await handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "initialize" }, { gatewayUrl: base, token: "tok-xyz" });
     assert.equal(init.result.serverInfo.name, "mobile-sandbox-mcp");
     assert.equal(init.result.serverInfo.version, "0.1.1");
-    const tools = await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, { gatewayUrl: base, token: "tok-xyz" });
+    const tools = await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, { gatewayUrl: base, token: "tok-xyz", profile: "full" });
     assert.equal(tools.result.tools.length, MCP_TOOLS.length);
+    const coreTools = await handleMcpRequest({ jsonrpc: "2.0", id: 21, method: "tools/list" }, { gatewayUrl: base, token: "tok-xyz" });
+    assert.equal(coreTools.result.tools.length, 3);
     const shot = await handleMcpRequest({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "mobile_screenshot", arguments: {} } }, { gatewayUrl: base, token: "tok-xyz" });
     assert.equal(shot.result.isError, false);
     assert.equal(shot.result.content[0].type, "image");
@@ -2034,8 +2036,13 @@ test("vision_agent opt-in kvCache maintains append-only prefix, Super Relay head
   assert.equal(res.timing.warm_cache_hit_rate, 1);
 });
 
-test("MCP server exposes all 20 tools and routes new tools properly", async () => {
-  assert.equal(MCP_TOOLS.length, 20);
+test("MCP server exposes core/android/full profiles and routes tools properly", async () => {
+  const { MCP_CORE_TOOLS, MCP_ANDROID_EXTENSION_TOOLS, getMcpToolsForProfile } = await import("../src/mcp_server.mjs");
+  assert.equal(MCP_CORE_TOOLS.length, 3);
+  assert.equal(MCP_ANDROID_EXTENSION_TOOLS.length, 5);
+  assert.equal(getMcpToolsForProfile("core").length, 3);
+  assert.equal(getMcpToolsForProfile("android").length, 8);
+  assert.equal(MCP_TOOLS.length, 21);
   const routes = [];
   const fetchImpl = async (url, opts) => {
     routes.push({ url, method: opts?.method || "GET" });
@@ -2057,6 +2064,7 @@ test("MCP server exposes all 20 tools and routes new tools properly", async () =
     ["sandbox_vm_fleet", { action: "release", slot: "ios-1", by: "ci" }],
     ["sandbox_vm_control", { slot: "ios-1", action: "screenshot" }],
     ["sandbox_vm_control", { slot: "win11-21", action: "exec", command: "hostname" }],
+    ["sandbox_vm_batch", { ops: [{ slot: "win11-21", action: "foreground" }] }],
   ]) {
     const r = await handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }, { fetchImpl });
     assert.equal(r.result.isError, false, `${name} failed`);
@@ -2065,7 +2073,7 @@ test("MCP server exposes all 20 tools and routes new tools properly", async () =
       assert.equal(r.result.content[0].mimeType, "image/png");
     }
   }
-  assert.equal(routes.length, 12);
+  assert.equal(routes.length, 13);
 });
 
 test("Round-1 review regressions: RL anti-reward-hack/lock/coord-scale, lease release/expiry, batch dedup, MCP traversal, symlink jail, fail-closed L0, pool/clone scripts", async () => {
@@ -8527,9 +8535,11 @@ test("5-platform v3 upgrades: cross-platform semantic target grounding, file_pus
         (err) => err?.status === 404 && err?.code === "target_not_found",
       );
 
-      // file_push & file_pull across Win11, macOS, Linux, Android (+ local_path write) and honest iOS unsupported
-      const localIn = path.join(tmpDir, "in.txt");
-      const localOut = path.join(tmpDir, "out.txt");
+      // file_push & file_pull across Win11, macOS, Linux, Android (+ jailed local_path write) and honest iOS unsupported
+      const jailedFiles = path.join(tmpDir, "files");
+      fs.mkdirSync(jailedFiles, { recursive: true });
+      const localIn = path.join(jailedFiles, "in.txt");
+      const localOut = path.join(jailedFiles, "out.txt");
       fs.writeFileSync(localIn, "hello");
       const wPush = await fleet.execSlotAction("win11-21", { action: "file_push", remote_path: "C:\\Temp\\a.txt", local_path: localIn });
       assert.equal(wPush.ok, true);
@@ -8806,4 +8816,197 @@ test("5-platform semantic CLI: parseVmCliArgs (30 verbs, target vs coords, negat
   assert.equal(directCalled, true);
   assert.equal(rFallback.via, "direct");
   assert.equal(rFallback.exitCode, 0);
+});
+
+test("Stage 1 hardening: unified /vms lease enforcement, u1<->android-u1 lock bridge, host jails, protected host VMs, iOS AX semantic click, @wN exposure, cooldown recovery, and honest MCP/batch errors", async () => {
+  const { claimSlot, releaseSlot, createVmFleetManager, findElementByTarget } = await import("../src/vm_fleet.mjs");
+  const { parseIosAxSnapshot } = await import("../src/driver_x86sim.mjs");
+  const { runVmCli } = await import("../src/cli.mjs");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-stage1-"));
+  const leasesFile = path.join(tmpDir, "leases.json");
+  const filesDir = path.join(tmpDir, "files");
+  const artifactsDir = path.join(tmpDir, "artifacts");
+  fs.mkdirSync(filesDir, { recursive: true });
+  fs.mkdirSync(artifactsDir, { recursive: true });
+
+  try {
+    // 1. Lease hardening: reject ttl<=0, require owner on release, 0o600 permissions
+    assert.throws(() => claimSlot("ios-1", { by: "alice", ttlMin: 0, leasesFile }), /ttl_min must be a positive/);
+    assert.throws(() => claimSlot("ios-1", { by: "alice", ttlMin: -5, leasesFile }), /ttl_min must be a positive/);
+    const okClaim = claimSlot("ios-1", { by: "alice", purpose: "s1", ttlMin: 30, leasesFile });
+    assert.equal(okClaim.ok, true);
+    assert.equal(fs.statSync(leasesFile).mode & 0o777, 0o600);
+    const noOwnerRel = releaseSlot("ios-1", { leasesFile });
+    assert.equal(noOwnerRel.ok, false);
+    assert.equal(noOwnerRel.error, "lease_owner_required");
+    assert.equal(releaseSlot("ios-1", { by: "alice", leasesFile }).ok, true);
+
+    // 2. parseIosAxSnapshot extracts landscape viewport, bundle id, and @eN element coords
+    const sampleIosAx = [
+      "device ios-1 · 874x402 pt · landscape · front com.apple.mobilesafari",
+      "app com.apple.mobilesafari:",
+      '@e40 button value="General" id=BtnGeneral (320,120)',
+      '@e41 button label="Settings" [covered] (144,82)',
+    ].join("\n");
+    const parsedIos = parseIosAxSnapshot(sampleIosAx);
+    assert.deepEqual(parsedIos.viewport, { width: 874, height: 402, unit: "pt" });
+    assert.equal(parsedIos.orientation, "landscape");
+    assert.equal(parsedIos.front_bundle_id, "com.apple.mobilesafari");
+    assert.equal(parsedIos.elements.length, 2);
+    assert.equal(parsedIos.elements[0].cx, 320);
+
+    // 3. Fleet & Gateway unified lease enforcement + u1 <-> android-u1 bridge + host jails + bug fixes
+    const pointerCalls = [];
+    let linAttempts = 0;
+    const fleet = createVmFleetManager({
+      vmToolsDir: tmpDir,
+      leasesFile,
+      filesDir,
+      artifactsDir,
+      useFastPools: false,
+      linuxDesktopPreferAgent: true,
+      directPortCooldownMs: 500,
+      agentToken: "secret-agent-tok",
+      iosDriver: {
+        async listDevices() { return { ok: true, phones: [{ name: "ios-1", state: "running" }] }; },
+        async poolStatus() { return { ok: true, members: [] }; },
+        async screenshot() { return TINY_PNG; },
+        async snapshot() { return { ok: true, phone: "ios-1", method: "ax-tree", ...parsedIos, count: parsedIos.elements.length, snapshot: sampleIosAx }; },
+        async pointer(phone, opts) { pointerCalls.push({ phone, opts }); return { ok: true, phone, ...opts }; },
+        async tap(phone, target) { return { ok: true, phone, target }; },
+        async processes() { return { ok: true, processes: [] }; },
+        close() {},
+      },
+      macosDriver: {
+        async listDevices() { return { ok: true, phones: [{ name: "macos-1", state: "running" }] }; },
+        async screenshot() { return TINY_PNG; },
+        async snapshot() { return { ok: true, phone: "macos-1", count: 1, elements: [{ ref: "@o1", role: "ocr_text", name: "File", cx: 40, cy: 14 }], snapshot: '@o1 [ocr_text] "File" (40,14)' }; },
+        async pointer(phone, opts) { pointerCalls.push({ phone, opts }); return { ok: true, phone, ...opts }; },
+        close() {},
+      },
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        if (u.includes("127.0.0.1:17781/windows")) {
+          assert.equal(init?.headers?.["X-Agent-Token"], "secret-agent-tok");
+          return new Response(JSON.stringify({ ok: true, count: 1, windows: [{ owner: "Terminal", pid: 99, name: "zsh", layer: 0, x: 10, y: 20, w: 400, h: 300, cx: 210, cy: 170 }] }), { status: 200 });
+        }
+        if (u.includes("127.0.0.1:17711/foreground")) {
+          linAttempts += 1;
+          if (linAttempts === 1) {
+            const e = new TypeError("fetch failed");
+            e.cause = { code: "ECONNREFUSED" };
+            throw e;
+          }
+          assert.equal(init?.headers?.["X-Agent-Token"], "secret-agent-tok");
+          return new Response(JSON.stringify({ ok: true, title: "Recovered" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+      execFileImpl: async () => ({ stdout: '{"ok":true,"title":"FallbackSSH"}', stderr: "" }),
+    });
+
+    const mockGrpc = {
+      width: 540, height: 960,
+      async getVmState() { return { state: "RUNNING" }; },
+      async setVmState() { return { state: "RUNNING" }; },
+      async getScreenshot() { return TINY_PNG; },
+      async tap() {},
+      async setClipboard() {},
+      close() {},
+    };
+    const gw = createSandboxGateway({ host: "127.0.0.1", port: 0, idlePauseMs: 0, grpc: mockGrpc, vmFleet: fleet });
+    await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${gw.server.address().port}`;
+    try {
+      // 3a. Unknown slot rejected on claim (404); arm64-1 returns 501; linux-13 mutating returns 403
+      const badClaim = await fetch(`${base}/vms/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot: "bogus-99", by: "alice" }) });
+      assert.equal(badClaim.status, 404);
+      const armAct = await fetch(`${base}/vms/action`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot: "arm64-1", action: "exec", command: "uname" }) });
+      assert.equal(armAct.status, 501);
+      const hostMut = await fetch(`${base}/vms/action`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot: "linux-13", action: "exec", command: "id" }) });
+      assert.equal(hostMut.status, 403);
+      assert.equal((await hostMut.json()).error, "host_vm_protected");
+
+      // 3b. Lease enforcement across /vms/frame, /vms/action, /vms/batch
+      assert.equal((await fetch(`${base}/vms/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot: "ios-1", by: "alice", purpose: "lock-test" }) })).status, 200);
+      assert.equal((await fetch(`${base}/vms/frame.png?slot=ios-1`)).status, 409);
+      assert.equal((await fetch(`${base}/vms/frame.png?slot=ios-1`, { headers: { "X-Sandbox-Owner": "bob" } })).status, 409);
+      assert.equal((await fetch(`${base}/vms/frame.png?slot=ios-1`, { headers: { "X-Sandbox-Owner": "alice" } })).status, 200);
+      assert.equal((await fetch(`${base}/vms/action`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "bob" }, body: JSON.stringify({ slot: "ios-1", action: "snapshot" }) })).status, 409);
+      assert.equal((await fetch(`${base}/vms/batch`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "bob" }, body: JSON.stringify({ ops: [{ slot: "ios-1", action: "snapshot" }] }) })).status, 409);
+
+      // 3c. iOS semantic click uses parsed landscape coords (874x402) instead of crashing normCoord(undefined)
+      const iosClk = await fetch(`${base}/vms/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "alice" },
+        body: JSON.stringify({ slot: "ios-1", action: "click", target: "General" }),
+      });
+      assert.equal(iosClk.status, 200);
+      assert.equal(pointerCalls[0].opts.x, 320);
+      assert.equal(pointerCalls[0].opts.y, 120);
+      assert.equal(pointerCalls[0].opts.width, 874);
+      assert.equal(pointerCalls[0].opts.height, 402);
+      assert.equal((await fetch(`${base}/vms/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot: "ios-1", by: "alice" }) })).status, 200);
+
+      // 3d. Dual-track lock bridge: /vms/claim on android-u1 blocks /touch on u1; /fleet/assign on u1 blocks /vms/action on android-u1
+      assert.equal((await fetch(`${base}/vms/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot: "android-u1", by: "alice" }) })).status, 200);
+      assert.equal((await fetch(`${base}/touch?phone=u1`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "bob" }, body: JSON.stringify({ action: "tap", x: 10, y: 10 }) })).status, 409);
+      assert.equal((await fetch(`${base}/health?phone=android-u1`)).status, 200);
+      assert.equal((await fetch(`${base}/vms/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot: "android-u1", by: "alice" }) })).status, 200);
+
+      assert.equal((await fetch(`${base}/fleet/assign`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "carol", phone_id: "u1", exclusive: true }) })).status, 200);
+      assert.equal((await fetch(`${base}/vms/action`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "dave" }, body: JSON.stringify({ slot: "android-u1", action: "foreground" }) })).status, 409);
+      assert.equal((await fetch(`${base}/fleet/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user_id: "carol", phone_id: "u1" }) })).status, 200);
+
+      // 3e. Host path jail blocks arbitrary local_path & record out outside jail
+      const jailPush = await fetch(`${base}/vms/action`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot: "linux-11", action: "file_push", local_path: "/etc/passwd", remote_path: "/tmp/p" }) });
+      assert.equal(jailPush.status, 403);
+      const jailRec = await fetch(`${base}/vms/action`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot: "linux-11", action: "record", subaction: "start", out: "/tmp/escape.mp4" }) });
+      assert.equal(jailRec.status, 403);
+
+      // 3f. macOS snapshot exposes @w1 in elements[], windows[0].ref, and snapshot text; findElementByTarget matches w1/@w1
+      const macSnapRes = await (await fetch(`${base}/vms/action`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot: "macos-1", action: "snapshot" }) })).json();
+      assert.equal(macSnapRes.elements.some((e) => e.ref === "@w1"), true);
+      assert.equal(macSnapRes.windows[0].ref, "@w1");
+      assert.match(macSnapRes.snapshot, /@w1 \[window\]/);
+      assert.equal(findElementByTarget(macSnapRes.elements, "@w1")?.cx, 210);
+      assert.equal(findElementByTarget(macSnapRes.elements, "w1")?.cx, 210);
+
+      // 3g. Direct-port cooldown recovers after 500ms instead of permanently latching false
+      const lin1 = await fleet.execSlotAction("linux-11", { action: "foreground" });
+      assert.equal(lin1.transport, "linux-ui-ssh");
+      await new Promise((r) => setTimeout(r, 550));
+      const lin2 = await fleet.execSlotAction("linux-11", { action: "foreground" });
+      assert.equal(lin2.transport, "linux-agent-http");
+      assert.equal(lin2.title, "Recovered");
+
+      // 3h. Honest HTTP status & MCP isError on {ok:false} / {verdict:"fail"}, plus single-slot batch on Linux & execBatch inner failure
+      const iosPush = await fetch(`${base}/vms/action`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot: "ios-1", action: "file_push", remote_path: "/tmp/a", content_base64: "YQ==" }) });
+      assert.equal(iosPush.status, 501);
+      const mcpFailOk = await handleMcpRequest(
+        { jsonrpc: "2.0", id: 50, method: "tools/call", params: { name: "sandbox_vm_control", arguments: { slot: "win11-21", action: "verify" } } },
+        { fetchImpl: async () => new Response(JSON.stringify({ ok: true, verdict: "fail", failed_checks: ["ui"] }), { status: 200 }) },
+      );
+      assert.equal(mcpFailOk.result.isError, true);
+
+      const batchFail = await fleet.execBatch([{ slot: "ios-1", action: "file_push", remote_path: "/tmp/a", content_base64: "YQ==" }]);
+      assert.equal(batchFail.ok, false);
+      assert.equal(batchFail.results[0].ok, false);
+
+      const linBatch = await fleet.execSlotAction("linux-11", { action: "batch", steps: [{ action: "foreground" }] });
+      assert.equal(linBatch.ok, true);
+      assert.equal(linBatch.count, 1);
+
+      // 3i. CLI rejects ephemeral `vm record start --direct` cleanly instead of killing ffmpeg in finally
+      const cliOut = [];
+      const recDirect = await runVmCli(["record", "linux-11", "start", "--direct"], { stdout: (s) => cliOut.push(s), stderr: () => {} });
+      assert.equal(recDirect.exitCode, 1);
+      assert.match(cliOut.join("\n"), /record_start_requires_gateway/);
+    } finally {
+      await gw.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -40,11 +40,16 @@ echo "=== @thinkseek/mobile-sandbox 5-Platform Setup (platform=${PLATFORM}, appl
 echo "Host: $(uname -srm) | KVM: $([[ -r /dev/kvm && -w /dev/kvm ]] && echo rw || echo unavailable)"
 
 if [[ "$APPLY" == "1" ]]; then
-  mkdir -p "${VM_TOOLS_DIR}"/{bin,downloads,images,instances,keys,state,android-avd,artifacts}
+  mkdir -p "${VM_TOOLS_DIR}"/{bin,downloads,images,instances,keys,state,files,android-avd,artifacts}
   if [[ ! -f "${VM_TOOLS_DIR}/keys/vm_ed25519" ]]; then
     ssh-keygen -t ed25519 -N "" -f "${VM_TOOLS_DIR}/keys/vm_ed25519" -C "mobile-sandbox-vm-pool" >/dev/null
     chmod 600 "${VM_TOOLS_DIR}/keys/vm_ed25519"
     echo "Generated SSH keypair: ${VM_TOOLS_DIR}/keys/vm_ed25519"
+  fi
+  if [[ ! -f "${VM_TOOLS_DIR}/keys/vm-agent-token.txt" ]]; then
+    python3 -c 'import secrets; print(secrets.token_hex(24))' > "${VM_TOOLS_DIR}/keys/vm-agent-token.txt"
+    chmod 600 "${VM_TOOLS_DIR}/keys/vm-agent-token.txt"
+    echo "Generated guest agent token: ${VM_TOOLS_DIR}/keys/vm-agent-token.txt"
   fi
   mkdir -p "${HOME}/.config/systemd/user"
   cp "${SCRIPT_DIR}/systemd/vm-pool@.service" "${HOME}/.config/systemd/user/"
@@ -75,13 +80,15 @@ if want linux; then
   cat <<EOF
 
 [2/5 Linux x86_64 Desktop + Nested KVM (vm-11) & Debian 13 Hosts (vm-13, vm-14)]
-  1. Clone Debian 12 XFCE+KVM golden (vm-11, SSH 22211, RDP 33911):
+  1. Clone Debian 12 XFCE+KVM golden (vm-11, SSH 22211, RDP 33911, Agent HTTP 17711):
      ${SCRIPT_DIR}/vm-pool.sh create --id 11 --os linux --golden ${VM_TOOLS_DIR}/images/linux-debian12-golden.qcow2 --size 80G
+     # Set VM_EXTRA_FWDS=17711:17711 in instances/vm-11/meta.env; install linux-ui.py -> ~/.local/bin/vm-linux-ui.py & systemd/vm-linux-agent.service inside vm-11
      systemctl --user enable --now vm-pool@11.service
-  2. Debian 13 (Trixie, glibc 2.41) host VMs for x86Sim iOS (vm-13, port 7380) & macOS (vm-14, port 7381):
+  2. Debian 13 (Trixie, glibc 2.41) host VMs for x86Sim iOS (vm-13, port 7380) & macOS (vm-14, ports 7381/17781/17782):
      ${SCRIPT_DIR}/vm-pool.sh create --id 13 --os linux --golden ${VM_TOOLS_DIR}/images/debian-13-generic-amd64.qcow2 --size 200G
      ${SCRIPT_DIR}/vm-pool.sh create --id 14 --os linux --golden ${VM_TOOLS_DIR}/images/debian-13-generic-amd64.qcow2 --size 200G
-     # Set VM_CPUS=24 VM_RAM=48G VM_EXTRA_FWDS=7380:7380 (vm-13) / 7381:7381 (vm-14) in instances/vm-*/meta.env
+     # Set VM_CPUS=32 VM_RAM=64G VM_EXTRA_FWDS=7380:7380 (vm-13) / 7381:7381,17781:17781,17782:17782 (vm-14) in instances/vm-*/meta.env
+     # Install macos-agent-bridge.py + systemd/vm-macos-agent-bridge.service inside vm-14
      systemctl --user enable --now vm-pool@13.service vm-pool@14.service
 EOF
 fi
@@ -121,9 +128,10 @@ if want windows; then
      ${SCRIPT_DIR}/vm-pool.sh install --id 20 --os win11 --iso ${VM_TOOLS_DIR}/downloads/win11-ltsc-eval.iso \\
        --unattend-iso ${VM_TOOLS_DIR}/images/win11-unattend.iso --press-boot-key
      ${SCRIPT_DIR}/vm-pool.sh seal --id 20 --out ${VM_TOOLS_DIR}/images/win11-24h2-golden.qcow2
-  3. CoW clone 2 persistent slots (win11-21, win11-22; SSH 22221..22222, RDP 33921..33922):
+  3. CoW clone 2 persistent slots (win11-21, win11-22; SSH 22221..22222, RDP 33921..33922, Agent HTTP 17721..17722):
      for id in 21 22; do
        ${SCRIPT_DIR}/vm-pool.sh create --id \$id --os win11 --golden ${VM_TOOLS_DIR}/images/win11-24h2-golden.qcow2
+       # Set VM_EXTRA_FWDS=177\${id}:17777 in instances/vm-\${id}/meta.env and install win-desktop-agent.ps1 as Session-1 task
      done
      systemctl --user enable --now vm-pool@21.service vm-pool@22.service
 EOF

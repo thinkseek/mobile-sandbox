@@ -53,6 +53,7 @@ export const VM_HELP = `Usage: mobile-sandbox vm <subcommand> [args] [global opt
 
 Global options (valid on any vm subcommand):
   --gateway <URL>         Gateway base URL (default: $MOBILE_SANDBOX_URL or http://127.0.0.1:8796; alias --url except on launch)
+  --owner <WHO>           Lease owner identity sent as X-Sandbox-Owner (default: $MOBILE_SANDBOX_OWNER)
   --direct                Bypass gateway and run directly via local VmFleetManager
   --json                  Output raw JSON on status (or pass JSON payload on action/batch)
 
@@ -191,6 +192,7 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
     direct: Boolean(flags.direct),
     url: String(gatewayUrl).replace(/\/+$/, ""),
     token: String(flags.token || process.env.MOBILE_SANDBOX_TOKEN || ""),
+    owner: String(flags.owner || flags.by || process.env.MOBILE_SANDBOX_OWNER || "").trim(),
   };
 
   if (sub === "status" || sub === "--json") {
@@ -215,7 +217,13 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
   }
   if (sub === "release") {
     const slot = requireSlot(positional[0], sub);
-    return { kind: "release", slot, body: { slot, ...(flags.by ? { by: String(flags.by) } : {}) }, transport };
+    const by = String(flags.by || flags.owner || process.env.MOBILE_SANDBOX_OWNER || "").trim();
+    return {
+      kind: "release",
+      slot,
+      body: { slot, ...(by ? { by } : {}), ...(flags.force ? { force: true } : {}) },
+      transport,
+    };
   }
   if (sub === "screenshot" || sub === "frame") {
     const slot = requireSlot(positional[0], sub);
@@ -532,6 +540,7 @@ async function tryGatewayCall(transport, reqPath, { method = "GET", body = null,
   if (transport.direct) return { fallback: true };
   const headers = {
     ...(transport.token ? { "X-Sandbox-Token": transport.token } : {}),
+    ...(transport.owner ? { "X-Sandbox-Owner": transport.owner } : {}),
     ...(body !== null ? { "Content-Type": "application/json" } : {}),
   };
   let res;
@@ -571,7 +580,7 @@ async function tryGatewayCall(transport, reqPath, { method = "GET", body = null,
   return { fallback: false, status: res.status, data };
 }
 
-export async function runVmCli(rawArgs, { cwd = process.cwd(), fetchImpl = fetch, createFleet = createVmFleetManager, stdout = console.log } = {}) {
+export async function runVmCli(rawArgs, { cwd = process.cwd(), fetchImpl = fetch, createFleet = createVmFleetManager, stdout = console.log, stderr = console.error } = {}) {
   const parsed = parseVmCliArgs(rawArgs, { cwd });
   if (parsed.kind === "help") {
     stdout(VM_HELP);
@@ -579,6 +588,7 @@ export async function runVmCli(rawArgs, { cwd = process.cwd(), fetchImpl = fetch
   }
 
   // 1. Try warm gateway fast path first (unless --direct)
+  let fellBackFromGateway = false;
   if (!parsed.transport.direct) {
     if (parsed.kind === "status") {
       const gw = await tryGatewayCall(parsed.transport, `/vms${parsed.fresh ? "?fresh=1" : ""}`, { fetchImpl });
@@ -586,18 +596,21 @@ export async function runVmCli(rawArgs, { cwd = process.cwd(), fetchImpl = fetch
         stdout(parsed.json ? JSON.stringify(gw.data, null, 2) : formatFleetTable(gw.data));
         return { ok: gw.data?.ok !== false, exitCode: gw.data?.ok === false ? 1 : 0, via: "gateway" };
       }
+      fellBackFromGateway = true;
     } else if (parsed.kind === "claim") {
       const gw = await tryGatewayCall(parsed.transport, "/vms/claim", { method: "POST", body: parsed.body, fetchImpl });
       if (!gw.fallback) {
         stdout(JSON.stringify(gw.data, null, 2));
         return { ok: Boolean(gw.data?.ok), exitCode: gw.data?.ok ? 0 : 1, via: "gateway" };
       }
+      fellBackFromGateway = true;
     } else if (parsed.kind === "release") {
       const gw = await tryGatewayCall(parsed.transport, "/vms/release", { method: "POST", body: parsed.body, fetchImpl });
       if (!gw.fallback) {
         stdout(JSON.stringify(gw.data, null, 2));
         return { ok: Boolean(gw.data?.ok), exitCode: gw.data?.ok ? 0 : 1, via: "gateway" };
       }
+      fellBackFromGateway = true;
     } else if (parsed.kind === "screenshot") {
       const q = new URLSearchParams({ slot: parsed.slot, format: parsed.opts.format });
       if (parsed.opts.width > 0) q.set("width", String(parsed.opts.width));
@@ -616,21 +629,23 @@ export async function runVmCli(rawArgs, { cwd = process.cwd(), fetchImpl = fetch
         }
         return { ok: true, exitCode: 0, via: "gateway" };
       }
+      fellBackFromGateway = true;
     } else if (parsed.kind === "batch") {
       const gw = await tryGatewayCall(parsed.transport, "/vms/batch", { method: "POST", body: { ops: parsed.ops }, fetchImpl });
       if (!gw.fallback) {
         stdout(JSON.stringify(gw.data, null, 2));
         return { ok: Boolean(gw.data?.ok), exitCode: gw.data?.ok ? 0 : 1, via: "gateway" };
       }
+      fellBackFromGateway = true;
     } else if (parsed.kind === "action") {
-      const isLocalGw = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(parsed.transport.url);
+      // Always encode/decode client-side local files so gateway stays strictly jailed on local_path.
       let reqPayload = parsed.payload;
       let pullOutLocal = "";
-      if (!isLocalGw && reqPayload.action === "file_push" && reqPayload.local_path) {
+      if (reqPayload.action === "file_push" && reqPayload.local_path) {
         const buf = fs.readFileSync(reqPayload.local_path);
         const { local_path: _lp, ...restPayload } = reqPayload;
         reqPayload = { ...restPayload, content_base64: buf.toString("base64") };
-      } else if (!isLocalGw && reqPayload.action === "file_pull" && reqPayload.local_path) {
+      } else if (reqPayload.action === "file_pull" && reqPayload.local_path) {
         pullOutLocal = reqPayload.local_path;
         const { local_path: _lp, ...restPayload } = reqPayload;
         reqPayload = restPayload;
@@ -647,11 +662,25 @@ export async function runVmCli(rawArgs, { cwd = process.cwd(), fetchImpl = fetch
         const failed = gw.status >= 400 || gw.data?.ok === false || gw.data?.verdict === "fail";
         return { ok: !failed, exitCode: failed ? 1 : 0, via: "gateway" };
       }
+      fellBackFromGateway = true;
     }
   }
 
+  if (fellBackFromGateway) {
+    stderr(`[mobile-sandbox] gateway unreachable at ${parsed.transport.url}; falling back to direct mode`);
+  }
+  if (parsed.kind === "action" && parsed.payload?.action === "record" && String(parsed.payload?.subaction || "").toLowerCase() === "start") {
+    const errObj = {
+      ok: false,
+      error: "record_start_requires_gateway",
+      message: "vm record start requires a running gateway (e.g. `mobile-sandbox serve`) so ffmpeg stays alive across CLI invocations",
+    };
+    stdout(JSON.stringify(errObj, null, 2));
+    return { ok: false, exitCode: 1, via: "direct" };
+  }
+
   // 2. Fallback (or --direct): local VmFleetManager
-  const fleet = createFleet();
+  const fleet = createFleet({ jailHostPaths: false });
   try {
     if (parsed.kind === "status") {
       const report = await fleet.getFleetStatus({ fresh: parsed.fresh });
@@ -708,15 +737,22 @@ async function main() {
     return;
   }
   if (cmd === "doctor") {
+    const gwUrl = String(flag("--gateway", flag("--url", process.env.MOBILE_SANDBOX_URL || "http://127.0.0.1:8796"))).replace(/\/+$/, "");
     const fleet = createVmFleetManager();
     try {
-      const [android, ios, macos, desktop] = await Promise.all([
+      const [android, ios, macos, desktop, gwHealth] = await Promise.all([
         probeAndroidHost(),
         probeIosHost(),
         fleet.macosDriver.probeHub(),
         probeDesktopHost(),
+        fetch(`${gwUrl}/vms`, { signal: AbortSignal.timeout(3000) })
+          .then(async (r) => ({ reachable: r.ok, status: r.status, total_slots: r.ok ? Number((await r.json())?.total || 0) : 0 }))
+          .catch((e) => ({ reachable: false, error: String(e?.message || e) })),
       ]);
-      console.log(JSON.stringify({ ok: true, platforms: VM_PLATFORMS, android, ios, macos, desktop }, null, 2));
+      const kvmOk = Boolean(desktop?.kvm?.accessible || android?.kvm);
+      const ok = kvmOk && Boolean(gwHealth.reachable || android?.adb_bin || desktop?.qemu?.available);
+      console.log(JSON.stringify({ ok, kvm_ready: kvmOk, gateway: { url: gwUrl, ...gwHealth }, platforms: VM_PLATFORMS, android, ios, macos, desktop }, null, 2));
+      if (!ok) process.exit(1);
     } finally {
       fleet.close();
     }
@@ -803,28 +839,18 @@ async function main() {
   if (cmd === "snapshot") {
     const sub = argv[1];
     const grpc = new EmulatorGrpcClient();
-    const [{ runVerifiedLoop, runVisionTask }, { captureAndroidEvidence }, { verifyTask }] = await Promise.all([
-      import("./vision_agent.mjs"),
-      import("./evidence_collector.mjs"),
-      import("./verifier.mjs"),
-    ]);
     try {
       if (sub === "list") console.log(JSON.stringify(await grpc.listSnapshots(), null, 2));
       else if (sub === "save") console.log(JSON.stringify(await grpc.saveSnapshot(argv[2]), null, 2));
       else if (sub === "load") console.log(JSON.stringify(await grpc.loadSnapshot(argv[2]), null, 2));
       else if (sub === "delete") console.log(JSON.stringify(await grpc.deleteSnapshot(argv[2]), null, 2));
-      else throw new Error("usage: mobile-sandbox snapshot <list | save NAME | load NAME | delete NAME>");
+      else throw new Error("usage: mobile-sandbox snapshot <list | save NAME | load NAME | delete NAME>  (legacy Android checkpoint; prefer `mobile-sandbox vm checkpoint`)");
     } finally { grpc.close(); }
     return;
   }
   if (cmd === "clipboard") {
     const sub = argv[1] || "get";
     const grpc = new EmulatorGrpcClient();
-    const [{ runVerifiedLoop, runVisionTask }, { captureAndroidEvidence }, { verifyTask }] = await Promise.all([
-      import("./vision_agent.mjs"),
-      import("./evidence_collector.mjs"),
-      import("./verifier.mjs"),
-    ]);
     try {
       if (sub === "get") console.log(JSON.stringify({ ok: true, text: await grpc.getClipboard() }));
       else if (sub === "set") { await grpc.setClipboard(flag("--text", argv[2] || "")); console.log(JSON.stringify({ ok: true })); }
@@ -908,7 +934,8 @@ async function main() {
       }
       return n;
     };
-    const goal = flag("--goal", argv.slice(1).join(" ")).trim();
+    const goalFlag = flag("--goal", "");
+    const goal = (goalFlag || argv.slice(1).filter((a, idx, arr) => !a.startsWith("--") && !(idx > 0 && arr[idx - 1].startsWith("--"))).join(" ")).trim();
     if (!goal) throw new Error("usage: mobile-sandbox agent --goal <GOAL>");
     const adbSerial = flag("--serial");
     const verifyRequested = [

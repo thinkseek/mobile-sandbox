@@ -441,8 +441,10 @@ function parseFleetFromEnv({ adbSerial, grpc }) {
 function getRequestOwner(req, body = null, urlObj = null) {
   return String(
     body?.owner
+      || body?.by
       || body?.user_id
       || urlObj?.searchParams?.get("owner")
+      || urlObj?.searchParams?.get("by")
       || urlObj?.searchParams?.get("user_id")
       || req.headers["x-sandbox-owner"]
       || req.headers["x-phone-owner"]
@@ -612,7 +614,24 @@ export function createSandboxGateway({
 
   const pickSlot = (urlObj, req) => {
     const requested = requestedSlotId(urlObj, req);
-    return requested ? slots.get(requested) || null : defaultSlot;
+    if (!requested) return defaultSlot;
+    if (slots.has(requested)) return slots.get(requested);
+    if (requested.startsWith("android-") && slots.has(requested.slice("android-".length))) {
+      return slots.get(requested.slice("android-".length));
+    }
+    return null;
+  };
+  const linkedAndroidSlot = (vmSlotName) => {
+    const s = String(vmSlotName || "").trim();
+    if (slots.has(s)) return slots.get(s);
+    if (s.startsWith("android-") && slots.has(s.slice("android-".length))) {
+      return slots.get(s.slice("android-".length));
+    }
+    return null;
+  };
+  const linkedVmSlotName = (androidSlotId) => {
+    const id = String(androidSlotId || "").trim();
+    return id.startsWith("android-") ? id : `android-${id}`;
   };
 
   const verifyAndroid = async (slot, { goal, cfg, beforePng = null, afterPng = null, beforeSms = null, beforeSmsFailed = false }) => {
@@ -780,6 +799,19 @@ export function createSandboxGateway({
       return { status: 409, body: { ok: false, error: "slot_busy", phone_id: slot.id, in_flight_writes: slot.inFlightWrites } };
     }
     if (slot.clipboardDirty) return dirtyFence();
+    const vmLeaseDenied = fleetMgr?.checkLeaseAccess?.(linkedVmSlotName(slot.id), owner);
+    if (vmLeaseDenied) return vmLeaseDenied;
+    return null;
+  };
+
+  const checkVmRouteLease = (slotName, owner) => {
+    const vmDenied = fleetMgr?.checkLeaseAccess?.(slotName, owner);
+    if (vmDenied) return vmDenied;
+    const androidLinked = linkedAndroidSlot(slotName);
+    if (androidLinked) {
+      const andDenied = checkLeaseAccess(androidLinked, owner);
+      if (andDenied) return andDenied;
+    }
     return null;
   };
 
@@ -1039,8 +1071,15 @@ export function createSandboxGateway({
       }
       if (method === "POST" && pathname === "/vms/claim") {
         const b = await readJsonBody(req);
-        const r = fleetMgr.claimSlot(b.slot, {
-          by: b.by,
+        const slotName = String(b.slot || "").trim();
+        const owner = String(b.by || getRequestOwner(req, b, urlObj) || "").trim();
+        const androidLinked = linkedAndroidSlot(slotName);
+        if (androidLinked && !b.force) {
+          const andDenied = checkLeaseAccess(androidLinked, owner);
+          if (andDenied) return sendJson(res, andDenied.status, andDenied.body);
+        }
+        const r = fleetMgr.claimSlot(slotName, {
+          by: owner,
           purpose: b.purpose,
           ttlMin: b.ttl_min ?? b.ttlMin,
           force: Boolean(b.force),
@@ -1049,11 +1088,15 @@ export function createSandboxGateway({
       }
       if (method === "POST" && pathname === "/vms/release") {
         const b = await readJsonBody(req);
-        const r = fleetMgr.releaseSlot(b.slot, { by: b.by });
+        const owner = String(b.by || getRequestOwner(req, b, urlObj) || "").trim();
+        const r = fleetMgr.releaseSlot(b.slot, { by: owner, force: Boolean(b.force) });
         return sendJson(res, r.status || (r.ok ? 200 : 409), r);
       }
       if (method === "GET" && (pathname === "/vms/frame.png" || pathname === "/vms/frame")) {
         const slotName = String(urlObj.searchParams.get("slot") || "").trim();
+        const owner = getRequestOwner(req, null, urlObj);
+        const deniedVm = checkVmRouteLease(slotName, owner);
+        if (deniedVm) return sendJson(res, deniedVm.status, deniedVm.body);
         const format = String(urlObj.searchParams.get("format") || "png").toLowerCase();
         const width = Number(urlObj.searchParams.get("width") || 0);
         const height = Number(urlObj.searchParams.get("height") || 0);
@@ -1076,10 +1119,28 @@ export function createSandboxGateway({
       }
       if (method === "POST" && pathname === "/vms/action") {
         const b = await readJsonBody(req);
-        return sendJson(res, 200, await fleetMgr.execSlotAction(b.slot, b));
+        const owner = getRequestOwner(req, b, urlObj);
+        const deniedVm = checkVmRouteLease(b.slot, owner);
+        if (deniedVm) return sendJson(res, deniedVm.status, deniedVm.body);
+        const out = await fleetMgr.execSlotAction(b.slot, b);
+        const androidLinked = linkedAndroidSlot(b.slot);
+        if (androidLinked && !["snapshot", "foreground", "logs", "processes", "apps", "network", "verify", "file_pull"].includes(b.action)) {
+          androidLinked.invalidateFrameCache();
+        }
+        const statusCode = out?.ok === false ? (Number(out.status) || 400) : 200;
+        return sendJson(res, statusCode, out);
       }
       if (method === "POST" && pathname === "/vms/batch") {
         const b = await readJsonBody(req);
+        const headerOwner = getRequestOwner(req, b, urlObj);
+        if (Array.isArray(b.ops)) {
+          for (const item of b.ops) {
+            const slotName = String(item?.slot || "").trim();
+            const itemOwner = String(item?.owner || item?.by || headerOwner || "").trim();
+            const deniedVm = checkVmRouteLease(slotName, itemOwner);
+            if (deniedVm) return sendJson(res, deniedVm.status, deniedVm.body);
+          }
+        }
         const out = await fleetMgr.execBatch(b.ops);
         return sendJson(res, out.ok ? 200 : 207, out);
       }

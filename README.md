@@ -159,7 +159,7 @@ mobile-sandbox vm action android-a1 --json '{"action":"foreground"}'
 ```bash
 npm run doctor              # 探测全部 5 平台（KVM / QEMU / OVMF / swtpm / ADB / x86Sim Hub / 黄金底包）
 npm run vms                 # 查看 19 槽位实时状态、CPU/内存、连接数、BUSY 负载与租约
-npm run check:ci            # 完整本地 CI（bash/python/perl 语法 + 87 单测 + Registry + Cairn Z3 校验与 lint）
+npm run check:ci            # 完整本地 CI（bash/python/perl 语法 + 88 单测 + Registry + Cairn Z3 校验与 lint）
 npm run audit:5platforms    # 5 平台 67 项全量 Action × Observation 实机矩阵验收（含语义点击/文件互传/录屏/验证）
 npm run e2e:5platforms      # 5 平台基础联调与 /vms/batch 验活
 npm run e2e:android         # Android 10 项 stdio MCP -> gRPC -> Cairn 闭环验活
@@ -179,7 +179,7 @@ npm run cairn:build         # Z3 + LLVM 重新证明并同步 src/generated/cair
 node src/cli.mjs serve --host 127.0.0.1 --port 8796   # 启动即后台 prewarm 全部空闲槽位连接池
 ```
 
-MCP 配置（20 个标准工具：18 个 Android 专用工具 + `sandbox_vm_fleet` + 28 动作 `sandbox_vm_control`）：
+MCP 配置（支持按需 Profile：`MOBILE_SANDBOX_MCP_PROFILE=core` 默认仅暴露 3 个 5 平台统一工具 `sandbox_vm_fleet` / `sandbox_vm_control` / `sandbox_vm_batch`；`android` 额外挂载 5 个 Android 专属扩展；`full` 暴露全量 21 工具，向后兼容直调）：
 
 ```json
 {
@@ -188,7 +188,8 @@ MCP 配置（20 个标准工具：18 个 Android 专用工具 + `sandbox_vm_flee
       "command": "node",
       "args": ["/path/to/mobile-sandbox/src/mcp_server.mjs"],
       "env": {
-        "MOBILE_SANDBOX_URL": "http://127.0.0.1:8796"
+        "MOBILE_SANDBOX_URL": "http://127.0.0.1:8796",
+        "MOBILE_SANDBOX_MCP_PROFILE": "core"
       }
     }
   }

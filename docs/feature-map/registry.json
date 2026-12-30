@@ -163,10 +163,10 @@
     },
     {
       "id": "cap-ms-gateway-and-mcp",
-      "title": "Multi-Phone HTTP/2 gRPC Gateway & 20-Tool MCP Server",
+      "title": "Unified 5-Platform Gateway & Modular MCP Server",
       "kind": "capability",
       "parent": "domain-mobile-sandbox",
-      "summary": "Resident multi-phone gateway (u1/u2/u3), persistent ffmpeg MJPEG stream, and standard stdio MCP server for coding agents.",
+      "summary": "Unified 5-platform HTTP gateway (:8796) with enforced exclusive leases, jailed host transfers, persistent VNC/gRPC/MCP pools, and profile-scoped stdio MCP server (core 5-platform + optional Android extensions).",
       "chain_tier": "main",
       "tags": [
         "mcp",

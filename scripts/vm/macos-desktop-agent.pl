@@ -15,6 +15,7 @@ use JSON::PP qw(encode_json decode_json);
 use MIME::Base64 qw(encode_base64 decode_base64);
 
 my $PORT = int($ARGV[0] || 17781);
+my $AGENT_TOKEN = $ENV{VM_AGENT_TOKEN} // "";
 $SIG{PIPE} = 'IGNORE';
 
 sub sh_quote {
@@ -331,9 +332,24 @@ while (my $client = $server->accept()) {
         my ($method, $target) = $req_line =~ /^([A-Z]+)\s+(\S+)/;
         return unless $method && $target;
         my $content_len = 0;
+        my $req_token = "";
         while (my $h = <$client>) {
             last if $h eq "\r\n" || $h eq "\n";
             $content_len = int($1) if $h =~ /^Content-Length:\s*(\d+)/i;
+            if ($h =~ /^X-Agent-Token:\s*(.+?)\r?\n?$/i) { $req_token = $1; }
+        }
+        my ($path, $query) = split /\?/, $target, 2;
+        $path =~ s{/+$}{};
+        $path = '/' if $path eq '';
+        if ($AGENT_TOKEN ne '' && $path ne '/' && $path ne '/health') {
+            my $diff = length($req_token) ^ length($AGENT_TOKEN);
+            for (my $i = 0; $i < length($AGENT_TOKEN) && $i < length($req_token); $i++) {
+                $diff |= ord(substr($req_token, $i, 1)) ^ ord(substr($AGENT_TOKEN, $i, 1));
+            }
+            if ($diff != 0) {
+                send_json($client, 401, { ok => JSON::PP::false, error => "unauthorized" });
+                return;
+            }
         }
         my $raw_body = "";
         if ($content_len > 0 && $content_len <= 12582912) {
@@ -346,9 +362,6 @@ while (my $client = $server->accept()) {
                 $rem -= $n;
             }
         }
-        my ($path, $query) = split /\?/, $target, 2;
-        $path =~ s{/+$}{};
-        $path = '/' if $path eq '';
         my %qs;
         if (defined $query) {
             for my $kv (split /&/, $query) {
@@ -413,7 +426,7 @@ while (my $client = $server->accept()) {
                 send_json($client, 400, { ok => JSON::PP::false, error => "missing_command" });
             } else {
                 my ($rc, $out) = run_cmd("/bin/zsh -lc " . sh_quote($cmd), undef, 15);
-                send_json($client, 200, { ok => ($rc == 0 ? JSON::PP::true : JSON::PP::false), exit_code => $rc, stdout => utf8_str($out) });
+                send_json($client, 200, { ok => ($rc == 0 ? JSON::PP::true : JSON::PP::false), exitCode => $rc, exit_code => $rc, stdout => utf8_str($out), stderr => "" });
             }
         } elsif ($method eq 'POST' && $path eq '/file/push') {
             my $rp = $body->{remote_path} // "";

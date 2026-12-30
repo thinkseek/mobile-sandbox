@@ -23,7 +23,10 @@ import {
   openAndroidUrl,
   parseResumedActivity,
   readLogcat,
+  resolveJailedHostPath,
   scanCrashAndAnr,
+  validateRemotePath,
+  waitForAdbReady,
 } from "./driver_android.mjs";
 import { dumpAndroidHierarchy, formatElementTable, parseUiHierarchy } from "./hybrid_perception.mjs";
 import { launchAndroidPackage } from "./vision_agent.mjs";
@@ -85,8 +88,8 @@ export function findElementByTarget(elements, target) {
       ...pt,
     };
   };
-  // 1. Exact ref / id match (@e3, @o5, #3, 3)
-  const numM = /^(?:@?[eo]?|#)(\d+)$/i.exec(raw);
+  // 1. Exact ref / id match (@e3, @o5, @w1, #3, 3)
+  const numM = /^(?:@?[eow]?|#)(\d+)$/i.exec(raw);
   for (const el of elements) {
     const ref = String(el?.ref || "").toLowerCase();
     if (ref && (ref === low || ref === `@${low}`)) return norm(el);
@@ -265,16 +268,22 @@ export function defaultFleetCatalog({ vmToolsDir = process.env.MOBILE_SANDBOX_VM
   };
 }
 
-export function loadLeases(leasesFile, { nowMs = Date.now() } = {}) {
+export function loadLeases(leasesFile, { nowMs = Date.now(), strict = false } = {}) {
   try {
     if (!fs.existsSync(leasesFile)) return {};
     const raw = JSON.parse(fs.readFileSync(leasesFile, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      if (strict) throw Object.assign(new Error("corrupt VM leases file"), { status: 500, code: "corrupt_leases_file" });
+      return {};
+    }
     const out = {};
-    for (const [k, v] of Object.entries(raw || {})) {
-      if (!v?.expires_at_ms || v.expires_at_ms > nowMs) out[k] = v;
+    for (const [k, v] of Object.entries(raw)) {
+      if (v && Number.isFinite(Number(v.expires_at_ms)) && Number(v.expires_at_ms) > nowMs) out[k] = v;
     }
     return out;
-  } catch {
+  } catch (err) {
+    if (err?.code === "ENOENT") return {};
+    if (strict) throw err;
     return {};
   }
 }
@@ -287,7 +296,7 @@ function withLeaseLock(leasesFile, fn) {
   const deadline = Date.now() + 3000;
   while (fd === null) {
     try {
-      fd = fs.openSync(lockPath, "wx");
+      fd = fs.openSync(lockPath, "wx", 0o600);
       fs.writeSync(fd, `${process.pid}\n`);
     } catch (err) {
       if (err?.code !== "EEXIST") throw err;
@@ -300,10 +309,10 @@ function withLeaseLock(leasesFile, fn) {
     }
   }
   try {
-    const data = loadLeases(leasesFile);
+    const data = loadLeases(leasesFile, { strict: true });
     const result = fn(data);
     const tmp = `${leasesFile}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o644 });
+    fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
     fs.renameSync(tmp, leasesFile);
     return result;
   } finally {
@@ -312,13 +321,40 @@ function withLeaseLock(leasesFile, fn) {
   }
 }
 
-export function claimSlot(slot, { by, purpose = "testing", ttlMin = 120, force = false, leasesFile } = {}) {
+export function checkVmLeaseAccess(slot, owner = "", { leasesFile, nowMs = Date.now() } = {}) {
+  const cleanSlot = String(slot || "").trim();
+  if (!cleanSlot) return null;
+  const targetFile = leasesFile || defaultFleetCatalog().leasesFile;
+  const leases = loadLeases(targetFile, { nowMs, strict: true });
+  const cur = leases[cleanSlot];
+  if (!cur) return null;
+  const cleanOwner = String(owner || "").trim();
+  if (cleanOwner && cur.by === cleanOwner) return null;
+  return {
+    status: 409,
+    body: {
+      ok: false,
+      error: "slot_claimed",
+      slot: cleanSlot,
+      owner: cur.by,
+      purpose: cur.purpose,
+      expires_at_ms: cur.expires_at_ms,
+    },
+  };
+}
+
+export function claimSlot(slot, { by, purpose = "testing", ttlMin = 120, force = false, leasesFile, knownSlots = null } = {}) {
   const cleanSlot = String(slot || "").trim();
   const cleanBy = String(by || "").trim();
   if (!SLOT_ID_RE.test(cleanSlot)) throw Object.assign(new Error(`invalid slot id: ${slot}`), { status: 400, code: "invalid_slot" });
+  if (knownSlots && !knownSlots.has(cleanSlot)) throw Object.assign(new Error(`unknown slot: ${cleanSlot}`), { status: 404, code: "slot_not_found" });
   if (!cleanBy || cleanBy.length > 64) throw Object.assign(new Error("claim requires --by <owner>"), { status: 400, code: "invalid_owner" });
   const targetFile = leasesFile || defaultFleetCatalog().leasesFile;
-  const ttl = Math.max(0, Math.min(10_080, Math.trunc(Number(ttlMin) || 0)));
+  const rawTtl = ttlMin === undefined || ttlMin === null || ttlMin === "" ? 120 : Number(ttlMin);
+  if (!Number.isFinite(rawTtl) || rawTtl <= 0) {
+    throw Object.assign(new Error("ttl_min must be a positive number (1..10080)"), { status: 400, code: "invalid_ttl" });
+  }
+  const ttl = Math.max(1, Math.min(10_080, Math.trunc(rawTtl)));
   return withLeaseLock(targetFile, (data) => {
     const cur = data[cleanSlot];
     if (cur && cur.by !== cleanBy && !force) {
@@ -330,22 +366,29 @@ export function claimSlot(slot, { by, purpose = "testing", ttlMin = 120, force =
       by: cleanBy,
       purpose: String(purpose || "testing").slice(0, 160),
       since: nowIso(),
-      expires_at_ms: ttl > 0 ? nowMs + ttl * 60_000 : null,
+      expires_at_ms: nowMs + ttl * 60_000,
     };
     data[cleanSlot] = lease;
     return { ok: true, status: 200, slot: cleanSlot, lease };
   });
 }
 
-export function releaseSlot(slot, { by = "", leasesFile } = {}) {
+export function releaseSlot(slot, { by = "", force = false, leasesFile } = {}) {
   const cleanSlot = String(slot || "").trim();
+  const cleanBy = String(by || "").trim();
   if (!SLOT_ID_RE.test(cleanSlot)) throw Object.assign(new Error(`invalid slot id: ${slot}`), { status: 400, code: "invalid_slot" });
   const targetFile = leasesFile || defaultFleetCatalog().leasesFile;
   return withLeaseLock(targetFile, (data) => {
     const cur = data[cleanSlot];
     if (!cur) return { ok: true, status: 200, slot: cleanSlot, released: false, already_free: true };
-    if (by && cur.by !== by) {
-      return { ok: false, status: 409, error: "lease_owner_mismatch", slot: cleanSlot, owner: cur.by };
+    if (!force && (!cleanBy || cur.by !== cleanBy)) {
+      return {
+        ok: false,
+        status: 409,
+        error: cleanBy ? "lease_owner_mismatch" : "lease_owner_required",
+        slot: cleanSlot,
+        owner: cur.by,
+      };
     }
     delete data[cleanSlot];
     return { ok: true, status: 200, slot: cleanSlot, released: true };
@@ -376,6 +419,43 @@ export function createVmFleetManager(opts = {}) {
   const statusCacheTtlMs = Math.max(0, Number(opts.statusCacheTtlMs || 0));
   const frameCacheMs = Math.max(0, Number(opts.frameCacheMs || 0));
   const backgroundRefreshMs = Math.max(0, Number(opts.backgroundRefreshMs || 0));
+  const jailHostPaths = opts.jailHostPaths !== false;
+  const filesDir = opts.filesDir || process.env.MOBILE_SANDBOX_FILES_DIR || path.join(cfg.vmToolsDir, "files");
+  const artifactsDir = opts.artifactsDir || process.env.MOBILE_SANDBOX_ARTIFACTS_DIR || path.join(cfg.vmToolsDir, "artifacts");
+  const directPortCooldownMs = Math.max(500, Number(opts.directPortCooldownMs || 15_000));
+  const agentToken = (() => {
+    if (opts.agentToken !== undefined) return String(opts.agentToken || "").trim();
+    if (process.env.MOBILE_SANDBOX_AGENT_TOKEN) return String(process.env.MOBILE_SANDBOX_AGENT_TOKEN).trim();
+    try {
+      const p = path.join(cfg.vmToolsDir, "keys/vm-agent-token.txt");
+      if (fs.existsSync(p)) return fs.readFileSync(p, "utf8").trim();
+    } catch {}
+    return "";
+  })();
+  const knownSlots = new Set([
+    ...(cfg.androidProd || []).map((p) => p.slot),
+    ...(cfg.androidPoolSlots || []).map((i) => `android-a${i}`),
+    ...(cfg.iosHost?.slots || []),
+    ...(cfg.macosHost?.slots || []),
+    ...(cfg.win11VmIds || []).map((id) => `win11-${id}`),
+    ...(cfg.linuxVms || []).map((v) => v.slot),
+    ...(cfg.arm64Remote || []).map((r) => r.slot),
+  ]);
+  const lastViewportBySlot = new Map();
+  const isDirectPortCooling = (map, slot) => {
+    const st = map.get(slot);
+    return Boolean(st && st.ok === false && Date.now() < st.retryAfter);
+  };
+  const markDirectPortFail = (map, slot) => {
+    map.set(slot, { ok: false, retryAfter: Date.now() + directPortCooldownMs });
+  };
+  const markDirectPortOk = (map, slot) => {
+    map.set(slot, { ok: true, retryAfter: 0 });
+  };
+  const agentHeaders = (withJson = false) => ({
+    ...(withJson ? { "Content-Type": "application/json" } : {}),
+    ...(agentToken ? { "X-Agent-Token": agentToken } : {}),
+  });
 
   const iosDriver = opts.iosDriver || createX86SimDriver({
     sshPort: cfg.iosHost.sshPort,
@@ -716,14 +796,24 @@ export function createVmFleetManager(opts = {}) {
     const linM = /^linux-(\d+)$/.exec(s);
     if (linM) {
       const id = Number(linM[1]);
+      const lv = (cfg.linuxVms || []).find((x) => x.vmid === id);
       return {
         platform: "linux",
         vmid: id,
         sshPort: 22200 + id,
         vncPort: 5900 + id,
         sshUser: "tiger",
+        isHostVm: Boolean(lv?.role),
+        role: lv?.role || "",
         qmpSock: path.join(cfg.vmToolsDir, `instances/vm-${id}/qmp.sock`),
       };
+    }
+    const armR = (cfg.arm64Remote || []).find((r) => r.slot === s);
+    if (armR) {
+      throw Object.assign(
+        new Error(`slot ${s} is managed remotely on ${armR.host} (${armR.endpoint}); direct local gateway actions are unsupported`),
+        { status: 501, code: "remote_slot_not_directly_controlled", host: armR.host, endpoint: armR.endpoint },
+      );
     }
     const andPoolM = /^android-a(\d+)$/.exec(s);
     if (andPoolM) {
@@ -832,28 +922,31 @@ export function createVmFleetManager(opts = {}) {
 
   const winDesktopCall = async (slot, target, method, route, body = null, { timeoutMs = 12_000 } = {}) => {
     const directPort = 17700 + Number(target.vmid || 0);
-    if (directPort > 17700 && winDirectPortState.get(slot) !== false) {
+    if (directPort > 17700 && !isDirectPortCooling(winDirectPortState, slot)) {
       try {
         const res = await fetchImpl(`http://127.0.0.1:${directPort}${route}`, {
           method,
-          ...(body !== null ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+          headers: agentHeaders(body !== null),
+          ...(body !== null ? { body: JSON.stringify(body) } : {}),
           signal: AbortSignal.timeout(timeoutMs),
         });
-        winDirectPortState.set(slot, true);
+        markDirectPortOk(winDirectPortState, slot);
         const parsed = await res.json();
         return { ...parsed, transport: "win-agent-http" };
       } catch (err) {
         const code = err?.cause?.code || err?.code || "";
-        if (!winDirectPortState.has(slot) && (code === "ECONNREFUSED" || code === "ECONNRESET" || /fetch failed/i.test(String(err?.message || "")))) {
-          winDirectPortState.set(slot, false);
+        if (code === "ECONNREFUSED" || code === "ECONNRESET" || /fetch failed/i.test(String(err?.message || ""))) {
+          markDirectPortFail(winDirectPortState, slot);
         }
       }
     }
     const bodyB64 = body !== null ? Buffer.from(JSON.stringify(body), "utf8").toString("base64") : "";
+    const tokHdr = agentToken ? `$req.Headers.Add("X-Agent-Token", ${JSON.stringify(agentToken)})` : "";
     const ps = [
       `$req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:17777${route}")`,
       `$req.Method = "${method}"`,
       `$req.Timeout = ${Math.max(2000, timeoutMs)}`,
+      tokHdr,
       bodyB64
         ? `$req.ContentType = "application/json; charset=utf-8"; $b = [Convert]::FromBase64String("${bodyB64}"); $req.ContentLength = $b.Length; $s = $req.GetRequestStream(); $s.Write($b, 0, $b.Length); $s.Close()`
         : "",
@@ -875,27 +968,29 @@ export function createVmFleetManager(opts = {}) {
   const linuxDesktopCall = async (slot, target, method, route, body = null, { timeoutMs = 12_000 } = {}) => {
     if (!useFastPools && !opts.linuxDesktopPreferAgent) return null;
     const directPort = target?.vmid ? 17700 + Number(target.vmid) : 0;
-    if (directPort <= 17700 || linuxDirectPortState.get(slot) === false) return null;
+    if (directPort <= 17700 || isDirectPortCooling(linuxDirectPortState, slot)) return null;
     try {
       const res = await fetchImpl(`http://127.0.0.1:${directPort}${route}`, {
         method,
-        ...(body !== null ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+        headers: agentHeaders(body !== null),
+        ...(body !== null ? { body: JSON.stringify(body) } : {}),
         signal: AbortSignal.timeout(timeoutMs),
       });
-      linuxDirectPortState.set(slot, true);
+      markDirectPortOk(linuxDirectPortState, slot);
       const parsed = await res.json();
       return { ...parsed, transport: "linux-agent-http" };
     } catch (err) {
       const code = err?.cause?.code || err?.code || "";
-      if (!linuxDirectPortState.has(slot) && (code === "ECONNREFUSED" || code === "ECONNRESET" || /fetch failed/i.test(String(err?.message || "")))) {
-        linuxDirectPortState.set(slot, false);
+      if (code === "ECONNREFUSED" || code === "ECONNRESET" || /fetch failed/i.test(String(err?.message || ""))) {
+        markDirectPortFail(linuxDirectPortState, slot);
       }
       return null;
     }
   };
 
   const linuxUiCall = async (slot, target, argv, { timeoutMs = 12_000 } = {}) => {
-    const cmd = `/usr/local/bin/vm-linux-ui.py ${argv.map(shellQuote).join(" ")}`;
+    const argStr = argv.map(shellQuote).join(" ");
+    const cmd = `for bin in "$HOME/.local/bin/vm-linux-ui.py" /usr/local/bin/vm-linux-ui.py; do [ -x "$bin" ] && exec "$bin" ${argStr}; done; echo '{"ok":false,"error":"vm_linux_ui_not_found"}'`;
     const out = useFastPools
       ? await getSshShell(slot, target).exec(cmd, { timeoutMs })
       : await sshExec({ host: "127.0.0.1", port: target.sshPort, user: target.sshUser, keyPath: cfg.keyPath, command: cmd, timeoutMs, execFileImpl });
@@ -909,29 +1004,31 @@ export function createVmFleetManager(opts = {}) {
   const macosDesktopCall = async (slot, target, method, route, body = null, { timeoutMs = 10_000 } = {}) => {
     const port = Number(target.agentPort || 0);
     if (!port) throw new Error(`no macOS agent port configured for ${slot}`);
-    if (macDirectPortState.get(slot) !== false) {
+    if (!isDirectPortCooling(macDirectPortState, slot)) {
       try {
         const res = await fetchImpl(`http://127.0.0.1:${port}${route}`, {
           method,
-          ...(body !== null ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+          headers: agentHeaders(body !== null),
+          ...(body !== null ? { body: JSON.stringify(body) } : {}),
           signal: AbortSignal.timeout(timeoutMs),
         });
-        macDirectPortState.set(slot, true);
+        markDirectPortOk(macDirectPortState, slot);
         const parsed = await res.json();
         return { ...parsed, transport: "macos-agent-http" };
       } catch (err) {
         const code = err?.cause?.code || err?.code || "";
-        if (!macDirectPortState.has(slot) && (code === "ECONNREFUSED" || code === "ECONNRESET" || /fetch failed/i.test(String(err?.message || "")))) {
-          macDirectPortState.set(slot, false);
+        if (code === "ECONNREFUSED" || code === "ECONNRESET" || /fetch failed/i.test(String(err?.message || ""))) {
+          markDirectPortFail(macDirectPortState, slot);
         }
       }
     }
     if (!useFastPools && !opts.macosAgentPreferSsh) throw new Error("macos agent unavailable in non-pool mode");
     const hostTarget = { sshPort: target.hostSshPort || cfg.macosHost.sshPort, sshUser: "tiger", platform: "linux" };
     const urlStr = `http://127.0.0.1:${port}${route}`;
+    const tokFlag = agentToken ? `-H ${shellQuote(`X-Agent-Token: ${agentToken}`)} ` : "";
     const cmd = body !== null
-      ? `printf '%s' ${shellQuote(Buffer.from(JSON.stringify(body), "utf8").toString("base64"))} | base64 -d | curl -sS --max-time ${Math.max(3, Math.ceil(timeoutMs / 1000))} -X ${method} -H 'Content-Type: application/json' --data-binary @- ${shellQuote(urlStr)}`
-      : `curl -sS --max-time ${Math.max(3, Math.ceil(timeoutMs / 1000))} -X ${method} ${shellQuote(urlStr)}`;
+      ? `printf '%s' ${shellQuote(Buffer.from(JSON.stringify(body), "utf8").toString("base64"))} | base64 -d | curl -sS --max-time ${Math.max(3, Math.ceil(timeoutMs / 1000))} -X ${method} ${tokFlag}-H 'Content-Type: application/json' --data-binary @- ${shellQuote(urlStr)}`
+      : `curl -sS --max-time ${Math.max(3, Math.ceil(timeoutMs / 1000))} -X ${method} ${tokFlag}${shellQuote(urlStr)}`;
     const out = useFastPools
       ? await getSshShell("macos-host", hostTarget).exec(cmd, { timeoutMs: timeoutMs + 3000 })
       : await sshExec({ host: "127.0.0.1", port: hostTarget.sshPort, user: "tiger", keyPath: cfg.keyPath, command: cmd, timeoutMs: timeoutMs + 3000, execFileImpl });
@@ -981,17 +1078,25 @@ export function createVmFleetManager(opts = {}) {
     }
     if (sub === "stop") return await stopRecorder(slot);
     if (sub !== "start") throw Object.assign(new Error(`invalid record subaction: ${subaction}`), { status: 400, code: "invalid_action" });
-    if (activeRecorders.has(slot)) await stopRecorder(slot);
-    const ffmpegBin = opts.ffmpegBin || findLocalFfmpeg();
-    if (!ffmpegBin) throw Object.assign(new Error("ffmpeg binary not found on host"), { status: 503, code: "ffmpeg_unavailable" });
     const cleanFps = Math.max(1, Math.min(15, Math.trunc(Number(fps) || 5)));
     const maxSec = Math.max(2, Math.min(120, Math.trunc(Number(max_secs) || 30)));
-    const artifactsDir = path.join(cfg.vmToolsDir, "artifacts");
     fs.mkdirSync(artifactsDir, { recursive: true });
-    const outPath = out
-      ? path.resolve(String(out))
-      : path.join(artifactsDir, `rec-${slot}-${Date.now()}.mp4`);
+    let outPath;
+    if (out) {
+      if (jailHostPaths) {
+        const j = resolveJailedHostPath(String(out), artifactsDir, { allowMissing: true });
+        if (!j.ok) throw Object.assign(new Error(j.message || "record output escapes artifacts dir"), { status: j.status || 403, code: j.error || "forbidden_path" });
+        outPath = j.path;
+      } else {
+        outPath = path.resolve(String(out));
+      }
+    } else {
+      outPath = path.join(artifactsDir, `rec-${slot}-${Date.now()}.mp4`);
+    }
     if (!outPath.endsWith(".mp4")) throw Object.assign(new Error("record output must end with .mp4"), { status: 400, code: "invalid_path" });
+    const ffmpegBin = opts.ffmpegBin || findLocalFfmpeg();
+    if (!ffmpegBin) throw Object.assign(new Error("ffmpeg binary not found on host"), { status: 503, code: "ffmpeg_unavailable" });
+    if (activeRecorders.has(slot)) await stopRecorder(slot);
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
     const firstFrame = await captureSlotFrame(slot, { format: "png", fresh: true, settle: false });
     const proc = (opts.spawnImpl || spawn)(ffmpegBin, [
@@ -1072,17 +1177,25 @@ export function createVmFleetManager(opts = {}) {
       const cpDisk = path.join(cpDir, "disk.qcow2");
       if (!fs.existsSync(cpDisk)) throw Object.assign(new Error(`checkpoint not found: ${cleanName}`), { status: 404, code: "checkpoint_not_found" });
       const unit = `vm-pool@${target.vmid}.service`;
-      // Release pooled connections before stopping VM
+      // Release pooled connections and stale caches before stopping VM
       qmpPool.get(slot)?.close(); qmpPool.delete(slot);
       vncPool.get(slot)?.close(); vncPool.delete(slot);
       sshShellPool.get(slot)?.close(); sshShellPool.delete(slot);
       winDirectPortState.delete(slot);
-      await runCmd("systemctl", ["--user", "stop", unit], { timeoutMs: 45_000, execFileImpl });
+      linuxDirectPortState.delete(slot);
+      lastSnapshotElements.delete(slot);
+      const stopRes = await runCmd("systemctl", ["--user", "stop", unit], { timeoutMs: 45_000, execFileImpl });
+      if (!stopRes.ok) {
+        throw Object.assign(new Error(`failed to stop ${unit} before restore: ${stopRes.stderr || stopRes.stdout}`), { status: 500, code: "checkpoint_stop_failed" });
+      }
       await fs.promises.copyFile(cpDisk, path.join(instDir, "disk.qcow2"));
       if (fs.existsSync(path.join(cpDir, "vars.fd"))) {
         await fs.promises.copyFile(path.join(cpDir, "vars.fd"), path.join(instDir, "vars.fd"));
       }
-      await runCmd("systemctl", ["--user", "start", unit], { timeoutMs: 30_000, execFileImpl });
+      const startRes = await runCmd("systemctl", ["--user", "start", unit], { timeoutMs: 30_000, execFileImpl });
+      if (!startRes.ok) {
+        throw Object.assign(new Error(`failed to start ${unit} after restore: ${startRes.stderr || startRes.stdout}`), { status: 500, code: "checkpoint_start_failed" });
+      }
       return { ok: true, slot, platform: target.platform, action: "restore", name: cleanName, unit };
     }
     throw Object.assign(new Error(`invalid checkpoint subaction: ${subaction}`), { status: 400, code: "invalid_action" });
@@ -1154,15 +1267,32 @@ export function createVmFleetManager(opts = {}) {
     };
   };
 
+  const resolveTransferLocalPath = (rawPath, { allowMissing = false } = {}) => {
+    if (!jailHostPaths) return path.resolve(String(rawPath));
+    fs.mkdirSync(filesDir, { recursive: true });
+    const j = resolveJailedHostPath(String(rawPath), filesDir, { allowMissing });
+    if (!j.ok) {
+      throw Object.assign(new Error(j.message || `local_path must reside inside ${filesDir}`), { status: j.status || 403, code: j.error || "forbidden_path" });
+    }
+    return j.path;
+  };
+
   const handleFileTransfer = async (slot, target, action, payload = {}) => {
     const remotePath = String(payload.remote_path || "").trim();
     if (!remotePath || remotePath.includes("\0")) {
       throw Object.assign(new Error("file transfer requires valid remote_path"), { status: 400, code: "invalid_path" });
     }
+    if (target.platform === "android") {
+      try { validateRemotePath(remotePath); } catch (err) {
+        throw Object.assign(new Error(err?.message || "invalid android remote_path"), { status: 400, code: "invalid_path" });
+      }
+    }
     if (action === "file_push") {
       let buf;
+      let resolvedLocal = "";
       if (payload.local_path) {
-        buf = fs.readFileSync(path.resolve(String(payload.local_path)));
+        resolvedLocal = resolveTransferLocalPath(payload.local_path, { allowMissing: false });
+        buf = fs.readFileSync(resolvedLocal);
       } else if (payload.content_base64 !== undefined) {
         buf = Buffer.from(String(payload.content_base64), "base64");
       } else {
@@ -1187,8 +1317,8 @@ export function createVmFleetManager(opts = {}) {
         return { ok: r.ok !== false, platform: "linux", remote_path: remotePath, bytes: buf.length, transport: r.transport };
       }
       if (target.platform === "android") {
-        if (payload.local_path) {
-          await execFileImpl(cfg.adbBin, ["-s", target.serial, "push", path.resolve(String(payload.local_path)), remotePath], { timeout: 25_000 });
+        if (resolvedLocal) {
+          await execFileImpl(cfg.adbBin, ["-s", target.serial, "push", resolvedLocal, remotePath], { timeout: 25_000 });
           return { ok: true, platform: "android", serial: target.serial, remote_path: remotePath, bytes: buf.length, transport: "adb-push" };
         }
         const dir = path.posix.dirname(remotePath);
@@ -1196,7 +1326,7 @@ export function createVmFleetManager(opts = {}) {
         const r = await execSlotAction(slot, { action: "exec", command: cmd });
         return { ok: r.ok !== false, platform: "android", serial: target.serial, remote_path: remotePath, bytes: buf.length, transport: r.transport };
       }
-      return { ok: false, platform: target.platform, error: "file_push_unsupported_on_ios_without_app_container" };
+      return { ok: false, status: 501, platform: target.platform, error: "file_push_unsupported_on_ios_without_app_container" };
     }
     // file_pull
     let res;
@@ -1212,20 +1342,27 @@ export function createVmFleetManager(opts = {}) {
         }
       }
       if (!res) {
-        const cmd = `base64 -w0 ${shellQuote(remotePath)} 2>/dev/null || base64 ${shellQuote(remotePath)} | tr -d '\\r\\n'`;
+        const cmd = `sz=$(wc -c < ${shellQuote(remotePath)} 2>/dev/null) || exit 2; [ "$sz" -le ${MAX_FILE_TRANSFER_BYTES} ] || { echo "__MS_TOO_LARGE__:$sz"; exit 3; }; base64 -w0 ${shellQuote(remotePath)} 2>/dev/null || base64 ${shellQuote(remotePath)} | tr -d '\\r\\n'`;
         const r = await execSlotAction(slot, { action: "exec", command: cmd });
-        const b64 = String(r.stdout || "").replace(/\s+/g, "");
+        const stdoutStr = String(r.stdout || "");
+        if (stdoutStr.includes("__MS_TOO_LARGE__:")) {
+          throw Object.assign(new Error(`file_pull exceeds ${MAX_FILE_TRANSFER_BYTES} byte limit`), { status: 413, code: "file_too_large" });
+        }
+        const b64 = stdoutStr.replace(/\s+/g, "");
         if (!r.ok || !b64) {
-          return { ok: false, platform: target.platform, remote_path: remotePath, error: "file_not_found_or_empty" };
+          return { ok: false, status: 404, platform: target.platform, remote_path: remotePath, error: "file_not_found_or_empty" };
         }
         const raw = Buffer.from(b64, "base64");
+        if (raw.length > MAX_FILE_TRANSFER_BYTES) {
+          throw Object.assign(new Error(`file_pull exceeds ${MAX_FILE_TRANSFER_BYTES} byte limit`), { status: 413, code: "file_too_large" });
+        }
         res = { ok: true, platform: target.platform, remote_path: remotePath, bytes: raw.length, content_base64: b64, transport: r.transport };
       }
     } else {
-      return { ok: false, platform: target.platform, error: "file_pull_unsupported_on_ios_without_app_container" };
+      return { ok: false, status: 501, platform: target.platform, error: "file_pull_unsupported_on_ios_without_app_container" };
     }
     if (res?.ok && payload.local_path && res.content_base64) {
-      const outP = path.resolve(String(payload.local_path));
+      const outP = resolveTransferLocalPath(payload.local_path, { allowMissing: true });
       fs.mkdirSync(path.dirname(outP), { recursive: true });
       fs.writeFileSync(outP, Buffer.from(res.content_base64, "base64"));
       return { ...res, local_path: outP };
@@ -1248,18 +1385,43 @@ export function createVmFleetManager(opts = {}) {
     const isReadOnly = READ_ONLY_ACTIONS.has(action)
       || (action === "clipboard" && (subaction === "get" || mode === "get" || (subaction !== "set" && mode !== "set" && text === undefined)))
       || (action === "checkpoint" && (subaction === "list" || !subaction))
-      || action === "record";
+      || (action === "record" && String(subaction || mode || "status").toLowerCase() === "status");
+    if (t.isHostVm && !isReadOnly && payload?.allow_host_control !== true) {
+      throw Object.assign(
+        new Error(`slot ${slot} is a protected host VM (${t.role}); mutating actions require allow_host_control`),
+        { status: 403, code: "host_vm_protected", role: t.role },
+      );
+    }
     if (!isReadOnly) bumpEpoch(slot);
 
     if (action === "verify") return await handleVerify(slot, t, payload);
     if (action === "record") return await handleRecord(slot, { subaction: subaction || mode || "status", out: payload?.out, fps: payload?.fps, max_secs: payload?.max_secs });
     if (action === "file_push" || action === "file_pull") return await handleFileTransfer(slot, t, action, payload);
+    if (action === "batch" && t.platform !== "ios" && t.platform !== "macos") {
+      if (!Array.isArray(steps) || !steps.length || steps.length > 32) {
+        throw Object.assign(new Error("batch action requires steps array (1..32)"), { status: 400, code: "invalid_batch" });
+      }
+      const stepResults = [];
+      for (const st of steps) {
+        try {
+          const r = await execSlotAction(slot, st);
+          const stepOk = r?.ok !== false && r?.verdict !== "fail";
+          stepResults.push({ ok: stepOk, action: st?.action || "", result: r });
+          if (!stepOk) break;
+        } catch (err) {
+          stepResults.push({ ok: false, action: st?.action || "", error: String(err?.message || err) });
+          break;
+        }
+      }
+      const allOk = stepResults.length === steps.length && stepResults.every((r) => r.ok);
+      return { ok: allOk, slot, platform: t.platform, count: stepResults.length, steps: stepResults };
+    }
 
-    // Unified cross-platform semantic target resolution (`@eN`, `@oN`, or text label) for tap/click/double_click/right_click
+    // Unified cross-platform semantic target resolution (`@eN`, `@oN`, `@wN`, or text label) for tap/click/double_click/right_click
     if (
-      t.platform !== "ios"
-      && ["tap", "click", "double_click", "right_click"].includes(action)
+      ["tap", "click", "double_click", "right_click"].includes(action)
       && target
+      && !(t.platform === "ios" && action === "tap")
       && (!Number.isFinite(Number(x)) || !Number.isFinite(Number(y)))
     ) {
       let found = findElementByTarget(lastSnapshotElements.get(slot), target);
@@ -1269,6 +1431,9 @@ export function createVmFleetManager(opts = {}) {
         found = findElementByTarget(lastSnapshotElements.get(slot), target);
       }
       if (!found) {
+        if (t.platform === "ios" && action === "click") {
+          return await t.driver.tap(t.phone, target, { after });
+        }
         throw Object.assign(new Error(`target not found on ${slot}: ${target}`), { status: 404, code: "target_not_found" });
       }
       x = found.cx;
@@ -1279,10 +1444,16 @@ export function createVmFleetManager(opts = {}) {
     const withMatched = (r) => (matchedTarget && r && typeof r === "object" ? { ...r, matched: matchedTarget } : r);
 
     if (t.platform === "ios" || t.platform === "macos") {
-      const pW = width || (t.platform === "macos" ? 1280 : 402);
-      const pH = height || (t.platform === "macos" ? 800 : 874);
+      const vp = lastViewportBySlot.get(slot);
+      const pW = width || (t.platform === "macos" ? 1280 : (vp?.width || 402));
+      const pH = height || (t.platform === "macos" ? 800 : (vp?.height || 874));
       if (action === "checkpoint") {
-        return await t.driver.saved(t.phone, { action: subaction || mode || "list", name: payload?.name || "", newPhone: payload?.new_phone || t.phone, replace: payload?.replace !== false });
+        const cpSub = subaction || mode || "list";
+        if (cpSub === "restore") {
+          lastSnapshotElements.delete(slot);
+          macDirectPortState.delete(slot);
+        }
+        return await t.driver.saved(t.phone, { action: cpSub, name: payload?.name || "", newPhone: payload?.new_phone || t.phone, replace: payload?.replace !== false });
       }
       if (action === "snapshot") {
         if (t.platform === "macos") {
@@ -1305,15 +1476,23 @@ export function createVmFleetManager(opts = {}) {
             pid: w.pid,
             x: w.x, y: w.y, w: w.w, h: w.h, cx: w.cx, cy: w.cy,
           }));
-          const combined = [...(Array.isArray(snap?.elements) ? snap.elements : []), ...winEls];
+          const taggedWindows = windows.map((w, i) => ({ ref: `@w${i + 1}`, ...w }));
+          const ocrEls = Array.isArray(snap?.elements) ? snap.elements : [];
+          const combined = [...ocrEls, ...winEls];
           if (combined.length) lastSnapshotElements.set(slot, combined);
+          const winSnapLines = winEls.map((w) => `${w.ref} [window] "${w.name}" (${w.cx},${w.cy})`);
+          const mergedSnapshot = [String(snap?.snapshot || "").trim(), ...winSnapLines].filter(Boolean).join("\n");
           return {
             ...snap,
+            count: combined.length,
+            elements: combined,
+            snapshot: mergedSnapshot,
             ...(fg?.ok ? { foreground: fg } : {}),
-            ...(windows.length ? { windows, window_count: windows.length } : {}),
+            ...(taggedWindows.length ? { windows: taggedWindows, window_count: taggedWindows.length } : {}),
           };
         }
         const snap = await t.driver.snapshot(t.phone, { compact: compact !== false, diff: Boolean(diff), ocr: Boolean(ocr), maxElements: Number(max) || 80 });
+        if (snap?.viewport?.width && snap?.viewport?.height) lastViewportBySlot.set(slot, snap.viewport);
         if (Array.isArray(snap?.elements)) lastSnapshotElements.set(slot, snap.elements);
         return snap;
       }
@@ -1323,8 +1502,18 @@ export function createVmFleetManager(opts = {}) {
             t.driver.snapshot(t.phone, { compact: true }).catch(() => null),
             t.driver.processes(t.phone).catch(() => ({ processes: [] })),
           ]);
+          if (snap?.viewport?.width && snap?.viewport?.height) lastViewportBySlot.set(slot, snap.viewport);
           const firstLine = String(snap?.snapshot || "").split(/\r?\n/).find((l) => l.trim()) || "";
-          return { ok: true, platform: "ios", phone: t.phone, header: firstLine, process_count: (procs.processes || []).length, transport: snap?.transport || "hub-mcp" };
+          return {
+            ok: true,
+            platform: "ios",
+            phone: t.phone,
+            ...(snap?.front_bundle_id ? { bundle_id: snap.front_bundle_id, app: snap.front_bundle_id } : {}),
+            ...(snap?.viewport ? { viewport: snap.viewport } : {}),
+            header: firstLine,
+            process_count: (procs.processes || []).length,
+            transport: snap?.transport || "hub-mcp",
+          };
         }
         try {
           const fg = await macosDesktopCall(slot, t, "GET", "/foreground");
@@ -1353,13 +1542,18 @@ export function createVmFleetManager(opts = {}) {
       if (action === "scroll") return await t.driver.scroll(t.phone, { direction: direction || "down", amount: amount || 3, x, y, width: pW, height: pH, after });
       if (action === "type") {
         const str = String(text ?? "");
-        // On macOS, if text has non-ASCII/Chinese characters, use native pbcopy + cmd+v via Desktop Agent for lossless UTF-8 typing!
+        // On macOS, if text has non-ASCII/Chinese characters, preserve previous clipboard around pbcopy + cmd+v
         if (t.platform === "macos" && /[^\x20-\x7e\n\t\r]/.test(str)) {
           try {
+            const prevClip = await macosDesktopCall(slot, t, "GET", "/clipboard").catch(() => null);
             const setR = await macosDesktopCall(slot, t, "POST", "/clipboard", { text: str });
             if (setR?.ok) {
               await t.driver.hotkey(t.phone, "cmd+v");
-              return { ok: true, phone: t.phone, method: "macos-agent-paste", length: str.length, transport: setR.transport };
+              if (prevClip?.ok && typeof prevClip.text === "string") {
+                await new Promise((r) => setTimeout(r, 40));
+                await macosDesktopCall(slot, t, "POST", "/clipboard", { text: prevClip.text }).catch(() => {});
+              }
+              return { ok: true, phone: t.phone, method: "macos-agent-paste", length: str.length, clipboard_restored: Boolean(prevClip?.ok), transport: setR.transport };
             }
           } catch {}
         }
@@ -1411,7 +1605,9 @@ export function createVmFleetManager(opts = {}) {
         return await t.driver.network(t.phone, { lines: lines || 50 });
       }
       if (action === "exec" && t.platform === "macos") {
-        return await macosDesktopCall(slot, t, "POST", "/exec", { command: String(command || "") });
+        const r = await macosDesktopCall(slot, t, "POST", "/exec", { command: String(command || "") });
+        const exitCode = Number(r?.exitCode ?? r?.exit_code ?? (r?.ok ? 0 : 1));
+        return { ...r, exitCode, stderr: String(r?.stderr ?? "") };
       }
       if (action === "batch") return await t.driver.batch(t.phone, steps, { after });
       throw Object.assign(new Error(`unsupported x86sim action: ${action}`), { status: 400, code: "invalid_action" });
@@ -1627,7 +1823,12 @@ export function createVmFleetManager(opts = {}) {
         if (act === "restore") {
           await androidUiDaemonPool.get(slot)?.stop?.().catch?.(() => {});
           await androidShellPool.get(slot)?.stop?.().catch?.(() => {});
-          return { ok: true, platform: "android", serial: t.serial, action: "restore", name: cleanName, ...(await grpc.loadSnapshot(cleanName)), transport: "android-grpc" };
+          lastSnapshotElements.delete(slot);
+          const loaded = await grpc.loadSnapshot(cleanName);
+          if (opts.verifySnapshotAdb !== false && !opts.execFileImpl) {
+            await waitForAdbReady({ serial: t.serial, adbBin: cfg.adbBin, timeoutMs: 15_000 }).catch(() => {});
+          }
+          return { ok: true, platform: "android", serial: t.serial, action: "restore", name: cleanName, ...loaded, transport: "android-grpc" };
         }
         if (act === "delete") return { ok: true, platform: "android", serial: t.serial, action: "delete", name: cleanName, ...(await grpc.deleteSnapshot(cleanName)), transport: "android-grpc" };
         throw Object.assign(new Error(`invalid checkpoint subaction: ${subaction}`), { status: 400, code: "invalid_action" });
@@ -1737,7 +1938,14 @@ export function createVmFleetManager(opts = {}) {
         return { ok: true, serial: t.serial, button: mapped, transport: "android-grpc" };
       }
       if (action === "hotkey" && useFastPools && t.grpcPort) {
-        const mapped = ANDROID_BUTTON_MAP[String(keys || key || "").toLowerCase()] || String(keys || key || "GoHome");
+        const rawCombo = String(keys || key || "").trim();
+        const mapped = ANDROID_BUTTON_MAP[rawCombo.toLowerCase()];
+        if (!mapped) {
+          throw Object.assign(
+            new Error(`unsupported android hotkey: ${rawCombo} (supported: ${Object.keys(ANDROID_BUTTON_MAP).join(", ")})`),
+            { status: 400, code: "invalid_action" },
+          );
+        }
         await getAndroidGrpc(slot, t).sendKey({ key: mapped });
         return { ok: true, serial: t.serial, key: mapped, transport: "android-grpc" };
       }
@@ -1788,7 +1996,8 @@ export function createVmFleetManager(opts = {}) {
           };
         }
         const out = await execSlotAction(slot, item);
-        return { ok: true, slot, op: item?.action || "action", ms: Date.now() - t0, result: out };
+        const itemOk = out?.ok !== false && out?.verdict !== "fail";
+        return { ok: itemOk, slot, op: item?.action || "action", ms: Date.now() - t0, result: out };
       } catch (err) {
         return { ok: false, slot, op: item?.op || item?.action || "unknown", ms: Date.now() - t0, error: String(err?.message || err) };
       }
@@ -1854,10 +2063,12 @@ export function createVmFleetManager(opts = {}) {
 
   return {
     cfg,
+    knownSlots,
     iosDriver,
     macosDriver,
     getFleetStatus,
-    claimSlot: (slot, a) => claimSlot(slot, { ...a, leasesFile: cfg.leasesFile }),
+    checkLeaseAccess: (slot, owner) => checkVmLeaseAccess(slot, owner, { leasesFile: cfg.leasesFile }),
+    claimSlot: (slot, a) => claimSlot(slot, { ...a, leasesFile: cfg.leasesFile, knownSlots: opts.validateKnownSlots === false ? null : knownSlots }),
     releaseSlot: (slot, a) => releaseSlot(slot, { ...a, leasesFile: cfg.leasesFile }),
     resolveSlotTarget,
     captureSlotFrame,
