@@ -473,8 +473,16 @@ export function createSandboxGateway({
   vlmToken = "",
   vlmReasoningEffort = "",
   vmFleet = null,
+  vmFleetCacheTtlMs = 2500,
+  vmFleetFrameCacheMs = 500,
+  vmFleetBackgroundRefreshMs = 0,
 } = {}) {
-  const fleetMgr = vmFleet || createVmFleetManager();
+  const ownsFleetMgr = !vmFleet;
+  const fleetMgr = vmFleet || createVmFleetManager({
+    statusCacheTtlMs: vmFleetCacheTtlMs,
+    frameCacheMs: vmFleetFrameCacheMs,
+    backgroundRefreshMs: vmFleetBackgroundRefreshMs,
+  });
   if (vlmReasoningEffort !== undefined && vlmReasoningEffort !== null && typeof vlmReasoningEffort !== "string") {
     throw new Error("invalid vlmReasoningEffort: must be a string (none|minimal|low|medium|high)");
   }
@@ -1026,7 +1034,8 @@ export function createSandboxGateway({
         return sendJson(res, 200, { ok: true, host: await probeAndroidHost() });
       }
       if (method === "GET" && pathname === "/vms") {
-        return sendJson(res, 200, await fleetMgr.getFleetStatus());
+        const fresh = urlObj.searchParams.get("fresh") === "1" || urlObj.searchParams.get("fresh") === "true";
+        return sendJson(res, 200, await fleetMgr.getFleetStatus({ fresh }));
       }
       if (method === "POST" && pathname === "/vms/claim") {
         const b = await readJsonBody(req);
@@ -1043,20 +1052,35 @@ export function createSandboxGateway({
         const r = fleetMgr.releaseSlot(b.slot, { by: b.by });
         return sendJson(res, r.status || (r.ok ? 200 : 409), r);
       }
-      if (method === "GET" && pathname === "/vms/frame.png") {
+      if (method === "GET" && (pathname === "/vms/frame.png" || pathname === "/vms/frame")) {
         const slotName = String(urlObj.searchParams.get("slot") || "").trim();
-        const png = await fleetMgr.captureSlotScreenshot(slotName);
+        const format = String(urlObj.searchParams.get("format") || "png").toLowerCase();
+        const width = Number(urlObj.searchParams.get("width") || 0);
+        const height = Number(urlObj.searchParams.get("height") || 0);
+        const fresh = urlObj.searchParams.get("fresh") === "1" || urlObj.searchParams.get("fresh") === "true";
+        const source = String(urlObj.searchParams.get("source") || "auto").toLowerCase();
+        const frame = typeof fleetMgr.captureSlotFrame === "function"
+          ? await fleetMgr.captureSlotFrame(slotName, { format, width, height, fresh, source })
+          : { buffer: await fleetMgr.captureSlotScreenshot(slotName), contentType: "image/png", format: "png", cached: false, transport: "default" };
         res.writeHead(200, {
-          "Content-Type": "image/png",
-          "Content-Length": png.length,
+          "Content-Type": frame.contentType || "image/png",
+          "Content-Length": frame.buffer.length,
           "Cache-Control": "no-store",
           "X-VM-Slot": slotName,
+          "X-Frame-Format": frame.format || "png",
+          "X-Frame-Cached": frame.cached ? "1" : "0",
+          "X-Frame-Transport": frame.transport || "default",
         });
-        return res.end(png);
+        return res.end(frame.buffer);
       }
       if (method === "POST" && pathname === "/vms/action") {
         const b = await readJsonBody(req);
         return sendJson(res, 200, await fleetMgr.execSlotAction(b.slot, b));
+      }
+      if (method === "POST" && pathname === "/vms/batch") {
+        const b = await readJsonBody(req);
+        const out = await fleetMgr.execBatch(b.ops);
+        return sendJson(res, out.ok ? 200 : 207, out);
       }
       if (method === "POST" && pathname === "/env/batch") {
         const b = await readJsonBody(req);
@@ -1588,6 +1612,7 @@ export function createSandboxGateway({
   const close = () => {
     closed = true;
     if (idleTimer) clearInterval(idleTimer);
+    if (ownsFleetMgr) fleetMgr.close?.();
     for (const s of slots.values()) {
       clearLeaseTimer(s);
       s.uiDaemon?.stop?.().catch(() => {});

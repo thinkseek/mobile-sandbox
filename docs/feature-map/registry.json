@@ -300,6 +300,7 @@
         "multi-platform"
       ],
       "files": [
+        "benchmarks/vm_5platform_bench.mjs",
         "scripts/e2e-5platforms.mjs",
         "scripts/vm/android-pool-launch.sh",
         "scripts/vm/arm64-pool.sh",

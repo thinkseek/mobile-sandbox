@@ -146,7 +146,42 @@ export function decodePngRgb(buf) {
   return { width, height, colorType, bpp, stride, pixels };
 }
 
-export function encodePng({ width, height, colorType, stride, pixels }) {
+export function downsampleRgb({ width, height, colorType = 2, stride, pixels }, targetWidth, targetHeight) {
+  const tw = Math.max(1, Math.min(width, Math.trunc(Number(targetWidth) || width)));
+  const th = Math.max(1, Math.min(height, Math.trunc(Number(targetHeight) || height)));
+  const bpp = colorType === 6 ? 4 : 3;
+  const srcStride = stride || width * bpp;
+  if (tw === width && th === height) return { width, height, colorType, bpp, stride: srcStride, pixels };
+  const dstStride = tw * bpp;
+  const out = Buffer.allocUnsafe(dstStride * th);
+  const xMap = new Int32Array(tw);
+  for (let x = 0; x < tw; x++) xMap[x] = Math.floor((x * width) / tw) * bpp;
+  for (let y = 0; y < th; y++) {
+    const srcRow = Math.floor((y * height) / th) * srcStride;
+    const dstRow = y * dstStride;
+    if (bpp === 3) {
+      for (let x = 0; x < tw; x++) {
+        const si = srcRow + xMap[x];
+        const di = dstRow + x * 3;
+        out[di] = pixels[si];
+        out[di + 1] = pixels[si + 1];
+        out[di + 2] = pixels[si + 2];
+      }
+    } else {
+      for (let x = 0; x < tw; x++) {
+        const si = srcRow + xMap[x];
+        const di = dstRow + x * 4;
+        out[di] = pixels[si];
+        out[di + 1] = pixels[si + 1];
+        out[di + 2] = pixels[si + 2];
+        out[di + 3] = pixels[si + 3];
+      }
+    }
+  }
+  return { width: tw, height: th, colorType, bpp, stride: dstStride, pixels: out };
+}
+
+export function encodePng({ width, height, colorType, stride, pixels }, { level = 1, filter = 1 } = {}) {
   const ihdr = Buffer.allocUnsafe(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
@@ -155,17 +190,26 @@ export function encodePng({ width, height, colorType, stride, pixels }) {
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
-  // Filter type 1 (Sub) compresses UI screenshots much faster and smaller than 0.
   const bpp = colorType === 6 ? 4 : 3;
   const raw = Buffer.allocUnsafe((stride + 1) * height);
-  for (let y = 0; y < height; y++) {
-    const srcOff = y * stride;
-    const dstOff = y * (stride + 1);
-    raw[dstOff] = 1;
-    for (let x = 0; x < bpp; x++) raw[dstOff + 1 + x] = pixels[srcOff + x];
-    for (let x = bpp; x < stride; x++) raw[dstOff + 1 + x] = (pixels[srcOff + x] - pixels[srcOff + x - bpp]) & 0xff;
+  if (filter === 0) {
+    // Filter 0 uses native Buffer.copy (~5-10x faster than JS byte loops on 1080p frames).
+    for (let y = 0; y < height; y++) {
+      const dstOff = y * (stride + 1);
+      raw[dstOff] = 0;
+      pixels.copy(raw, dstOff + 1, y * stride, (y + 1) * stride);
+    }
+  } else {
+    // Filter type 1 (Sub) compresses small mobile UI screenshots cleanly.
+    for (let y = 0; y < height; y++) {
+      const srcOff = y * stride;
+      const dstOff = y * (stride + 1);
+      raw[dstOff] = 1;
+      for (let x = 0; x < bpp; x++) raw[dstOff + 1 + x] = pixels[srcOff + x];
+      for (let x = bpp; x < stride; x++) raw[dstOff + 1 + x] = (pixels[srcOff + x] - pixels[srcOff + x - bpp]) & 0xff;
+    }
   }
-  const compressed = zlib.deflateSync(raw, { level: 1 });
+  const compressed = zlib.deflateSync(raw, { level });
   return Buffer.concat([PNG_SIG, makeChunk("IHDR", ihdr), makeChunk("IDAT", compressed), makeChunk("IEND", Buffer.alloc(0))]);
 }
 

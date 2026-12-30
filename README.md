@@ -119,14 +119,16 @@ node src/cli.mjs vm screenshot macos-1 --out ./macos.png
 node src/cli.mjs vm exec win11-21 -- hostname
 node src/cli.mjs vm release ios-1 --by agent-a
 
-# 一键实机验证全部 5 平台在线 + 真截屏 + /vms HTTP 租约
+# 一键实机验证全部 5 平台在线 + 真截屏 + /vms HTTP 租约与并行 /vms/batch
 npm run e2e:5platforms
+# 全 5 平台连接池与增量帧缓冲实机性能基准（对比冷路径加速比）
+npm run bench:5platforms
 ```
 
 新增子路径导出：
-- `@thinkseek/mobile-sandbox/desktop`（纯 Node QMP Unix Socket、PPM→PNG、SSH 执行）
-- `@thinkseek/mobile-sandbox/x86sim`（本地或 SSH 代理的 `x86Sim` iOS/macOS 驱动）
-- `@thinkseek/mobile-sandbox/vm-fleet`（5 平台状态监控、原子租约与跨平台截屏/控制分发）
+- `@thinkseek/mobile-sandbox/desktop`（常驻 `PersistentQmpClient`、RFB 3.8 增量 `PersistentVncClient`、常驻 `PersistentSshShell`、快速 Filter-0 PNG）
+- `@thinkseek/mobile-sandbox/x86sim`（Keep-Alive HTTP/Streamable MCP 直连 `x86Sim Hub` + CLI 自动回退）
+- `@thinkseek/mobile-sandbox/vm-fleet`（批量 `systemd` + SWR 租约同步叠加、5 平台连接池、`POST /vms/batch` 并行控制）
 
 ### 5. RL 环境（Gym/VecEnv）与高密度 Worker 池
 

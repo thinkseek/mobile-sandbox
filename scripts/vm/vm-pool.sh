@@ -170,7 +170,7 @@ EOF
       code_fd="$OVMF_CODE"
       [[ -f "$dir/vars.fd" ]] || { cp "$OVMF_VARS_TMPL" "$dir/vars.fd"; chmod 644 "$dir/vars.fd"; }
       machine_arg="q35,accel=kvm,smm=on"
-      cpu_arg="host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer"
+      cpu_arg="host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer,hv_tlbflush,hv_ipi,hv_frequencies,hv_stimer_direct,hv_reset,hv_runtime"
     fi
     uuid="$(cat /proc/sys/kernel/random/uuid)"
     hostname="$(printf '%s-golden-%03d' "$os" "$id")"
@@ -264,6 +264,7 @@ EOF
       done
     fi
     extra_args=()
+    drive_args=()
     if [[ "$os" == "linux" ]]; then
       code_fd="$OVMF_CODE_PLAIN"
       machine_arg="q35,accel=kvm"
@@ -272,15 +273,24 @@ EOF
       else
         cpu_arg="host"
       fi
-      disk_if="virtio"
+      # Dedicated IOThread + multi-queue virtio-blk + hardware virtio-rng for low-latency Linux guests
+      drive_args=(
+        -object "iothread,id=iothread0"
+        -drive "file=$dir/disk.qcow2,format=qcow2,if=none,id=hd0,cache=none,aio=native,discard=unmap,detect-zeroes=unmap"
+        -device "virtio-blk-pci,drive=hd0,iothread=iothread0,num-queues=4"
+        -object "rng-random,filename=/dev/urandom,id=rng0"
+        -device "virtio-rng-pci,rng=rng0"
+      )
       net_dev="virtio-net-pci"
       [[ -n "$seed_iso" ]] && extra_args+=(-drive "file=$seed_iso,media=cdrom,readonly=on")
       [[ -z "$seed_iso" && -f "$dir/seed.iso" ]] && extra_args+=(-drive "file=$dir/seed.iso,media=cdrom,readonly=on")
     else
       code_fd="$OVMF_CODE"
       machine_arg="q35,accel=kvm,smm=on"
-      cpu_arg="host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer"
-      disk_if="ide"
+      cpu_arg="host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer,hv_tlbflush,hv_ipi,hv_frequencies,hv_stimer_direct,hv_reset,hv_runtime"
+      drive_args=(
+        -drive "file=$dir/disk.qcow2,format=qcow2,if=ide,cache=none,aio=native,discard=unmap,detect-zeroes=unmap"
+      )
       net_dev="e1000e"
     fi
     [[ -S "$dir/tpm/swtpm-sock" ]] && extra_args+=(-chardev "socket,id=chrtpm,path=$dir/tpm/swtpm-sock" -tpmdev "emulator,id=tpm0,chardev=chrtpm" -device "tpm-crb,tpmdev=tpm0")
@@ -294,7 +304,7 @@ EOF
       -global ICH9-LPC.disable_s3=1
       -drive "if=pflash,format=raw,readonly=on,file=$code_fd"
       -drive "if=pflash,format=raw,file=$dir/vars.fd"
-      -drive "file=$dir/disk.qcow2,format=qcow2,if=${disk_if},cache=none,aio=native,discard=unmap,detect-zeroes=unmap"
+      "${drive_args[@]}"
       -device VGA,vgamem_mb=64,edid=on,xres=1920,yres=1080
       -usb -device usb-tablet
       -netdev "$netdev_arg"

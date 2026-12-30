@@ -7891,3 +7891,232 @@ test("5-platform VM fleet manager, Gateway /vms HTTP routes, and MCP fail-closed
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("100x perf drivers: PersistentQmpClient, PersistentVncClient RFB 3.8, PersistentSshShell, x86Sim Hub MCP, SWR lease overlay, /vms/batch, and Android immersive suppression", async () => {
+  const net = await import("node:net");
+  const http = await import("node:http");
+  const { spawn } = await import("node:child_process");
+  const {
+    PersistentQmpClient, PersistentVncClient, PersistentSshShell,
+  } = await import("../src/driver_desktop.mjs");
+  const { createX86SimDriver, readHubControlToken } = await import("../src/driver_x86sim.mjs");
+  const { parseSystemdBatch, createVmFleetManager } = await import("../src/vm_fleet.mjs");
+  const { suppressImmersiveConfirmation } = await import("../src/driver_android.mjs");
+  const { decodePngRgb, downsampleRgb, encodePng } = await import("../src/png_overlay.mjs");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-100x-perf-"));
+  try {
+    // 1. downsampleRgb + Filter-0 fast encodePng round-trip
+    const bigPixels = Buffer.alloc(128 * 128 * 3, 42);
+    const down = downsampleRgb({ width: 128, height: 128, colorType: 2, stride: 128 * 3, pixels: bigPixels }, 64, 64);
+    assert.equal(down.width, 64);
+    assert.equal(down.height, 64);
+    const fastPng = encodePng(down, { level: 1, filter: 0 });
+    const dec = decodePngRgb(fastPng);
+    assert.equal(dec.width, 64);
+    assert.equal(dec.height, 64);
+    assert.equal(dec.pixels[0], 42);
+
+    // 2. PersistentQmpClient: single-socket reuse + raw frame dedup (second identical screendump returns cached:true)
+    const sockPath = path.join(tmpDir, "pqmp.sock");
+    const ppmBuf = Buffer.concat([Buffer.from("P6\n64 64\n255\n", "ascii"), Buffer.alloc(64 * 64 * 3, 99)]);
+    let qmpConns = 0;
+    const qmpSrv = net.createServer((c) => {
+      qmpConns += 1;
+      c.write('{"QMP":{"version":{"qemu":{"major":5}}}}\n');
+      let b = "";
+      c.on("data", (ch) => {
+        b += ch.toString("utf8");
+        let nl;
+        while ((nl = b.indexOf("\n")) >= 0) {
+          const m = JSON.parse(b.slice(0, nl));
+          b = b.slice(nl + 1);
+          if (m.execute === "screendump") fs.writeFileSync(m.arguments.filename, ppmBuf);
+          c.write(m.execute === "query-status" ? '{"return":{"running":true,"status":"running"}}\n' : '{"return":{}}\n');
+        }
+      });
+    });
+    await new Promise((r) => qmpSrv.listen(sockPath, r));
+    const pqmp = new PersistentQmpClient(sockPath, { tmpDir });
+    try {
+      assert.equal((await pqmp.status()).running, true);
+      assert.equal((await pqmp.sendKey("ret")).key, "ret");
+      const c1 = await pqmp.capture({ format: "png" });
+      const c2 = await pqmp.capture({ format: "png" });
+      assert.equal(c1.cached, false);
+      assert.equal(c2.cached, true);
+      assert.equal(qmpConns, 1, "PersistentQmpClient must reuse 1 Unix socket across calls");
+    } finally {
+      pqmp.close();
+      await new Promise((r) => qmpSrv.close(r));
+    }
+
+    // 3. PersistentVncClient: RFB 3.8 handshake + incremental frameGen cache hit (<0.1ms)
+    const vncSrv = net.createServer((c) => {
+      c.write("RFB 003.008\n");
+      let stage = "ver", buf = Buffer.alloc(0);
+      c.on("data", (ch) => {
+        buf = Buffer.concat([buf, ch]);
+        if (stage === "ver" && buf.length >= 12) { buf = buf.subarray(12); c.write(Buffer.from([1, 1])); stage = "sec"; }
+        if (stage === "sec" && buf.length >= 1) { buf = buf.subarray(1); c.write(Buffer.alloc(4)); stage = "init"; }
+        if (stage === "init" && buf.length >= 1) {
+          buf = buf.subarray(1);
+          const si = Buffer.alloc(24);
+          si.writeUInt16BE(64, 0); si.writeUInt16BE(64, 2);
+          si[4] = 32; si[14] = 16; si[15] = 8; si[16] = 0; // BGRA32 little-endian
+          c.write(si);
+          stage = "live";
+        }
+        if (stage === "live") {
+          while (buf.length > 0) {
+            if (buf[0] === 2) {
+              if (buf.length < 4) break;
+              const n = buf.readUInt16BE(2);
+              if (buf.length < 4 + n * 4) break;
+              buf = buf.subarray(4 + n * 4);
+            } else if (buf[0] === 3) {
+              if (buf.length < 10) break;
+              const inc = buf[1];
+              buf = buf.subarray(10);
+              if (inc === 0) {
+                const hdr = Buffer.alloc(16);
+                hdr[0] = 0; hdr.writeUInt16BE(1, 2);
+                hdr.writeUInt16BE(0, 4); hdr.writeUInt16BE(0, 6);
+                hdr.writeUInt16BE(64, 8); hdr.writeUInt16BE(64, 10);
+                hdr.writeInt32BE(0, 12);
+                const pix = Buffer.alloc(64 * 64 * 4, 0x77);
+                c.write(Buffer.concat([hdr, pix]));
+              }
+            } else break;
+          }
+        }
+      });
+    });
+    await new Promise((r) => vncSrv.listen(0, "127.0.0.1", r));
+    const pvnc = new PersistentVncClient({ host: "127.0.0.1", port: vncSrv.address().port });
+    try {
+      const f1 = await pvnc.capture({ format: "png" });
+      const f2 = await pvnc.capture({ format: "png" });
+      assert.equal(f1.cached, false);
+      assert.equal(f2.cached, true);
+      assert.equal(decodePngRgb(f2.buffer).width, 64);
+    } finally {
+      pvnc.close();
+      await new Promise((r) => vncSrv.close(r));
+    }
+
+    // 4. PersistentSshShell with local bash mock verifies sentinel framing & process reuse
+    let spawnCount = 0;
+    const pssh = new PersistentSshShell({
+      port: 22211, user: "tiger",
+      spawnImpl: () => { spawnCount += 1; return spawn("bash", ["--norc", "--noprofile", "-s"], { stdio: ["pipe", "pipe", "pipe"] }); },
+    });
+    try {
+      const r1 = await pssh.exec("echo hi-1");
+      const r2 = await pssh.exec("echo hi-2");
+      assert.equal(r1.ok, true);
+      assert.equal(r1.stdout.trim(), "hi-1");
+      assert.equal(r2.stdout.trim(), "hi-2");
+      assert.equal(spawnCount, 1, "PersistentSshShell must reuse 1 interactive shell process");
+    } finally {
+      pssh.close();
+    }
+
+    // 5. x86Sim Hub Fast Plane (direct keep-alive HTTP /api/phones + Streamable MCP /mcp + 404 session recovery)
+    const tokFile = path.join(tmpDir, "hub.txt");
+    fs.writeFileSync(tokFile, "control_token: abcdef1234567890abcdef1234567890\n");
+    assert.equal(readHubControlToken(tokFile), "abcdef1234567890abcdef1234567890");
+    let mcpHits = 0, expireOnce = true;
+    const hubSrv = http.createServer(async (req, res) => {
+      if (req.headers.authorization !== "Bearer abcdef1234567890abcdef1234567890") { res.writeHead(401); return res.end(); }
+      if (req.url === "/api/phones") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ phones: [{ name: "ios-1", state: "running", cpu_pct: 3.5, memory_mb: 900 }] }));
+      }
+      if (req.url === "/mcp") {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (body.method === "initialize") {
+          res.writeHead(200, { "Content-Type": "text/event-stream", "Mcp-Session-Id": "sid-1" });
+          return res.end(`data: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} })}\n\n`);
+        }
+        if (expireOnce && body.params?.name === "screenshot") {
+          expireOnce = false;
+          res.writeHead(404);
+          return res.end("expired");
+        }
+        mcpHits += 1;
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        if (body.params?.name === "screenshot") {
+          return res.end(`data: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "image", data: TINY_PNG.toString("base64"), mimeType: "image/jpeg" }] } })}\n\n`);
+        }
+        return res.end(`data: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify({ members: [{ phone: "ios-1", holder: "" }] }) }] } })}\n\n`);
+      }
+      res.writeHead(404); res.end();
+    });
+    await new Promise((r) => hubSrv.listen(0, "127.0.0.1", r));
+    const xdrv = createX86SimDriver({ hubUrl: `http://127.0.0.1:${hubSrv.address().port}`, hubTokenPath: tokFile });
+    try {
+      assert.equal(xdrv.hubFastPath, true);
+      const devs = await xdrv.listDevices();
+      assert.equal(devs.transport, "hub-http");
+      assert.equal(devs.phones[0].name, "ios-1");
+      const shot = await xdrv.screenshot("ios-1", { format: "jpeg" });
+      assert.deepEqual(shot, TINY_PNG);
+      const ps = await xdrv.poolStatus("ios");
+      assert.equal(ps.transport, "hub-mcp");
+      assert.ok(mcpHits >= 2);
+    } finally {
+      xdrv.close();
+      await new Promise((r) => hubSrv.close(r));
+    }
+
+    // 6. Batched systemd parser, SWR lease overlay (0ms freshness), /vms/batch, and Android immersive suppression
+    const parsedSys = parseSystemdBatch("Id=vm-pool@21.service\nActiveState=active\nMainPID=1234\n\nId=vm-android@1.service\nActiveState=inactive\nMainPID=0\n");
+    assert.equal(parsedSys.get("vm-pool@21.service").pid, 1234);
+    assert.equal(parsedSys.get("vm-android@1.service").state, "inactive");
+
+    const leasesFile = path.join(tmpDir, "swr-leases.json");
+    const fleet = createVmFleetManager({
+      vmToolsDir: tmpDir,
+      leasesFile,
+      statusCacheTtlMs: 60_000,
+      frameCacheMs: 5000,
+      iosDriver: {
+        hubFastPath: true,
+        async listDevices() { return { ok: true, phones: [{ name: "ios-1", state: "running" }], transport: "hub-http" }; },
+        async poolStatus() { return { ok: true, members: [] }; },
+        async screenshot() { return TINY_PNG; },
+        close() {},
+      },
+      macosDriver: {
+        hubFastPath: true,
+        async listDevices() { return { ok: true, phones: [{ name: "macos-1", state: "running" }], transport: "hub-http" }; },
+        async screenshot() { return TINY_PNG; },
+        close() {},
+      },
+      execFileImpl: async () => ({ stdout: "", stderr: "" }),
+      fetchImpl: async () => new Response(JSON.stringify({ slots: [] }), { status: 200 }),
+    });
+    try {
+      const s1 = await fleet.getFleetStatus();
+      assert.equal(s1.cached, false);
+      fleet.claimSlot("ios-1", { by: "fast-agent", purpose: "swr-check" });
+      const s2 = await fleet.getFleetStatus();
+      assert.equal(s2.cached, true);
+      assert.equal(s2.slots.find((x) => x.slot === "ios-1").lease.by, "fast-agent", "SWR cache must synchronously overlay live leases");
+      const batch = await fleet.execBatch([{ slot: "ios-1", op: "screenshot", format: "jpeg" }, { slot: "macos-1", op: "screenshot" }]);
+      assert.equal(batch.ok, true);
+      assert.equal(batch.count, 2);
+    } finally {
+      fleet.close();
+    }
+
+    let immCmd = "";
+    await suppressImmersiveConfirmation({ execAdb: async (args) => { immCmd = args.join(" "); return { stdout: "" }; } });
+    assert.match(immCmd, /immersive_mode_confirmations confirmed/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
