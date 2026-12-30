@@ -239,6 +239,12 @@ function Get-UiSnapshot([int]$MaxElements = 80) {
 
     $windows = New-Object System.Collections.ArrayList
     $topWins = New-Object System.Collections.ArrayList
+    # Direct .NET Process.GetProcesses() bypasses slow PowerShell cmdlet pipeline (~10x faster).
+    $procMap = @{}
+    foreach ($pr in ([System.Diagnostics.Process]::GetProcesses())) {
+        $procMap[$pr.Id] = $pr.ProcessName
+        $pr.Dispose()
+    }
     try {
         $child = $walker.GetFirstChild($root)
         $winGuard = 0
@@ -251,8 +257,7 @@ function Get-UiSnapshot([int]$MaxElements = 80) {
                 $h = if ([double]::IsInfinity($r.Height) -or [double]::IsNaN($r.Height)) { 0 } else { [int][Math]::Round($r.Height) }
                 $x = if ([double]::IsInfinity($r.X) -or [double]::IsNaN($r.X)) { 0 } else { [int][Math]::Round($r.X) }
                 $y = if ([double]::IsInfinity($r.Y) -or [double]::IsNaN($r.Y)) { 0 } else { [int][Math]::Round($r.Y) }
-                $pName = ""
-                try { $pName = (Get-Process -Id $cur.ProcessId -ErrorAction Stop).ProcessName } catch {}
+                $pName = if ($procMap.ContainsKey([int]$cur.ProcessId)) { $procMap[[int]$cur.ProcessId] } else { "" }
                 if (-not $cur.IsOffscreen -and $w -gt 0 -and $h -gt 0) {
                     $null = $windows.Add([ordered]@{
                         title = [string]$cur.Name
@@ -517,7 +522,7 @@ try {
                     $spArgs = @{ FilePath = $target; PassThru = $true }
                     if ($body.args) { $spArgs["ArgumentList"] = [string]$body.args }
                     $proc = Start-Process @spArgs -ErrorAction Stop
-                    Start-Sleep -Milliseconds 300
+                    Start-Sleep -Milliseconds 80
                     Send-JsonResp $resp 200 ([ordered]@{ ok = $true; launched = $target; pid = if ($proc) { [int]$proc.Id } else { 0 } })
                 }
             } elseif ($method -eq "POST" -and $path -eq "/input") {
@@ -527,7 +532,7 @@ try {
             } elseif ($method -eq "GET" -and $path -eq "/logs") {
                 $linesQ = $req.QueryString["lines"]
                 $limit = if ($linesQ) { [Math]::Max(1, [Math]::Min(100, [int]$linesQ)) } else { 20 }
-                $evts = @(Get-WinEvent -FilterHashtable @{ LogName = @("Application","System"); Level = @(1,2,3) } -MaxEvents $limit -ErrorAction SilentlyContinue)
+                $evts = @(Get-WinEvent -FilterHashtable @{ LogName = @("Application","System"); Level = @(1,2,3); StartTime = (Get-Date).AddHours(-24) } -MaxEvents $limit -ErrorAction SilentlyContinue)
                 $crashes = @($evts | Where-Object { $_.Id -in @(1000,1001,1002) }).Count
                 $entries = @($evts | ForEach-Object {
                     [ordered]@{
@@ -541,13 +546,21 @@ try {
                 })
                 Send-JsonResp $resp 200 ([ordered]@{ ok = $true; count = $entries.Count; crashes = $crashes; entries = $entries })
             } elseif ($method -eq "GET" -and $path -eq "/processes") {
-                $gui = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object {
-                    [ordered]@{ pid = [int]$_.Id; name = $_.ProcessName; title = $_.MainWindowTitle; mem_mb = [int][Math]::Round($_.WorkingSet64 / 1MB) }
-                })
-                $top = @(Get-Process -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 25 | ForEach-Object {
-                    [ordered]@{ pid = [int]$_.Id; name = $_.ProcessName; title = $_.MainWindowTitle; mem_mb = [int][Math]::Round($_.WorkingSet64 / 1MB) }
-                })
-                Send-JsonResp $resp 200 ([ordered]@{ ok = $true; gui_count = $gui.Count; gui = $gui; top = $top })
+                $rawProcs = [System.Diagnostics.Process]::GetProcesses()
+                $gui = New-Object System.Collections.ArrayList
+                $allList = New-Object System.Collections.ArrayList
+                foreach ($pr in $rawProcs) {
+                    try {
+                        $mb = [int][Math]::Round($pr.WorkingSet64 / 1MB)
+                        $item = [ordered]@{ pid = $pr.Id; name = $pr.ProcessName; title = $pr.MainWindowTitle; mem_mb = $mb }
+                        $null = $allList.Add($item)
+                        if ($pr.MainWindowHandle -ne [IntPtr]::Zero) { $null = $gui.Add($item) }
+                    } catch {} finally {
+                        $pr.Dispose()
+                    }
+                }
+                $top = @($allList | Sort-Object mem_mb -Descending | Select-Object -First 25)
+                Send-JsonResp $resp 200 ([ordered]@{ ok = $true; gui_count = $gui.Count; gui = @($gui); top = $top })
             } elseif ($method -eq "POST" -and $path -eq "/file/push") {
                 $rp = [string]$body.remote_path
                 $b64 = [string]$body.content_base64

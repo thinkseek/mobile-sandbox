@@ -8582,3 +8582,112 @@ test("5-platform v3 upgrades: cross-platform semantic target grounding, file_pus
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("5-platform v4 extreme perf: Linux direct HTTP agent, macOS CGWindowList + retail cache, decoupled settle, and BUSY-safe prewarm", async () => {
+  const { createX86SimDriver } = await import("../src/driver_x86sim.mjs");
+  const { createVmFleetManager } = await import("../src/vm_fleet.mjs");
+
+  // 1. Retail macOS snapshot caches retailNoAx so warm snapshots skip wasted MCP snapshot roundtrips
+  let mcpSnapCalls = 0;
+  let mcpProcCalls = 0;
+  let lastShotArgs = null;
+  const xdrv = createX86SimDriver({
+    ocrImpl: async () => "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n5\t1\t1\t1\t1\t1\t10\t10\t40\t12\t95\tFinder\n",
+    mcpCallOverride: async (tool, args) => {
+      if (tool === "snapshot") {
+        mcpSnapCalls++;
+        return { isError: true, content: [{ type: "text", text: "snapshot: not on a retail device yet" }] };
+      }
+      if (tool === "sim_processes") {
+        mcpProcCalls++;
+        return { isError: false, content: [{ type: "text", text: JSON.stringify({ processes: [{ pid: 10, name: "Finder", path: "/System/Library/CoreServices/Finder.app" }] }) }] };
+      }
+      if (tool === "screenshot") {
+        lastShotArgs = args;
+        return { isError: false, content: [{ type: "image", data: TINY_PNG.toString("base64"), mimeType: "image/jpeg" }] };
+      }
+      return { isError: false, content: [{ type: "text", text: "ok" }] };
+    },
+  });
+  try {
+    const s1 = await xdrv.snapshot("macos-1");
+    const s2 = await xdrv.snapshot("macos-1");
+    assert.equal(s1.count, 1);
+    assert.equal(s2.count, 1);
+    assert.equal(mcpSnapCalls, 1, "second retail snapshot should skip redundant MCP snapshot call");
+    assert.equal(mcpProcCalls, 1, "second retail snapshot within TTL should reuse cached processes");
+  } finally {
+    xdrv.close();
+  }
+
+  // 2. Linux direct HTTP agent (17711), macOS CGWindowList windows[] merge + @w1 semantic click, and decoupled fresh vs settle
+  const linHttpCalls = [];
+  const macPtrCalls = [];
+  let shotSettleSeen = null;
+  const mockX = {
+    hubFastPath: true,
+    async listDevices() { return { ok: true, phones: [{ name: "macos-1", state: "running" }, { name: "ios-1", state: "running" }], transport: "hub-http" }; },
+    async poolStatus() { return { ok: true, members: [] }; },
+    async snapshot() { return { ok: true, method: "ocr+processes", count: 1, elements: [{ ref: "@o1", name: "File", cx: 80, cy: 14, role: "ocr" }] }; },
+    async screenshot(_phone, opts) { shotSettleSeen = opts.settle; return TINY_PNG; },
+    async pointer(phone, opts) { macPtrCalls.push({ phone, opts }); return { ok: true, phone, ...opts }; },
+    close() {},
+  };
+  const fleet = createVmFleetManager({
+    useFastPools: false,
+    linuxDesktopPreferAgent: true,
+    iosDriver: mockX,
+    macosDriver: mockX,
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      const body = init?.body ? JSON.parse(init.body) : null;
+      if (u.includes("127.0.0.1:17711")) {
+        linHttpCalls.push({ u, method: init?.method || "GET", body });
+        if (u.includes("/foreground")) return new Response(JSON.stringify({ ok: true, wid: 42, title: "Terminal", wm_class: "Xfce4-terminal" }), { status: 200 });
+        if (u.includes("/input")) return new Response(JSON.stringify({ ok: true, method: "xtest", x: body.x, y: body.y }), { status: 200 });
+        if (u.includes("/file/push")) return new Response(JSON.stringify({ ok: true, remote_path: body.remote_path, bytes: 4 }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (u.includes("127.0.0.1:17781/windows")) {
+        return new Response(JSON.stringify({ ok: true, count: 1, windows: [{ owner: "Calculator", pid: 77, name: "Calc", layer: 0, x: 100, y: 100, w: 300, h: 400, cx: 250, cy: 300 }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+    execFileImpl: async () => ({ stdout: "", stderr: "" }),
+  });
+  try {
+    // Decoupled fresh vs settle on captureSlotFrame
+    await fleet.captureSlotFrame("ios-1", { format: "png", fresh: true });
+    assert.equal(shotSettleSeen, false, "fresh:true must not force 620ms settle wait unless settle:true");
+    await fleet.captureSlotFrame("ios-1", { format: "png", fresh: true, settle: true });
+    assert.equal(shotSettleSeen, true, "explicit settle:true must pass through to x86Sim");
+
+    // Linux direct HTTP fast path
+    const lFg = await fleet.execSlotAction("linux-11", { action: "foreground" });
+    assert.equal(lFg.transport, "linux-agent-http");
+    assert.equal(lFg.title, "Terminal");
+    const lClk = await fleet.execSlotAction("linux-11", { action: "click", x: 120, y: 80 });
+    assert.equal(lClk.transport, "linux-agent-http");
+    assert.equal(lClk.method, "xtest");
+    const lFp = await fleet.execSlotAction("linux-11", { action: "file_push", remote_path: "/tmp/x.txt", content_base64: "dGVzdA==" });
+    assert.equal(lFp.transport, "linux-agent-http");
+    assert.equal(linHttpCalls.length, 3);
+
+    // macOS snapshot merges CGWindowList windows[] and enables @w1 semantic click
+    const mSnap = await fleet.execSlotAction("macos-1", { action: "snapshot" });
+    assert.equal(mSnap.window_count, 1);
+    assert.equal(mSnap.foreground.app, "Calculator");
+    assert.equal(mSnap.foreground.method, "cgwindowlist");
+    const mWinClk = await fleet.execSlotAction("macos-1", { action: "click", target: "@w1" });
+    assert.equal(mWinClk.ok, true);
+    assert.equal(mWinClk.matched.cx, 250);
+    assert.equal(mWinClk.matched.cy, 300);
+    assert.equal(macPtrCalls[0].opts.x, 250);
+
+    // prewarm returns cleanly in non-pool mode
+    const pw = await fleet.prewarm();
+    assert.equal(pw.ok, true);
+  } finally {
+    fleet.close();
+  }
+});

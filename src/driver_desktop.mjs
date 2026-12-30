@@ -540,8 +540,9 @@ export class PersistentVncClient {
   }
 
   async capture({ format = "png", width = 0, height = 0, level = 1, filter = 0, waitDirtyMs = 0 } = {}) {
+    const wasFreshConnect = this.stage !== "live";
     await this._ensureConnected();
-    if (waitDirtyMs > 0) await this.waitForDirty(waitDirtyMs);
+    if (waitDirtyMs > 0 && !wasFreshConnect) await this.waitForDirty(waitDirtyMs);
     this._bumpIdle();
     const tw = width > 0 ? Math.min(this.width, Math.trunc(width)) : this.width;
     const th = height > 0 ? Math.min(this.height, Math.trunc(height)) : this.height;

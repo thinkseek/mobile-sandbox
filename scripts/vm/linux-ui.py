@@ -9,15 +9,50 @@ journalctl crash/error logs, and process/window listing over DISPLAY=:0.
 import argparse
 import base64
 import collections
+import ctypes
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import types
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 os.environ.setdefault("DISPLAY", ":0")
+MAX_FILE_BYTES = 8 * 1024 * 1024
+ALLOWED_PEERS = {"127.0.0.1", "::1", "10.0.2.2", "::ffff:127.0.0.1", "::ffff:10.0.2.2"}
+_ATSPI_MOD = None
+_XTEST_LOCK = threading.Lock()
+_XTEST_CTX = None
+
+
+def _get_xtest():
+    """Lazy-init native libX11 + libXtst ctypes handles (~0.4ms/click vs ~110ms xdotool fork)."""
+    global _XTEST_CTX
+    if _XTEST_CTX is not None:
+        return _XTEST_CTX if _XTEST_CTX is not False else None
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        xtst = ctypes.CDLL("libXtst.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+        xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+        dpy = x11.XOpenDisplay(os.environ.get("DISPLAY", ":0").encode("utf-8"))
+        if not dpy:
+            _XTEST_CTX = False
+            return None
+        _XTEST_CTX = (x11, xtst, dpy)
+        return _XTEST_CTX
+    except Exception:
+        _XTEST_CTX = False
+        return None
 
 
 def _discover_session_dbus():
@@ -124,28 +159,37 @@ def get_windows():
 
 
 def get_foreground():
-    rc, wid_s, _ = run_out(["xdotool", "getactivewindow"])
+    # Single xdotool invocation replaces 4 separate forks (~3x faster):
+    # getactivewindow pushes wid to xdotool stack (prints nothing); stdout is: title, pid, WINDOW=..., X=..., Y=..., WIDTH=..., HEIGHT=...
+    rc, out, _ = run_out(["xdotool", "getactivewindow", "getwindowname", "getwindowpid", "getwindowgeometry", "--shell"])
     wid = 0
-    if rc == 0 and wid_s.strip().isdigit():
-        wid = int(wid_s.strip())
     title = ""
     pid = 0
     wm_class = ""
     rect = {"x": 0, "y": 0, "w": 0, "h": 0}
-    if wid > 0:
-        _, t_out, _ = run_out(["xdotool", "getwindowname", str(wid)])
-        title = t_out.strip()
-        _, p_out, _ = run_out(["xdotool", "getwindowpid", str(wid)])
-        if p_out.strip().isdigit():
-            pid = int(p_out.strip())
-        _, g_out, _ = run_out(["xdotool", "getwindowgeometry", "--shell", str(wid)])
-        kv = dict(line.split("=", 1) for line in g_out.splitlines() if "=" in line)
+    if rc == 0 and out.strip():
+        lines = out.splitlines()
+        kv_start = 0
+        for idx, line in enumerate(lines):
+            if line.startswith("WINDOW="):
+                kv_start = idx
+                break
+        head = lines[:kv_start] if kv_start > 0 else []
+        if len(head) >= 2 and head[-1].strip().isdigit():
+            pid = int(head[-1].strip())
+            title = "\n".join(head[:-1]).strip()
+        elif head:
+            title = head[0].strip()
+        kv = dict(l.split("=", 1) for l in lines[kv_start:] if "=" in l)
+        if str(kv.get("WINDOW", "")).strip().isdigit():
+            wid = int(kv["WINDOW"].strip())
         rect = {
             "x": int(kv.get("X", 0)),
             "y": int(kv.get("Y", 0)),
             "w": int(kv.get("WIDTH", 0)),
             "h": int(kv.get("HEIGHT", 0)),
         }
+    if wid > 0:
         _, xp_out, _ = run_out(["xprop", "-id", str(wid), "WM_CLASS"])
         m = re.findall(r'"([^"]+)"', xp_out)
         if m:
@@ -176,16 +220,27 @@ def _ensure_atspi_bus():
     return False
 
 
-def collect_atspi_elements(max_elements=80, active_pid=0):
-    elements = []
+def _load_atspi():
+    global _ATSPI_MOD
+    if _ATSPI_MOD is not None:
+        return _ATSPI_MOD
     if not _ensure_atspi_bus():
-        return elements
+        return None
     try:
         import gi  # type: ignore
 
         gi.require_version("Atspi", "2.0")
         from gi.repository import Atspi  # type: ignore
+        _ATSPI_MOD = Atspi
+        return Atspi
     except Exception:
+        return None
+
+
+def collect_atspi_elements(max_elements=80, active_pid=0):
+    elements = []
+    Atspi = _load_atspi()
+    if Atspi is None:
         return elements
 
     try:
@@ -331,47 +386,92 @@ def clipboard_get_text():
 
 
 def cmd_click(args):
-    btn = {"left": "1", "middle": "2", "right": "3"}.get(args.button, str(args.button))
-    rc, _, err = run_out([
-        "xdotool", "mousemove", str(int(args.x)), str(int(args.y)),
-        "click", "--repeat", str(max(1, args.count)), "--delay", "40", btn,
-    ])
-    return {"ok": rc == 0, "x": int(args.x), "y": int(args.y), "button": args.button, "count": args.count, **({"error": err.strip()} if rc != 0 else {})}
+    btn_num = int({"left": 1, "middle": 2, "right": 3}.get(str(args.button).lower(), args.button))
+    cnt = max(1, int(args.count))
+    ix, iy = int(round(args.x)), int(round(args.y))
+    xt = _get_xtest()
+    if xt is not None:
+        x11, xtst, dpy = xt
+        with _XTEST_LOCK:
+            xtst.XTestFakeMotionEvent(dpy, -1, ix, iy, 0)
+            for i in range(cnt):
+                xtst.XTestFakeButtonEvent(dpy, btn_num, 1, 0)
+                xtst.XTestFakeButtonEvent(dpy, btn_num, 0, 0)
+                x11.XSync(dpy, 0)
+                if i + 1 < cnt:
+                    time.sleep(0.035)
+        return {"ok": True, "x": ix, "y": iy, "button": args.button, "count": cnt, "method": "xtest"}
+    cmd = ["xdotool", "mousemove", str(ix), str(iy), "click"]
+    if cnt > 1:
+        cmd += ["--repeat", str(cnt), "--delay", "35"]
+    cmd.append(str(btn_num))
+    rc, _, err = run_out(cmd)
+    return {"ok": rc == 0, "x": ix, "y": iy, "button": args.button, "count": cnt, **({"error": err.strip()} if rc != 0 else {})}
 
 
 def cmd_drag(args):
     steps = max(2, min(30, args.steps))
-    btn = {"left": "1", "middle": "2", "right": "3"}.get(args.button, "1")
-    run_out(["xdotool", "mousemove", str(int(args.x)), str(int(args.y)), "mousedown", btn])
+    btn_num = int({"left": 1, "middle": 2, "right": 3}.get(str(args.button).lower(), 1))
+    x1, y1, x2, y2 = int(round(args.x)), int(round(args.y)), int(round(args.x2)), int(round(args.y2))
+    xt = _get_xtest()
+    if xt is not None:
+        x11, xtst, dpy = xt
+        with _XTEST_LOCK:
+            xtst.XTestFakeMotionEvent(dpy, -1, x1, y1, 0)
+            xtst.XTestFakeButtonEvent(dpy, btn_num, 1, 0)
+            x11.XFlush(dpy)
+            for i in range(1, steps + 1):
+                time.sleep(0.008)
+                ix = int(round(x1 + (x2 - x1) * i / steps))
+                iy = int(round(y1 + (y2 - y1) * i / steps))
+                xtst.XTestFakeMotionEvent(dpy, -1, ix, iy, 0)
+                x11.XFlush(dpy)
+            xtst.XTestFakeButtonEvent(dpy, btn_num, 0, 0)
+            x11.XSync(dpy, 0)
+        return {"ok": True, "x": x1, "y": y1, "x2": x2, "y2": y2, "method": "xtest"}
+    # Fallback: single chained xdotool invocation
+    cmd = ["xdotool", "mousemove", str(x1), str(y1), "mousedown", str(btn_num)]
     for i in range(1, steps + 1):
-        ix = int(round(args.x + (args.x2 - args.x) * i / steps))
-        iy = int(round(args.y + (args.y2 - args.y) * i / steps))
-        run_out(["xdotool", "mousemove", str(ix), str(iy)])
-        time.sleep(0.012)
-    rc, _, err = run_out(["xdotool", "mouseup", btn])
-    return {"ok": rc == 0, "x": int(args.x), "y": int(args.y), "x2": int(args.x2), "y2": int(args.y2), **({"error": err.strip()} if rc != 0 else {})}
+        ix = int(round(x1 + (x2 - x1) * i / steps))
+        iy = int(round(y1 + (y2 - y1) * i / steps))
+        cmd += ["sleep", "0.01", "mousemove", str(ix), str(iy)]
+    cmd += ["mouseup", str(btn_num)]
+    rc, _, err = run_out(cmd, timeout=8.0)
+    return {"ok": rc == 0, "x": x1, "y": y1, "x2": x2, "y2": y2, **({"error": err.strip()} if rc != 0 else {})}
 
 
 def cmd_scroll(args):
-    btn_map = {"up": "4", "down": "5", "left": "6", "right": "7"}
-    btn = btn_map.get(args.direction.lower(), "5")
+    btn_map = {"up": 4, "down": 5, "left": 6, "right": 7}
+    btn_num = btn_map.get(args.direction.lower(), 5)
+    amt = max(1, min(30, int(args.amount)))
+    xt = _get_xtest()
+    if xt is not None:
+        x11, xtst, dpy = xt
+        with _XTEST_LOCK:
+            if args.x >= 0 and args.y >= 0:
+                xtst.XTestFakeMotionEvent(dpy, -1, int(round(args.x)), int(round(args.y)), 0)
+            for _ in range(amt):
+                xtst.XTestFakeButtonEvent(dpy, btn_num, 1, 0)
+                xtst.XTestFakeButtonEvent(dpy, btn_num, 0, 0)
+            x11.XSync(dpy, 0)
+        return {"ok": True, "direction": args.direction, "amount": amt, "method": "xtest"}
     cmd = ["xdotool"]
     if args.x >= 0 and args.y >= 0:
         cmd += ["mousemove", str(int(args.x)), str(int(args.y))]
-    cmd += ["click", "--repeat", str(max(1, min(30, args.amount))), "--delay", "20", btn]
+    cmd += ["click", "--repeat", str(amt), "--delay", "5", str(btn_num)]
     rc, _, err = run_out(cmd)
-    return {"ok": rc == 0, "direction": args.direction, "amount": args.amount, **({"error": err.strip()} if rc != 0 else {})}
+    return {"ok": rc == 0, "direction": args.direction, "amount": amt, **({"error": err.strip()} if rc != 0 else {})}
 
 
 def cmd_type(args):
     text = base64.b64decode(args.text_b64).decode("utf-8") if args.text_b64 else (args.text or "")
     is_simple_ascii = all(32 <= ord(ch) <= 126 for ch in text)
     if is_simple_ascii:
-        rc, _, err = run_out(["xdotool", "type", "--clearmodifiers", "--delay", "5", "--", text], timeout=10.0)
+        rc, _, err = run_out(["xdotool", "type", "--clearmodifiers", "--delay", "1", "--", text], timeout=10.0)
         return {"ok": rc == 0, "method": "xdotool", "length": len(text), **({"error": err.strip()} if rc != 0 else {})}
     # Unicode / Chinese / multiline: paste via clipboard for 100% reliability on X11.
     clipboard_set_text(text)
-    time.sleep(0.05)
+    time.sleep(0.03)
     rc, _, err = run_out(["xdotool", "key", "--clearmodifiers", "ctrl+v"], timeout=5.0)
     return {"ok": rc == 0, "method": "xclip-paste", "length": len(text), **({"error": err.strip()} if rc != 0 else {})}
 
@@ -408,7 +508,7 @@ def cmd_launch(args):
             close_fds=True,
             start_new_session=True,
         )
-        time.sleep(0.25)
+        time.sleep(0.05)
         return {"ok": True, "launched": cmd[0], "pid": p.pid, "argv": cmd}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
@@ -442,9 +542,164 @@ def cmd_processes(_args):
     return {"ok": True, "window_count": len(windows), "windows": windows, "top": top}
 
 
+def cmd_serve(args):
+    # Pre-warm AT-SPI2 & libXtst once at server boot (~0.4ms clicks, ~50ms snapshots).
+    _load_atspi()
+    _get_xtest()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, _fmt, *_args):
+            return
+
+        def _send(self, code, obj):
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_peer(self):
+            peer = self.client_address[0] if self.client_address else ""
+            if peer not in ALLOWED_PEERS:
+                self._send(403, {"ok": False, "error": "forbidden_peer", "peer": peer})
+                return False
+            return True
+
+        def _read_json(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0:
+                return {}
+            if n > 12 * 1024 * 1024:
+                raise ValueError("body_too_large")
+            raw = self.rfile.read(n)
+            return json.loads(raw.decode("utf-8")) if raw else {}
+
+        def do_GET(self):
+            if not self._check_peer():
+                return
+            u = urlparse(self.path)
+            p = u.path.rstrip("/") or "/"
+            qs = parse_qs(u.query)
+            try:
+                if p in ("/", "/health"):
+                    self._send(200, {"ok": True, "platform": "linux", "pid": os.getpid(), "display": os.environ.get("DISPLAY", ":0"), "atspi_ready": _ATSPI_MOD is not None})
+                elif p == "/foreground":
+                    self._send(200, get_foreground())
+                elif p == "/snapshot":
+                    mx = max(5, min(200, int((qs.get("max") or ["80"])[0])))
+                    self._send(200, cmd_snapshot(types.SimpleNamespace(max=mx)))
+                elif p == "/clipboard":
+                    self._send(200, {"ok": True, "text": clipboard_get_text()})
+                elif p == "/logs":
+                    ln = max(1, min(100, int((qs.get("lines") or ["25"])[0])))
+                    self._send(200, cmd_logs(types.SimpleNamespace(lines=ln)))
+                elif p == "/processes":
+                    self._send(200, cmd_processes(None))
+                else:
+                    self._send(404, {"ok": False, "error": "not_found", "path": p})
+            except Exception as exc:
+                self._send(500, {"ok": False, "error": str(exc)})
+
+        def do_POST(self):
+            if not self._check_peer():
+                return
+            u = urlparse(self.path)
+            p = u.path.rstrip("/") or "/"
+            try:
+                body = self._read_json()
+                if p == "/clipboard":
+                    txt = str(body.get("text", ""))
+                    ok = clipboard_set_text(txt)
+                    self._send(200 if ok else 500, {"ok": ok, "length": len(txt)})
+                elif p == "/launch":
+                    res = cmd_launch(types.SimpleNamespace(app=str(body.get("app") or ""), url=str(body.get("url") or ""), extra_args=list(body.get("args") or [])))
+                    self._send(200 if res.get("ok") else 400, res)
+                elif p == "/input":
+                    act = str(body.get("action") or "").strip().lower()
+                    if act in ("click", "double_click", "right_click"):
+                        cnt = int(body.get("count") or (2 if act == "double_click" else 1))
+                        btn = "right" if act == "right_click" else str(body.get("button") or "left")
+                        res = cmd_click(types.SimpleNamespace(x=float(body.get("x", 0)), y=float(body.get("y", 0)), button=btn, count=cnt))
+                    elif act == "drag":
+                        res = cmd_drag(types.SimpleNamespace(x=float(body.get("x", 0)), y=float(body.get("y", 0)), x2=float(body.get("x2", 0)), y2=float(body.get("y2", 0)), button=str(body.get("button") or "left"), steps=int(body.get("steps") or 10)))
+                    elif act == "scroll":
+                        res = cmd_scroll(types.SimpleNamespace(x=float(body.get("x", -1)), y=float(body.get("y", -1)), direction=str(body.get("direction") or "down"), amount=int(body.get("amount") or 3)))
+                    elif act == "type":
+                        res = cmd_type(types.SimpleNamespace(text=str(body.get("text") or ""), text_b64=str(body.get("text_b64") or "")))
+                    elif act == "key":
+                        res = cmd_key(types.SimpleNamespace(key=str(body.get("key") or "")))
+                    elif act == "hotkey":
+                        ks = body.get("keys")
+                        kstr = "+".join(ks) if isinstance(ks, list) else str(ks or "")
+                        res = cmd_hotkey(types.SimpleNamespace(keys=kstr))
+                    else:
+                        res = {"ok": False, "error": f"unsupported_input_action: {act}"}
+                    self._send(200 if res.get("ok") else 400, res)
+                elif p == "/file/push":
+                    rp = str(body.get("remote_path") or "").strip()
+                    if not rp or "\x00" in rp:
+                        self._send(400, {"ok": False, "error": "missing_remote_path"})
+                        return
+                    raw = base64.b64decode(str(body.get("content_base64") or ""))
+                    if len(raw) > MAX_FILE_BYTES:
+                        self._send(413, {"ok": False, "error": "file_too_large", "bytes": len(raw)})
+                        return
+                    parent = os.path.dirname(rp)
+                    if parent:
+                        os.makedirs(parent, exist_ok=True)
+                    with open(rp, "wb") as fh:
+                        fh.write(raw)
+                    self._send(200, {"ok": True, "remote_path": rp, "bytes": len(raw)})
+                elif p == "/file/pull":
+                    rp = str(body.get("remote_path") or "").strip()
+                    if not rp or not os.path.isfile(rp):
+                        self._send(404, {"ok": False, "error": "file_not_found", "remote_path": rp})
+                        return
+                    sz = os.path.getsize(rp)
+                    if sz > MAX_FILE_BYTES:
+                        self._send(413, {"ok": False, "error": "file_too_large", "bytes": sz})
+                        return
+                    with open(rp, "rb") as fh:
+                        raw = fh.read()
+                    self._send(200, {"ok": True, "remote_path": rp, "bytes": len(raw), "content_base64": base64.b64encode(raw).decode("ascii")})
+                elif p == "/exec":
+                    cmd = str(body.get("command") or "")
+                    if not cmd:
+                        self._send(400, {"ok": False, "error": "missing_command"})
+                        return
+                    t_sec = max(1.0, min(60.0, float(body.get("timeout_ms") or 15000) / 1000.0))
+                    rc, out, err = run_out(["bash", "-lc", cmd], timeout=t_sec)
+                    self._send(200, {"ok": rc == 0, "exitCode": rc, "stdout": out, "stderr": err})
+                else:
+                    self._send(404, {"ok": False, "error": "not_found", "path": p})
+            except Exception as exc:
+                self._send(500, {"ok": False, "error": str(exc)})
+
+    class ReuseServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+    srv = ReuseServer((args.host, int(args.port)), Handler)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return {"ok": True}
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("serve")
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=17711)
+    p.set_defaults(fn=cmd_serve)
 
     p = sub.add_parser("snapshot")
     p.add_argument("--max", type=int, default=80)

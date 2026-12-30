@@ -55,7 +55,11 @@ sub run_cmd {
         }
         open(STDOUT, '>', $out_tmp);
         open(STDERR, '>&STDOUT');
-        exec('/bin/sh', '-c', $cmd);
+        if (ref($cmd) eq 'ARRAY') {
+            exec(@$cmd);
+        } else {
+            exec('/bin/sh', '-c', $cmd);
+        }
         exit 127;
     }
     my $deadline = time() + $timeout_sec;
@@ -68,7 +72,7 @@ sub run_cmd {
             $done = 1;
             last;
         }
-        select(undef, undef, undef, 0.02);
+        select(undef, undef, undef, 0.003);
     }
     if (!$done) {
         kill('KILL', $pid);
@@ -89,12 +93,10 @@ sub run_cmd {
 }
 
 sub get_foreground {
-    my ($rc, $out) = run_cmd("lsappinfo front 2>/dev/null", undef, 4);
-    my $asn = utf8_str($out);
-    $asn =~ s/^\s+|\s+$//g;
+    # Single lsappinfo invocation (was 2 separate forks ~650ms -> ~250ms).
+    my ($rc, $info) = run_cmd("lsappinfo info -only name -only bundleid -only pid -only bundlepath -app \$(lsappinfo front) 2>/dev/null", undef, 4);
     my ($app, $bid, $pid, $path) = ("", "", 0, "");
-    if ($rc == 0 && $asn ne "") {
-        my (undef, $info) = run_cmd("lsappinfo info -app " . sh_quote($asn), undef, 4);
+    if ($rc == 0) {
         my $uinfo = utf8_str($info);
         $app = $1 if $uinfo =~ /^"([^"]+)"/m;
         $bid = $1 if $uinfo =~ /bundleID="([^"]+)"/;
@@ -132,7 +134,14 @@ sub read_bundle_id {
     return "";
 }
 
+my $APPS_CACHE = undef;
+my $APPS_CACHE_AT = 0;
+
 sub get_apps {
+    my $now = time();
+    if ($APPS_CACHE && ($now - $APPS_CACHE_AT) < 15) {
+        return $APPS_CACHE;
+    }
     my @apps;
     for my $dir ("/Applications", "/System/Applications", "/System/Applications/Utilities") {
         next unless -d $dir;
@@ -146,7 +155,87 @@ sub get_apps {
         closedir($dh);
     }
     @apps = sort { lc($a->{name}) cmp lc($b->{name}) } @apps;
-    return { ok => JSON::PP::true, platform => "macos", count => scalar(@apps), apps => \@apps };
+    $APPS_CACHE = { ok => JSON::PP::true, platform => "macos", count => scalar(@apps), apps => \@apps };
+    $APPS_CACHE_AT = $now;
+    return $APPS_CACHE;
+}
+
+my $WINS_CACHE = undef;
+my $WINS_CACHE_AT = 0;
+my $WINS_TMP = "/tmp/.ms-agent-wins-$PORT.json";
+
+sub _spawn_windows_refresh {
+    my $jxa = 'ObjC.import("CoreGraphics"); ObjC.import("Foundation");'
+            . ' var raw = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0);'
+            . ' var arr = ObjC.deepUnwrap(ObjC.castRefToObject(raw)) || [];'
+            . ' var out = [];'
+            . ' for (var i = 0; i < arr.length && out.length < 40; i++) {'
+            . '   var w = arr[i]; var b = w.kCGWindowBounds || {};'
+            . '   var bw = Math.round(b.Width || 0), bh = Math.round(b.Height || 0);'
+            . '   if (bw <= 2 || bh <= 2) continue;'
+            . '   var layer = w.kCGWindowLayer || 0;'
+            . '   if (layer < 0 || layer > 25) continue;'
+            . '   var bx = Math.round(b.X || 0), by = Math.round(b.Y || 0);'
+            . '   out.push({ owner: String(w.kCGWindowOwnerName || ""), pid: w.kCGWindowOwnerPID || 0,'
+            . '     name: String(w.kCGWindowName || ""), layer: layer,'
+            . '     x: bx, y: by, w: bw, h: bh, cx: Math.round(bx + bw/2), cy: Math.round(by + bh/2) });'
+            . ' }'
+            . ' JSON.stringify(out);';
+    my $pid = fork();
+    return unless defined $pid;
+    if ($pid == 0) {
+        open(STDIN, '<', '/dev/null');
+        open(STDOUT, '>', "$WINS_TMP.new");
+        open(STDERR, '>', '/dev/null');
+        my $rc = system('/usr/bin/osascript', '-l', 'JavaScript', '-e', $jxa);
+        rename("$WINS_TMP.new", $WINS_TMP) if $rc == 0 && -s "$WINS_TMP.new";
+        exit 0;
+    }
+}
+
+sub get_windows {
+    my ($fresh) = @_;
+    # Reap any finished async refreshers without blocking
+    1 while waitpid(-1, 1) > 0;
+    if (-f $WINS_TMP) {
+        my $mt = (stat($WINS_TMP))[9] || 0;
+        if ($mt > $WINS_CACHE_AT && open my $fh, '<:raw', $WINS_TMP) {
+            local $/;
+            my $raw = <$fh> // "";
+            close $fh;
+            my $arr = ($raw =~ /\[/) ? eval { decode_json($raw) } : undef;
+            if (ref($arr) eq 'ARRAY') {
+                $WINS_CACHE = { ok => JSON::PP::true, platform => "macos", count => scalar(@$arr), windows => $arr };
+                $WINS_CACHE_AT = $mt;
+            }
+        }
+    }
+    my $now = time();
+    if (!$fresh && $WINS_CACHE) {
+        _spawn_windows_refresh() if ($now - $WINS_CACHE_AT) >= 3;
+        return $WINS_CACHE;
+    }
+    my $jxa = 'ObjC.import("CoreGraphics"); ObjC.import("Foundation");'
+            . ' var raw = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0);'
+            . ' var arr = ObjC.deepUnwrap(ObjC.castRefToObject(raw)) || [];'
+            . ' var out = [];'
+            . ' for (var i = 0; i < arr.length && out.length < 40; i++) {'
+            . '   var w = arr[i]; var b = w.kCGWindowBounds || {};'
+            . '   var bw = Math.round(b.Width || 0), bh = Math.round(b.Height || 0);'
+            . '   if (bw <= 2 || bh <= 2) continue;'
+            . '   var layer = w.kCGWindowLayer || 0;'
+            . '   if (layer < 0 || layer > 25) continue;'
+            . '   var bx = Math.round(b.X || 0), by = Math.round(b.Y || 0);'
+            . '   out.push({ owner: String(w.kCGWindowOwnerName || ""), pid: w.kCGWindowOwnerPID || 0,'
+            . '     name: String(w.kCGWindowName || ""), layer: layer,'
+            . '     x: bx, y: by, w: bw, h: bh, cx: Math.round(bx + bw/2), cy: Math.round(by + bh/2) });'
+            . ' }'
+            . ' JSON.stringify(out);';
+    my ($rc, $out) = run_cmd(['/usr/bin/osascript', '-l', 'JavaScript', '-e', $jxa], undef, 4);
+    my $wins = ($rc == 0 && $out =~ /\[/) ? (eval { decode_json($out) } || []) : [];
+    $WINS_CACHE = { ok => JSON::PP::true, platform => "macos", count => scalar(@$wins), windows => $wins };
+    $WINS_CACHE_AT = $now;
+    return $WINS_CACHE;
 }
 
 sub get_logs {
@@ -213,6 +302,14 @@ sub send_json {
     print $client "HTTP/1.1 $status $reason\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: $len\r\nConnection: close\r\n\r\n$body";
 }
 
+# Cache static host/OS info once at startup so /health responds in ~2ms instead of 650ms.
+my (undef, $CACHED_OS_VER) = run_cmd(['/usr/bin/sw_vers', '-productVersion'], undef, 3);
+chomp($CACHED_OS_VER //= "macOS");
+my (undef, $CACHED_HOSTNAME) = run_cmd(['/bin/hostname'], undef, 3);
+chomp($CACHED_HOSTNAME //= "Mac");
+# Pre-warm native CGWindowList cache in background right after boot.
+_spawn_windows_refresh();
+
 my $server = IO::Socket::INET->new(
     LocalAddr => '127.0.0.1',
     LocalPort => $PORT,
@@ -223,6 +320,11 @@ my $server = IO::Socket::INET->new(
 
 while (my $client = $server->accept()) {
     eval {
+        my $peer = $client->peerhost() // "";
+        if ($peer ne '127.0.0.1' && $peer ne '10.0.2.2' && $peer ne '::1') {
+            send_json($client, 403, { ok => JSON::PP::false, error => "forbidden_peer", peer => $peer });
+            return;
+        }
         binmode($client, ':raw');
         my $req_line = <$client>;
         return unless defined $req_line;
@@ -257,41 +359,44 @@ while (my $client = $server->accept()) {
         my $body = ($raw_body ne '') ? (eval { decode_json($raw_body) } || {}) : {};
 
         if ($method eq 'GET' && ($path eq '/health' || $path eq '/')) {
-            my (undef, $ver) = run_cmd("sw_vers -productVersion 2>/dev/null", undef, 3);
-            chomp $ver;
-            my (undef, $hn) = run_cmd("hostname 2>/dev/null", undef, 3);
-            chomp $hn;
             send_json($client, 200, {
                 ok => JSON::PP::true,
                 platform => "macos",
-                host => $hn || "Mac",
+                host => $CACHED_HOSTNAME || "Mac",
                 user => $ENV{USER} || "darwin",
                 pid => $$,
                 port => $PORT,
-                os_version => $ver || "macOS",
+                os_version => $CACHED_OS_VER || "macOS",
             });
         } elsif ($method eq 'GET' && $path eq '/foreground') {
             send_json($client, 200, get_foreground());
+        } elsif ($method eq 'GET' && $path eq '/windows') {
+            send_json($client, 200, get_windows($qs{fresh} ? 1 : 0));
         } elsif ($method eq 'GET' && $path eq '/clipboard') {
-            my ($rc, $out) = run_cmd("LANG=en_US.UTF-8 LC_CTYPE=UTF-8 pbpaste", undef, 4);
+            local $ENV{LANG} = 'en_US.UTF-8';
+            local $ENV{LC_CTYPE} = 'UTF-8';
+            my ($rc, $out) = run_cmd(['/usr/bin/pbpaste'], undef, 4);
             send_json($client, 200, { ok => ($rc == 0 ? JSON::PP::true : JSON::PP::false), text => utf8_str($out) });
         } elsif ($method eq 'POST' && $path eq '/clipboard') {
+            local $ENV{LANG} = 'en_US.UTF-8';
+            local $ENV{LC_CTYPE} = 'UTF-8';
             my $txt = defined $body->{text} ? $body->{text} : "";
             my $bytes = encode('UTF-8', $txt);
-            my ($rc, $err) = run_cmd("LANG=en_US.UTF-8 LC_CTYPE=UTF-8 pbcopy", $bytes, 4);
+            my ($rc, $err) = run_cmd(['/usr/bin/pbcopy'], $bytes, 4);
             send_json($client, $rc == 0 ? 200 : 500, { ok => ($rc == 0 ? JSON::PP::true : JSON::PP::false), length => length($txt), ($rc != 0 ? (error => utf8_str($err)) : ()) });
         } elsif ($method eq 'POST' && $path eq '/launch') {
             my $url = $body->{url} // "";
             my $bid = $body->{bundle_id} // "";
             my $app = $body->{app} // "";
-            my $cmd = $url ne "" ? ("open " . sh_quote($url))
-                    : $bid ne "" ? ("open -b " . sh_quote($bid))
-                    : $app ne "" ? ("open -a " . sh_quote($app))
-                    : "";
-            if ($cmd eq "") {
+            my $argv = $url ne "" ? ['/usr/bin/open', $url]
+                     : $bid ne "" ? ['/usr/bin/open', '-b', $bid]
+                     : $app ne "" ? ['/usr/bin/open', '-a', $app]
+                     : undef;
+            if (!$argv) {
                 send_json($client, 400, { ok => JSON::PP::false, error => "missing_app_or_url" });
             } else {
-                my ($rc, $out) = run_cmd($cmd, undef, 6);
+                my ($rc, $out) = run_cmd($argv, undef, 6);
+                _spawn_windows_refresh() if $rc == 0;
                 send_json($client, $rc == 0 ? 200 : 500, { ok => ($rc == 0 ? JSON::PP::true : JSON::PP::false), launched => ($url || $bid || $app), output => utf8_str($out) });
             }
         } elsif ($method eq 'GET' && $path eq '/apps') {
