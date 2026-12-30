@@ -1078,9 +1078,6 @@ export function createVmFleetManager(opts = {}) {
     }
     if (sub === "stop") return await stopRecorder(slot);
     if (sub !== "start") throw Object.assign(new Error(`invalid record subaction: ${subaction}`), { status: 400, code: "invalid_action" });
-    if (activeRecorders.has(slot)) await stopRecorder(slot);
-    const ffmpegBin = opts.ffmpegBin || findLocalFfmpeg();
-    if (!ffmpegBin) throw Object.assign(new Error("ffmpeg binary not found on host"), { status: 503, code: "ffmpeg_unavailable" });
     const cleanFps = Math.max(1, Math.min(15, Math.trunc(Number(fps) || 5)));
     const maxSec = Math.max(2, Math.min(120, Math.trunc(Number(max_secs) || 30)));
     fs.mkdirSync(artifactsDir, { recursive: true });
@@ -1097,6 +1094,9 @@ export function createVmFleetManager(opts = {}) {
       outPath = path.join(artifactsDir, `rec-${slot}-${Date.now()}.mp4`);
     }
     if (!outPath.endsWith(".mp4")) throw Object.assign(new Error("record output must end with .mp4"), { status: 400, code: "invalid_path" });
+    const ffmpegBin = opts.ffmpegBin || findLocalFfmpeg();
+    if (!ffmpegBin) throw Object.assign(new Error("ffmpeg binary not found on host"), { status: 503, code: "ffmpeg_unavailable" });
+    if (activeRecorders.has(slot)) await stopRecorder(slot);
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
     const firstFrame = await captureSlotFrame(slot, { format: "png", fresh: true, settle: false });
     const proc = (opts.spawnImpl || spawn)(ffmpegBin, [
