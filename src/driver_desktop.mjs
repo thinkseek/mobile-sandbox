@@ -261,6 +261,8 @@ export class PersistentQmpClient {
 
   async status() { return (await this.exec({ execute: "query-status" }))?.return || { status: "unknown", running: false }; }
   async kvm() { return (await this.exec({ execute: "query-kvm" }))?.return || { enabled: false, present: false }; }
+  async stop({ timeoutMs = 5000 } = {}) { return await this.exec({ execute: "stop" }, { timeoutMs }); }
+  async cont({ timeoutMs = 5000 } = {}) { return await this.exec({ execute: "cont" }, { timeoutMs }); }
 
   async sendKey(qcode) {
     const key = String(qcode || "").trim().toLowerCase();

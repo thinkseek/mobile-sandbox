@@ -8410,9 +8410,10 @@ test("5-platform v3 upgrades: cross-platform semantic target grounding, file_pus
   const { createVmFleetManager, findElementByTarget, VM_CONTROL_ACTIONS } = await import("../src/vm_fleet.mjs");
   const { MCP_TOOLS, handleMcpRequest } = await import("../src/mcp_server.mjs");
 
-  // 1. 29-action MCP schema parity (includes capabilities, file_push & file_pull)
-  assert.equal(VM_CONTROL_ACTIONS.length, 29);
+  // 1. 30-action MCP schema parity (includes capabilities, baseline, file_push & file_pull)
+  assert.equal(VM_CONTROL_ACTIONS.length, 30);
   assert.ok(VM_CONTROL_ACTIONS.includes("capabilities"));
+  assert.ok(VM_CONTROL_ACTIONS.includes("baseline"));
   assert.ok(VM_CONTROL_ACTIONS.includes("file_push"));
   assert.ok(VM_CONTROL_ACTIONS.includes("file_pull"));
   const vmCtrl = MCP_TOOLS.find((t) => t.name === "sandbox_vm_control");
@@ -9150,6 +9151,228 @@ test("Stage 2 unified perception & Action-Effect Envelope: capabilities, norm100
       assert.equal(missBody.foreground.app, "Finder");
     } finally {
       await gw.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Stage 3+4 moat unification: declarative fleet.json, Cairn 5-OS Baseline->Diff->Decide verifier (crash delta + iOS crash regex + file/process checks), QMP-frozen checkpoint save, and 5-OS Binary RL VecEnv", async () => {
+  const net = await import("node:net");
+  const { defaultFleetCatalog, createVmFleetManager } = await import("../src/vm_fleet.mjs");
+  const { countLogCrashes } = await import("../src/vm_verifier.mjs");
+  const { decodeBinaryRlPayload } = await import("../src/rl_env.mjs");
+  const { encodePng } = await import("../src/png_overlay.mjs");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-stage3-"));
+  try {
+    // 1. External declarative fleet.json overrides hostName, sshUser, and slots
+    const cfgPath = path.join(tmpDir, "fleet.json");
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      hostName: "baremetal-02",
+      sshUser: "runner",
+      vmToolsDir: tmpDir,
+      androidPoolSlots: [1],
+      win11VmIds: [21],
+      linuxVms: [{ vmid: 11, slot: "linux-11", os: "Debian 12", role: "" }],
+    }));
+    const cat = defaultFleetCatalog({ fleetConfigPath: cfgPath });
+    assert.equal(cat.hostName, "baremetal-02");
+    assert.equal(cat.sshUser, "runner");
+    assert.deepEqual(cat.androidPoolSlots, [1]);
+
+    // 2. iOS real crash scanning (not vacuous 0)
+    const iosClean = countLogCrashes({ ok: true, logs: "INFO Safari loaded page\n" }, "ios");
+    assert.equal(iosClean.crashes, 0);
+    const iosCrash = countLogCrashes({ ok: true, logs: "Exception Type: EXC_BAD_ACCESS (SIGSEGV)\n" }, "ios");
+    assert.equal(iosCrash.crashes, 1);
+
+    // 3. Mock QMP Unix socket verifying save executes `stop` -> atomic copy -> `cont`
+    const instDir = path.join(tmpDir, "instances", "vm-11");
+    fs.mkdirSync(instDir, { recursive: true });
+    fs.writeFileSync(path.join(instDir, "disk.qcow2"), "qcow2-disk-bytes");
+    fs.writeFileSync(path.join(instDir, "vars.fd"), "vars-bytes");
+    const qmpSock = path.join(instDir, "qmp.sock");
+    const qmpCmds = [];
+    const qmpSrv = net.createServer((c) => {
+      c.write('{"QMP":{"version":{}}}\n');
+      let buf = "";
+      c.on("data", (chunk) => {
+        buf += chunk.toString();
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const msg = JSON.parse(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+          qmpCmds.push(msg.execute);
+          c.write('{"return":{}}\n');
+        }
+      });
+    });
+    await new Promise((r) => qmpSrv.listen(qmpSock, r));
+
+    const mkPng = (v) => encodePng({ width: 64, height: 64, pixels: Buffer.alloc(64 * 64 * 3, v), stride: 192, colorType: 2 });
+    let macCrashCount = 3; // pre-existing historical crashes on macOS!
+    let shotV = 100;
+    const fleet = createVmFleetManager({
+      fleetConfigPath: cfgPath,
+      leasesFile: path.join(tmpDir, "leases.json"),
+      useFastPools: false,
+      linuxDesktopPreferAgent: true,
+      iosDriver: { async listDevices() { return { ok: true, phones: [] }; }, close() {} },
+      macosDriver: {
+        hubFastPath: true,
+        async listDevices() { return { ok: true, phones: [{ name: "macos-1", state: "running" }] }; },
+        async screenshot() { shotV += 20; return mkPng(shotV % 250); },
+        async snapshot() { return { ok: true, phone: "macos-1", count: 1, elements: [{ ref: "@o1", role: "ocr_text", name: "Done", cx: 30, cy: 30 }], snapshot: '@o1 [ocr_text] "Done" (30,30)' }; },
+        async pointer(phone, opts) { return { ok: true, phone, ...opts }; },
+        close() {},
+      },
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        if (u.includes("127.0.0.1:17781/logs")) {
+          return new Response(JSON.stringify({ ok: true, crashes: macCrashCount, entries: [] }), { status: 200 });
+        }
+        if (u.includes("127.0.0.1:17781/windows")) {
+          return new Response(JSON.stringify({ ok: true, count: 1, windows: [{ owner: "Finder", pid: 1, name: "Main", layer: 0, x: 0, y: 0, w: 1280, h: 800, cx: 640, cy: 400 }] }), { status: 200 });
+        }
+        if (u.includes("127.0.0.1:17781/foreground")) {
+          return new Response(JSON.stringify({ ok: true, app: "Finder", bundle_id: "com.apple.finder", title: "Main" }), { status: 200 });
+        }
+        if (u.includes("127.0.0.1:17781/file/pull")) {
+          const b64 = Buffer.from("nonce-9942-ok", "utf8").toString("base64");
+          return new Response(JSON.stringify({ ok: true, remote_path: "/tmp/out.txt", bytes: 13, content_base64: b64 }), { status: 200 });
+        }
+        if (u.includes("127.0.0.1:17781/processes") || u.includes("127.0.0.1:17711/processes")) {
+          return new Response(JSON.stringify({ ok: true, top: [{ pid: 42, name: "Finder" }, { pid: 55, name: "xfce4-panel" }] }), { status: 200 });
+        }
+        if (u.includes("127.0.0.1:17711/foreground")) {
+          return new Response(JSON.stringify({ ok: true, title: "Terminal", wm_class: "Xfce4-terminal" }), { status: 200 });
+        }
+        if (u.includes("127.0.0.1:17711/snapshot")) {
+          return new Response(JSON.stringify({ ok: true, count: 1, elements: [{ ref: "@e1", role: "button", name: "Run", cx: 50, cy: 50 }], snapshot: '@e1 [button] "Run" (50,50)' }), { status: 200 });
+        }
+        if (u.includes("127.0.0.1:17711/logs")) {
+          return new Response(JSON.stringify({ ok: true, crashes: 0, entries: [] }), { status: 200 });
+        }
+        if (u.includes("127.0.0.1:17711/input")) {
+          return new Response(JSON.stringify({ ok: true, method: "xtest", body: init?.body ? JSON.parse(init.body) : {} }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+      execFileImpl: async () => ({ stdout: "", stderr: "" }),
+    });
+
+    const mockGrpc = { width: 540, height: 960, async getVmState() { return { state: "RUNNING" }; }, close() {} };
+    const gw = createSandboxGateway({ host: "127.0.0.1", port: 0, idlePauseMs: 0, grpc: mockGrpc, vmFleet: fleet });
+    await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${gw.server.address().port}`;
+    try {
+      // 3a. QMP-frozen checkpoint save freezes vCPUs (`stop`) and resumes (`cont`)
+      const cpSave = await fleet.execSlotAction("linux-11", { action: "checkpoint", subaction: "save", name: "safe_v1" });
+      assert.equal(cpSave.ok, true);
+      assert.equal(cpSave.qmp_frozen, true);
+      assert.ok(qmpCmds.includes("stop") && qmpCmds.includes("cont"));
+
+      // 3b. Cairn 5-OS Baseline -> Diff -> Decide verifier handles historical macOS crashes + file_checks + process_checks
+      const baseRes = await (await fetch(`${base}/vms/action`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slot: "macos-1", action: "baseline" }),
+      })).json();
+      assert.equal(baseRes.ok, true);
+      assert.equal(baseRes.crash_count, 3);
+
+      // Same 3 historical crashes => delta_crashes = 0 => PASS (score 100, cairn_verified: true)!
+      const verPass = await (await fetch(`${base}/vms/action`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          slot: "macos-1",
+          action: "verify",
+          expected_foreground: "Finder",
+          file_checks: [{ path: "/tmp/out.txt", contains: "nonce-9942-ok" }],
+          process_checks: [{ name: "Finder", running: true }],
+        }),
+      })).json();
+      assert.equal(verPass.verdict, "pass");
+      assert.equal(verPass.score, 100);
+      assert.equal(verPass.cairn_verified, true);
+      assert.equal(verPass.delta_crashes, 0);
+
+      // New crash occurs (3 -> 4) => delta_crashes = 1 => FAIL (score 0)!
+      macCrashCount = 4;
+      const verFail = await (await fetch(`${base}/vms/action`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slot: "macos-1", action: "verify", expected_foreground: "Finder" }),
+      })).json();
+      assert.equal(verFail.verdict, "fail");
+      assert.equal(verFail.score, 0);
+      assert.equal(verFail.delta_crashes, 1);
+      macCrashCount = 3;
+
+      // 3c. Mixed-OS 5-Platform RL VecEnv: /vms/env/reset (binary), /vms/env/batch (macOS + Linux), Cairn reward gate, and lease isolation
+      assert.equal((await fetch(`${base}/vms/claim`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot: "macos-1", by: "rl-worker" }) })).status, 200);
+      // Wrong owner denied 409 on /vms/env/reset
+      assert.equal((await fetch(`${base}/vms/env/reset`, { method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "intruder" }, body: JSON.stringify({ slot: "macos-1" }) })).status, 409);
+
+      // Binary RL reset on macOS returns zero-Base64 framed binary payload
+      const binReset = await fetch(`${base}/vms/env/reset`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept": "application/octet-stream", "X-Sandbox-Owner": "rl-worker" },
+        body: JSON.stringify({ slot: "macos-1", max_steps: 5, obs_mode: "hybrid" }),
+      });
+      assert.equal(binReset.status, 200);
+      const decoded = decodeBinaryRlPayload(Buffer.from(await binReset.arrayBuffer()));
+      assert.equal(decoded.ok, true);
+      assert.equal(decoded.platform, "macos");
+      assert.ok(Buffer.isBuffer(decoded.obs.frameBuffer) && decoded.obs.frameBuffer.length > 50);
+
+      // Mixed-OS parallel batch: reset linux-11 + step macos-1 simultaneously
+      const mixBatch = await (await fetch(`${base}/vms/env/batch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "rl-worker" },
+        body: JSON.stringify({
+          ops: [
+            { slot: "linux-11", op: "reset", obs_mode: "tree", max_steps: 5 },
+            { slot: "macos-1", op: "step", action: "click", x: 500, y: 500, coord_space: "norm1000" },
+          ],
+        }),
+      })).json();
+      assert.equal(mixBatch.ok, true);
+      assert.equal(mixBatch.count, 2);
+
+      // Unverified `done` on linux-11 fails closed (terminal_reward = 0); verified `done` on macos-1 passes (terminal_reward = 1)
+      const unverifiedDone = await (await fetch(`${base}/vms/env/step`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slot: "linux-11", action: "done" }),
+      })).json();
+      assert.equal(unverifiedDone.done, true);
+      assert.equal(unverifiedDone.outcome, "terminated_fail");
+      assert.equal(unverifiedDone.info.reward_breakdown.terminal_reward, 0);
+
+      // Post-done step returns 409 episode_done
+      assert.equal((await fetch(`${base}/vms/env/step`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot: "linux-11", action: "wait" }) })).status, 409);
+
+      const verifiedDone = await (await fetch(`${base}/vms/env/step`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "rl-worker" },
+        body: JSON.stringify({
+          slot: "macos-1",
+          action: "done",
+          verify: { expected_foreground: "Finder", file_checks: [{ path: "/tmp/out.txt", contains: "nonce-9942-ok" }] },
+        }),
+      })).json();
+      assert.equal(verifiedDone.done, true);
+      assert.equal(verifiedDone.outcome, "terminated_success");
+      assert.equal(verifiedDone.info.reward_breakdown.terminal_reward, 1);
+      assert.equal(verifiedDone.info.verify.cairn_verified, true);
+
+      // Releasing slot clears RL trajectory for tenant isolation
+      assert.equal((await fetch(`${base}/vms/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot: "macos-1", by: "rl-worker" }) })).status, 200);
+      const trajAfter = await (await fetch(`${base}/vms/env/trajectory?slot=macos-1`)).json();
+      assert.equal(trajAfter.count, 0);
+    } finally {
+      await gw.close();
+      qmpSrv.close();
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

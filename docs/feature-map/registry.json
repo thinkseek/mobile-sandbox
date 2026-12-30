@@ -325,10 +325,13 @@
         "scripts/vm/win-desktop-agent.ps1",
         "scripts/vm/win-firstboot.ps1",
         "scripts/vm/win-seal-golden.ps1",
+        "docs/fleet.example.json",
         "src/driver_desktop.mjs",
         "src/driver_x86sim.mjs",
         "src/vm_contract.mjs",
-        "src/vm_fleet.mjs"
+        "src/vm_fleet.mjs",
+        "src/vm_rl_env.mjs",
+        "src/vm_verifier.mjs"
       ],
       "relations": [
         {

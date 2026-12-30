@@ -91,8 +91,10 @@ Semantic & Coordinate Input (all 5 platforms):
 Files, Checkpoints, Verification, Recording & Exec:
   vm push <slot> <local_file> <remote_path>  (or --base64 <b64>; max 8 MiB)
   vm pull <slot> <remote_path> [local_file]  (writes local_file if provided)
-  vm checkpoint <slot> <list | save <name> | restore <name> | delete <name>>
+  vm checkpoint <slot> <list | save <name> | restore <name> [--no-wait] | delete <name>>
+  vm baseline <slot>                         (capture pre-task crash/frame baseline for incremental verify)
   vm verify <slot> [--foreground STR] [--ui STR]... [--forbid STR]... [--clipboard STR] [--before-hash HEX] [--allow-crash]
+  vm env <reset|step|observe|batch|trajectory|stats> [--slot SLOT] [--json '<payload>']
   vm record <slot> <start [--out FILE] [--fps N] [--max-secs S] | stop | status>
   vm exec <slot> [--] <command...>
   vm action <slot> --json '<payload>'
@@ -105,7 +107,7 @@ Target syntax for tap/click:
 
 const VM_BOOL_FLAGS = new Set([
   "json", "fresh", "settle", "som", "norm", "direct", "force", "double", "right",
-  "ocr", "compact", "full", "diff", "table", "allow-crash", "no-crash",
+  "ocr", "compact", "full", "diff", "table", "allow-crash", "no-crash", "no-wait",
   "replace", "no-replace", "help", "h",
 ]);
 const VM_MULTI_FLAGS = new Set(["ui", "forbid"]);
@@ -184,7 +186,7 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
     return { kind: "help" };
   }
   const sub = subRaw.toLowerCase();
-  const valueFlags = (sub === "action" || sub === "batch") ? new Set(["json"]) : new Set();
+  const valueFlags = (sub === "action" || sub === "batch" || sub === "env") ? new Set(["json"]) : new Set();
   const { flags, multi, positional, extra } = tokenizeVmArgs(rawArgs.slice(1), { valueFlags });
   if (flags.help) return { kind: "help" };
 
@@ -255,6 +257,15 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
     const ops = Array.isArray(parsed) ? parsed : parsed?.ops;
     if (!Array.isArray(ops) || !ops.length) throw new Error("vm batch requires a non-empty ops array");
     return { kind: "batch", ops, transport };
+  }
+  if (sub === "env") {
+    const envSub = String(positional[0] || "stats").toLowerCase();
+    if (!["reset", "step", "observe", "batch", "trajectory", "stats"].includes(envSub)) {
+      throw new Error(`invalid vm env subcommand: ${envSub}`);
+    }
+    const body = typeof flags.json === "string" ? JSON.parse(flags.json) : {};
+    const envSlot = String(flags.slot || positional[1] || body.slot || "").trim();
+    return { kind: "env", envSub, slot: envSlot, body: { ...body, ...(envSlot ? { slot: envSlot } : {}) }, transport };
   }
 
   // All remaining verbs map directly onto the unified `/vms/action` plane.
@@ -498,6 +509,9 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
   if (sub === "network") {
     return { kind: "action", slot, payload: { action: "network", ...(flags.lines !== undefined ? { lines: Number(flags.lines) } : {}) }, transport };
   }
+  if (sub === "baseline") {
+    return { kind: "action", slot, payload: { action: "baseline" }, transport };
+  }
   if (sub === "checkpoint") {
     const subaction = String(rest[0] || "list").toLowerCase();
     const name = String(flags.name || rest[1] || "").trim();
@@ -505,7 +519,12 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
     return {
       kind: "action",
       slot,
-      payload: { action: "checkpoint", subaction, ...(name ? { name } : {}) },
+      payload: {
+        action: "checkpoint",
+        subaction,
+        ...(name ? { name } : {}),
+        ...(flags["no-wait"] ? { wait_ready: false } : {}),
+      },
       transport,
     };
   }
@@ -658,6 +677,19 @@ export async function runVmCli(rawArgs, { cwd = process.cwd(), fetchImpl = fetch
       if (!gw.fallback) {
         stdout(JSON.stringify(gw.data, null, 2));
         return { ok: Boolean(gw.data?.ok), exitCode: gw.data?.ok ? 0 : 1, via: "gateway" };
+      }
+      fellBackFromGateway = true;
+    } else if (parsed.kind === "env") {
+      const isGet = parsed.envSub === "stats" || parsed.envSub === "trajectory";
+      const q = parsed.envSub === "trajectory" && parsed.slot ? `?slot=${encodeURIComponent(parsed.slot)}` : "";
+      const gw = await tryGatewayCall(parsed.transport, `/vms/env/${parsed.envSub}${q}`, {
+        method: isGet ? "GET" : "POST",
+        ...(isGet ? {} : { body: parsed.body }),
+        fetchImpl,
+      });
+      if (!gw.fallback) {
+        stdout(JSON.stringify(gw.data, null, 2));
+        return { ok: gw.status < 400 && gw.data?.ok !== false, exitCode: gw.status < 400 && gw.data?.ok !== false ? 0 : 1, via: "gateway" };
       }
       fellBackFromGateway = true;
     } else if (parsed.kind === "action") {
