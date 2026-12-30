@@ -9409,4 +9409,19 @@ test("Instantaneous CPU sampling avoids cumulative ps BUSY ghosts & guest agents
   assert.match(macAgent, /VM_AGENT_TOKEN_FILE/);
   assert.match(macAgent, /auth\s*=>/);
   assert.match(macAgent, /ps -axo pid=,pcpu=,rss=,comm= -m \| head -n 250/);
+
+  // Real x86Sim v0.23.0 iOS AX snapshot uses bare leading quoted labels before optional id=
+  const { parseIosAxSnapshot } = await import("../src/driver_x86sim.mjs");
+  const parsed = parseIosAxSnapshot([
+    "device ios-1 · 402x874 pt · front com.apple.Preferences",
+    "app com.apple.Preferences:",
+    "@e73 heading \"General\" (76,145)",
+    "@e75 button \"About\" id=com.apple.settings.general.about (201,325)",
+    "@e83 button \"Settings\" id=BackButton (38,84)",
+  ].join("\n"));
+  assert.equal(parsed.elements.length, 3);
+  assert.equal(parsed.elements[0].name, "General");
+  assert.equal(parsed.elements[1].name, "About");
+  assert.equal(parsed.elements[1].id, "com.apple.settings.general.about");
+  assert.equal(parsed.elements[2].name, "Settings");
 });

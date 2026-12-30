@@ -70,12 +70,14 @@ export function parseIosAxSnapshot(text) {
       const m = new RegExp(`\\b${k}="([^"]*)"`).exec(rest);
       return m ? m[1] : "";
     };
+    const bareQuotedM = /^"((?:[^"\\]|\\.)*)"/.exec(rest);
+    const bareLabel = bareQuotedM ? bareQuotedM[1].replace(/\\"/g, "\"") : "";
     const label = pickQuoted("label");
     const title = pickQuoted("title");
     const value = pickQuoted("value");
     const idM = /\bid=([^\s\[]+)/.exec(rest);
     const id = idM ? idM[1] : "";
-    const name = label || title || value || id;
+    const name = label || bareLabel || title || value || id;
     elements.push({
       ref,
       role,
