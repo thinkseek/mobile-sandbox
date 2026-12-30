@@ -1,21 +1,23 @@
 # `@thinkseek/mobile-sandbox`
 
-面向 AI Agent、端到端自动化测试与 RL 训练的 **5 平台（Android / iOS / macOS / Windows / Linux）零 npm 依赖常驻 VM 与模拟器沙箱基础设施**（Node.js `>= 22.18`）。提供统一 **28 项控制/观测/文件传输/验证/录屏动作**、语义 CLI（`mobile-sandbox vm ...`）、**20 工具 stdio MCP Server**、热池预热网关（`127.0.0.1:8796`，5 平台并行截屏 `p50 122.9 ms`）、原子租约 + `BUSY(N% CPU)` 防误抢，以及 **Cairn Z3 形式化验证内核**（`75,744` 条证明用例）。
+面向 AI Agent、端到端自动化测试与 RL 训练的 **5 平台（Android / iOS / macOS / Windows / Linux）零 npm 依赖常驻 VM 与模拟器执行验证底座**（Node.js `>= 22.18`）。提供统一能力矩阵与 **norm1000 / Set-of-Marks / 单 RTT 动作观测信封**、语义 CLI（`mobile-sandbox init|doctor|vm ...`）、**`core` 3 工具默认 MCP Server**（支持 `android` / `full` Profile）、热池预热网关 + **实时 Web 控制台（`GET /ui`）**、多用户 API Token 强租约隔离、**Cairn Z3 5 平台副作用验证器**（`75,744` 条证明用例）、QMP 冻结原子快照与 **5 平台混合并行二进制 RL `VecEnv`**。
+
+> **快速开始**：团队远程接入已有池子或外部自部署，请直接阅读 [docs/quickstart.md](docs/quickstart.md)。
 
 ```mermaid
 flowchart LR
-  Agent["AI Agent / CLI / RL Trainer"] -->|"stdio JSON-RPC 2.0 (20 tools)"| MCP["src/mcp_server.mjs"]
+  Agent["AI Agent / CLI / RL Trainer / Browser /ui"] -->|"stdio MCP (core 3 tools)"| MCP["src/mcp_server.mjs"]
   Agent -->|"mobile-sandbox vm ... (warm-gateway first)"| CLI["src/cli.mjs"]
-  CLI --> GW["src/gateway.mjs (127.0.0.1:8796 · auto-prewarm)"]
+  CLI --> GW["src/gateway.mjs (:8796 · Multi-User Auth · /ui Console)"]
   MCP --> GW
   Spec["spec/sandbox_kernel.ca"] -->|"cairnc Z3 2^32 + 75,744 cases"| Kernel["src/generated/cairn_verified.ts"]
-  Kernel -->|"VM FSM · Action Guard · Verifier · Loop · RL Step"| GW
-  GW --> Fleet["src/vm_fleet.mjs (28 actions · Leases · BUSY Guard)"]
-  Fleet -->|"HTTP/2 gRPC + MsUiDaemon (20ms)"| And["Android 16.1 / 15 KVM (a1..a4, u1..u2)"]
-  Fleet -->|"x86Sim Hub MCP (:7380) · 39–61ms frame"| iOS["iOS 27.2 (vm-13 · ios-1..4)"]
-  Fleet -->|"x86Sim Hub (:7381) + Direct Agent (:17781/82) + Local OCR"| Mac["macOS 27.3.1 M1 (vm-14 · macos-1..2)"]
-  Fleet -->|"VNC RFB + Session-1 HTTP Agent (:17721/22)"| Win["Windows 11 24H2 KVM (win11-21..22)"]
-  Fleet -->|"VNC RFB + HTTP/AT-SPI2/libXtst Agent (:17711)"| Lin["Linux x86_64 KVM (linux-11) + ARM64 (n199)"]
+  Kernel -->|"VM FSM · Action Guard · 5-OS Verifier · RL Step"| GW
+  GW --> Fleet["src/vm_fleet.mjs (Leases · SoM · Action Envelope · QMP Checkpoints)"]
+  Fleet -->|"HTTP/2 gRPC + MsUiDaemon (20ms)"| And["Android 16.1 / 15 KVM"]
+  Fleet -->|"x86Sim Hub MCP (:7380) · 39–61ms frame"| iOS["iOS 27.2 (optional x86Sim / native simctl)"]
+  Fleet -->|"x86Sim Hub (:7381) + Direct Agent + Local OCR"| Mac["macOS 27.3.1 M1 (optional x86Sim)"]
+  Fleet -->|"VNC RFB + Session-1 HTTP Agent (X-Agent-Token)"| Win["Windows 11 24H2 KVM"]
+  Fleet -->|"VNC RFB + HTTP/AT-SPI2/libXtst Agent (X-Agent-Token)"| Lin["Linux x86_64 KVM + ARM64"]
 ```
 
 ---

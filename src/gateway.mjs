@@ -43,6 +43,7 @@ import { dumpAndroidHierarchy, frameDigest, parseUiHierarchy } from "./hybrid_pe
 import { UiHierarchyDaemon, fastHierarchyEnabled, resolveHierarchyDumper } from "./fast_hierarchy.mjs";
 import { PersistentAdbShell } from "./adb_shell.mjs";
 import { RlEnvironmentManager, decodeBinaryRlPayload, encodeBinaryRlPayload } from "./rl_env.mjs";
+import { renderUiConsoleHtml } from "./ui_console.mjs";
 export { decodeBinaryRlPayload, encodeBinaryRlPayload };
 import { MultiOsRlEnvManager } from "./vm_rl_env.mjs";
 import { launchAndroidPackage, runVerifiedLoop, runVisionTask, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
@@ -300,13 +301,82 @@ function sendRlResponse(req, reqBody, res, status, payload) {
   return wantsBinaryRlResponse(req, reqBody) ? sendBinaryRl(res, status, payload) : sendJson(res, status, payload);
 }
 
-export function isLoopbackHost(hostHeader) {
+export function normalizeHostHeader(hostHeader) {
   const raw = String(hostHeader || "").trim().toLowerCase();
-  if (!raw) return false;
-  const host = raw.startsWith("[")
+  if (!raw) return "";
+  return raw.startsWith("[")
     ? raw.slice(1, raw.indexOf("]") > 0 ? raw.indexOf("]") : undefined)
     : raw.split(":")[0];
+}
+
+export function isLoopbackHost(hostHeader) {
+  const host = normalizeHostHeader(hostHeader);
   return host === "127.0.0.1" || host === "localhost" || host === "::1";
+}
+
+export function parseAllowedHosts(input = process.env.MOBILE_SANDBOX_ALLOWED_HOSTS || "") {
+  const list = Array.isArray(input) ? input : String(input || "").split(",");
+  const set = new Set();
+  for (const item of list) {
+    const h = normalizeHostHeader(item);
+    if (h) set.add(h);
+  }
+  return set;
+}
+
+export function isAllowedHost(hostHeader, allowedHosts = null, { hasAuth = false } = {}) {
+  if (isLoopbackHost(hostHeader)) return true;
+  if (!hasAuth || !allowedHosts || allowedHosts.size === 0) return false;
+  const host = normalizeHostHeader(hostHeader);
+  if (!host) return false;
+  return allowedHosts.has("*") || allowedHosts.has(host);
+}
+
+export function parseUserTokens(input = null, filePath = process.env.MOBILE_SANDBOX_USERS_FILE || "") {
+  const map = new Map();
+  let src = input;
+  if (src === null || src === undefined) {
+    const envJson = String(process.env.MOBILE_SANDBOX_USERS_JSON || "").trim();
+    if (envJson) {
+      try { src = JSON.parse(envJson); } catch { src = null; }
+    } else if (filePath && fs.existsSync(filePath)) {
+      try { src = JSON.parse(fs.readFileSync(filePath, "utf8")); } catch { src = null; }
+    }
+  } else if (typeof src === "string" && src.trim()) {
+    try { src = JSON.parse(src); } catch { src = null; }
+  }
+  if (src && typeof src === "object" && !Array.isArray(src)) {
+    for (const [rawUser, rawTok] of Object.entries(src)) {
+      const u = String(rawUser || "").trim();
+      const t = String(rawTok || "").trim();
+      if (u && t) map.set(u, t);
+    }
+  }
+  return map;
+}
+
+export function resolveRequestAuth(req, { token = "", userTokens = null } = {}) {
+  const hasAdmin = Boolean(token);
+  const hasUsers = Boolean(userTokens && userTokens.size > 0);
+  if (!hasAdmin && !hasUsers) return { ok: true, auth_enabled: false, role: "open", user: "" };
+  const presented = String(
+    req.headers["x-sandbox-token"]
+      || req.headers["x-pa-gateway-token"]
+      || String(req.headers.authorization || "").replace(/^Bearer\s+/i, "")
+      || "",
+  ).trim();
+  if (!presented) return { ok: false, auth_enabled: true, role: "none", user: "" };
+  if (hasAdmin && safeEqualToken(presented, token)) {
+    return { ok: true, auth_enabled: true, role: "admin", user: "" };
+  }
+  let matchedUser = "";
+  if (hasUsers) {
+    for (const [u, t] of userTokens.entries()) {
+      if (safeEqualToken(presented, t)) matchedUser = u;
+    }
+  }
+  if (matchedUser) return { ok: true, auth_enabled: true, role: "user", user: matchedUser };
+  return { ok: false, auth_enabled: true, role: "none", user: "" };
 }
 
 export function readJsonBody(req) {
@@ -440,6 +510,7 @@ function parseFleetFromEnv({ adbSerial, grpc }) {
 }
 
 function getRequestOwner(req, body = null, urlObj = null) {
+  if (req?._authUser) return req._authUser;
   return String(
     body?.owner
       || body?.by
@@ -466,6 +537,8 @@ export function createSandboxGateway({
   exclusiveLeaseMs = 10 * 60_000,
   verifySnapshotAdb = null,
   token = process.env.MOBILE_SANDBOX_TOKEN || "",
+  userTokens = null,
+  allowedHosts = process.env.MOBILE_SANDBOX_ALLOWED_HOSTS || "",
   execAdb = runAdb,
   dumpHierarchy = dumpAndroidHierarchy,
   uiDaemonFactory = null,
@@ -480,6 +553,10 @@ export function createSandboxGateway({
   vmFleetFrameCacheMs = 500,
   vmFleetBackgroundRefreshMs = 0,
 } = {}) {
+  const allowedHostSet = parseAllowedHosts(allowedHosts);
+  const userTokenMap = userTokens instanceof Map ? userTokens : parseUserTokens(userTokens);
+  const hasAuthConfigured = Boolean(token) || userTokenMap.size > 0;
+  const uiConsoleHtml = renderUiConsoleHtml();
   const ownsFleetMgr = !vmFleet;
   const fleetMgr = vmFleet || createVmFleetManager({
     statusCacheTtlMs: vmFleetCacheTtlMs,
@@ -954,11 +1031,11 @@ export function createSandboxGateway({
       const method = (req.method || "GET").toUpperCase();
       const pathname = urlObj.pathname;
 
-      if (!isLoopbackHost(req.headers.host)) return sendJson(res, 403, { ok: false, error: "forbidden_host" });
+      if (!isAllowedHost(req.headers.host, allowedHostSet, { hasAuth: hasAuthConfigured })) return sendJson(res, 403, { ok: false, error: "forbidden_host" });
       if (String(req.headers["sec-fetch-site"] || "").toLowerCase() === "cross-site") return sendJson(res, 403, { ok: false, error: "cross_site_forbidden" });
       if (req.headers.origin) {
         try {
-          if (!isLoopbackHost(new URL(String(req.headers.origin)).host)) return sendJson(res, 403, { ok: false, error: "forbidden_origin" });
+          if (!isAllowedHost(new URL(String(req.headers.origin)).host, allowedHostSet, { hasAuth: hasAuthConfigured })) return sendJson(res, 403, { ok: false, error: "forbidden_origin" });
         } catch { return sendJson(res, 403, { ok: false, error: "forbidden_origin" }); }
       }
       if (method === "POST" || method === "PUT" || method === "PATCH") {
@@ -967,9 +1044,27 @@ export function createSandboxGateway({
           return sendJson(res, 415, { ok: false, error: "unsupported_media_type" });
         }
       }
-      if (token && pathname !== "/health") {
-        const presented = req.headers["x-sandbox-token"] || req.headers["x-pa-gateway-token"] || String(req.headers.authorization || "").replace(/^Bearer\s+/i, "");
-        if (!safeEqualToken(presented, token)) return sendJson(res, 401, { ok: false, error: "unauthorized" });
+      if (method === "GET" && (pathname === "/ui" || pathname === "/ui/")) {
+        const body = Buffer.from(uiConsoleHtml, "utf8");
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Length": body.length,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "X-Frame-Options": "DENY",
+          "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; frame-ancestors 'none'",
+        });
+        return res.end(body);
+      }
+      const auth = resolveRequestAuth(req, { token, userTokens: userTokenMap });
+      if (hasAuthConfigured && pathname !== "/health") {
+        if (!auth.ok) return sendJson(res, 401, { ok: false, error: "unauthorized" });
+      }
+      if (auth.user) req._authUser = auth.user;
+      req._authRole = auth.role;
+
+      if (method === "GET" && pathname === "/auth/whoami") {
+        return sendJson(res, 200, { ok: true, auth_enabled: auth.auth_enabled, role: auth.role, user: auth.user || null });
       }
 
       if (method === "GET" && pathname === "/fleet") {
@@ -1077,8 +1172,9 @@ export function createSandboxGateway({
       }
       if (method === "POST" && pathname === "/vms/claim") {
         const b = await readJsonBody(req);
+        if (req._authRole === "user" && b.force) return sendJson(res, 403, { ok: false, error: "force_requires_admin" });
         const slotName = String(b.slot || "").trim();
-        const owner = String(b.by || getRequestOwner(req, b, urlObj) || "").trim();
+        const owner = req._authUser || String(b.by || getRequestOwner(req, b, urlObj) || "").trim();
         const androidLinked = linkedAndroidSlot(slotName);
         if (androidLinked && !b.force) {
           const andDenied = checkLeaseAccess(androidLinked, owner);
@@ -1094,7 +1190,8 @@ export function createSandboxGateway({
       }
       if (method === "POST" && pathname === "/vms/release") {
         const b = await readJsonBody(req);
-        const owner = String(b.by || getRequestOwner(req, b, urlObj) || "").trim();
+        if (req._authRole === "user" && b.force) return sendJson(res, 403, { ok: false, error: "force_requires_admin" });
+        const owner = req._authUser || String(b.by || getRequestOwner(req, b, urlObj) || "").trim();
         const r = fleetMgr.releaseSlot(b.slot, { by: owner, force: Boolean(b.force) });
         if (r.ok) vmRlEnv.clearSlot(b.slot);
         return sendJson(res, r.status || (r.ok ? 200 : 409), r);

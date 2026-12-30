@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 // Unified CLI for @thinkseek/mobile-sandbox (5 platforms: Android, iOS, macOS, Windows, Linux).
-// Commands: doctor | vm | ios | macos | serve | mcp | hierarchy | sms | persona | snapshot | agent | vault | env | calibrate | honeypots
+// Commands: init | doctor | vm | ios | macos | serve | mcp | hierarchy | sms | persona | snapshot | agent | vault | env | calibrate | honeypots
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { EmulatorGrpcClient } from "./grpc_client.mjs";
 import {
@@ -26,21 +29,23 @@ import {
 } from "./driver_android.mjs";
 import { probeIosHost } from "./driver_ios.mjs";
 import { probeDesktopHost } from "./driver_desktop.mjs";
-import { VM_PLATFORMS, createVmFleetManager, formatFleetTable } from "./vm_fleet.mjs";
+import { VM_PLATFORMS, createVmFleetManager, defaultVmToolsDir, formatFleetTable } from "./vm_fleet.mjs";
 import { dumpAndroidHierarchy, formatElementTable, parseUiHierarchy } from "./hybrid_perception.mjs";
 import { AccountVault } from "./vault.mjs";
 import { runKernelInvariantChecks } from "./verifier.mjs";
 
+const execFileAsync = promisify(execFile);
 const NUM_RE = /^-?\d+(?:\.\d+)?$/;
 
 export const ROOT_HELP = `Usage: mobile-sandbox <command> [options]
 
 Top-level commands:
+  init [--dir D --out F]  Auto-detect local KVM/ADB/QEMU/macOS hosts and generate a clean fleet.json
   doctor                  Probe all 5 platforms (KVM, QEMU/OVMF/swtpm, ADB, x86Sim Hubs, desktop goldens)
   vm <subcommand> ...     Unified 5-platform VM & simulator CLI (Android / iOS / macOS / Win11 / Linux)
                           Routes via warm gateway (:8796) when online; pass --direct to bypass gateway.
-  serve [--host H --port P] Start multi-platform HTTP gateway (default 127.0.0.1:8796, auto-prewarms pools)
-  mcp                     Start 20-tool stdio JSON-RPC 2.0 MCP server
+  serve [--host H --port P] Start multi-platform HTTP gateway + live /ui Web Console (default 127.0.0.1:8796)
+  mcp                     Start stdio JSON-RPC 2.0 MCP server (default core 3 tools; MOBILE_SANDBOX_MCP_PROFILE=android|full)
   ios / macos <subcmd>    Direct x86Sim device/pool commands
   env <subcmd>            RL Gym/VecEnv HTTP client (reset | step | observe | batch | trajectory | stats)
   agent --goal <GOAL>     Hybrid vision + UI-tree Android agent (supports --verify-* closed loop)
@@ -796,8 +801,95 @@ async function main() {
     console.log(ROOT_HELP);
     return;
   }
+  if (cmd === "init") {
+    const dir = path.resolve(String(flag("--dir", defaultVmToolsDir())));
+    const outPath = path.resolve(String(flag("--out", path.join(dir, "fleet.json"))));
+    const force = argv.includes("--force");
+    const [android, desktop] = await Promise.all([probeAndroidHost(), probeDesktopHost()]);
+    const subdirs = ["keys", "state", "files", "artifacts", "images", "instances", "android-avd"];
+    for (const s of subdirs) fs.mkdirSync(path.join(dir, s), { recursive: true });
+    const androidPoolSlots = [];
+    try {
+      for (const name of fs.readdirSync(path.join(dir, "android-avd"))) {
+        const m = /^pool_android16_(\d+)\.avd$/.exec(name);
+        if (m) androidPoolSlots.push(Number(m[1]));
+      }
+    } catch {}
+    androidPoolSlots.sort((a, b) => a - b);
+    const win11VmIds = [];
+    const linuxVms = [];
+    try {
+      for (const name of fs.readdirSync(path.join(dir, "instances"))) {
+        const m = /^vm-(\d+)$/.exec(name);
+        if (!m) continue;
+        const vmid = Number(m[1]);
+        const metaPath = path.join(dir, "instances", name, "meta.env");
+        const meta = fs.existsSync(metaPath) ? fs.readFileSync(metaPath, "utf8") : "";
+        if (/VM_OS=win/i.test(meta) || vmid >= 20) win11VmIds.push(vmid);
+        else linuxVms.push({ vmid, slot: `linux-${vmid}`, os: "Linux KVM", role: "" });
+      }
+    } catch {}
+    win11VmIds.sort((a, b) => a - b);
+    linuxVms.sort((a, b) => a.vmid - b.vmid);
+    const detectedAdb = [];
+    if (android?.adb_bin) {
+      try {
+        const { stdout } = await execFileAsync(android.adb_bin, ["devices"], { timeout: 3000 });
+        for (const line of String(stdout || "").split("\n").slice(1)) {
+          const parts = line.trim().split(/\s+/);
+          if (parts[1] === "device") detectedAdb.push(parts[0]);
+        }
+      } catch {}
+    }
+    const user = (() => { try { return os.userInfo().username || "user"; } catch { return "user"; } })();
+    const fleetCfg = {
+      hostName: os.hostname() || "localhost",
+      vmToolsDir: dir,
+      sshUser: user,
+      winSshUser: "Administrator",
+      mobileSandboxUrl: process.env.MOBILE_SANDBOX_URL || "http://127.0.0.1:8796",
+      androidProd: [],
+      androidPoolSlots,
+      win11VmIds,
+      linuxVms,
+      iosHost: { hubUrl: process.env.MOBILE_SANDBOX_IOS_HUB_URL || "", slots: [] },
+      macosHost: { hubUrl: process.env.MOBILE_SANDBOX_MACOS_HUB_URL || "", slots: [] },
+      arm64Remote: [],
+    };
+    let wrote = false;
+    if (!fs.existsSync(outPath) || force) {
+      fs.writeFileSync(outPath, `${JSON.stringify(fleetCfg, null, 2)}\n`, { mode: 0o644 });
+      wrote = true;
+    }
+    console.log(JSON.stringify({
+      ok: true,
+      wrote,
+      fleet_config: outPath,
+      vm_tools_dir: dir,
+      host: {
+        hostname: fleetCfg.hostName,
+        platform: process.platform,
+        kvm_ready: Boolean(desktop?.kvm?.accessible || android?.kvm),
+        adb_bin: android?.adb_bin || null,
+        adb_devices: detectedAdb,
+        qemu_available: Boolean(desktop?.qemu?.available),
+      },
+      discovered: {
+        android_pool_slots: androidPoolSlots,
+        win11_vm_ids: win11VmIds,
+        linux_vms: linuxVms.map((v) => v.slot),
+      },
+      next_steps: [
+        `export MOBILE_SANDBOX_FLEET_CONFIG=${outPath}`,
+        "mobile-sandbox doctor",
+        "mobile-sandbox serve --host 127.0.0.1 --port 8796  # Live Web Console at http://127.0.0.1:8796/ui",
+      ],
+    }, null, 2));
+    return;
+  }
   if (cmd === "doctor") {
     const gwUrl = String(flag("--gateway", flag("--url", process.env.MOBILE_SANDBOX_URL || "http://127.0.0.1:8796"))).replace(/\/+$/, "");
+    const gwToken = String(flag("--token", process.env.MOBILE_SANDBOX_TOKEN || "")).trim();
     const fleet = createVmFleetManager();
     try {
       const [android, ios, macos, desktop, gwHealth] = await Promise.all([
@@ -805,7 +897,10 @@ async function main() {
         probeIosHost(),
         fleet.macosDriver.probeHub(),
         probeDesktopHost(),
-        fetch(`${gwUrl}/vms`, { signal: AbortSignal.timeout(3000) })
+        fetch(`${gwUrl}/vms`, {
+          headers: gwToken ? { Authorization: `Bearer ${gwToken}` } : {},
+          signal: AbortSignal.timeout(3000),
+        })
           .then(async (r) => ({ reachable: r.ok, status: r.status, total_slots: r.ok ? Number((await r.json())?.total || 0) : 0 }))
           .catch((e) => ({ reachable: false, error: String(e?.message || e) })),
       ]);

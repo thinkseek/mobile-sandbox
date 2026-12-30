@@ -4,6 +4,34 @@
   "description": "Multi-platform AI agent sandbox (Android, iOS, macOS, Windows, Linux) with HTTP/2 gRPC capture, CoW snapshots, QMP/x86Sim drivers, Cairn Z3 kernel, and stdio MCP server.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/thinkseek/mobile-sandbox.git"
+  },
+  "keywords": [
+    "ai-agent",
+    "sandbox",
+    "mcp",
+    "android",
+    "ios",
+    "macos",
+    "windows",
+    "linux",
+    "qemu",
+    "kvm",
+    "rl",
+    "computer-use"
+  ],
+  "files": [
+    "src/",
+    "scripts/",
+    "android/ms-ui-daemon.jar",
+    "cairn/",
+    "docs/",
+    "README.md",
+    "BENCHMARK.md",
+    "LICENSE"
+  ],
   "engines": {
     "node": ">=22.18.0"
   },
@@ -30,6 +58,7 @@
     "./vault": "./src/vault.mjs",
     "./verifier": "./src/verifier.mjs",
     "./gateway": "./src/gateway.mjs",
+    "./ui": "./src/ui_console.mjs",
     "./rl": "./src/rl_env.mjs",
     "./mcp": "./src/mcp_server.mjs"
   },
