@@ -364,7 +364,7 @@ cmd_start() {
     info "starting $name (id=$(vm_id "$name"), ssh 127.0.0.1:$port, serial $dir/serial.log)"
     "$QEMU" \
         -name "$name" \
-        -M virt \
+        -M virt,gic-version=3 \
         -cpu max \
         -accel tcg,thread=multi,tb-size="$TCG_TB_SIZE" \
         -smp "$VM_CPUS" \
@@ -430,7 +430,7 @@ cmd_run() {
     info "running $name (foreground, id=$(vm_id "$name"), ssh 127.0.0.1:$port, serial $dir/serial.log)"
     "$QEMU" \
         -name "$name" \
-        -M virt \
+        -M virt,gic-version=3 \
         -cpu max \
         -accel tcg,thread=multi,tb-size="$TCG_TB_SIZE" \
         -smp "$VM_CPUS" \
