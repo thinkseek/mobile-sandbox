@@ -211,8 +211,9 @@ export function parseEstablishedCounts(ssOutput, { ignorePids = [process.pid] } 
   return counts;
 }
 
-export function sumProcTreeStats(psOutput, rootPid) {
-  if (!rootPid || rootPid <= 0) return { cpu_pct: 0, ram_mib: 0 };
+export function collectTreePids(psOutput, rootPid) {
+  const pids = new Set();
+  if (!rootPid || rootPid <= 0) return { pids, rows: [] };
   const rows = [];
   for (const line of String(psOutput || "").split("\n")) {
     const parts = line.trim().split(/\s+/);
@@ -222,7 +223,7 @@ export function sumProcTreeStats(psOutput, rootPid) {
       rows.push({ pid, ppid, cpu, rss });
     }
   }
-  const pids = new Set([rootPid]);
+  pids.add(rootPid);
   let changed = true;
   while (changed) {
     changed = false;
@@ -233,6 +234,51 @@ export function sumProcTreeStats(psOutput, rootPid) {
       }
     }
   }
+  return { pids, rows };
+}
+
+export function readProcJiffies(pid) {
+  if (!pid || pid <= 0 || process.platform !== "linux") return null;
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closeIdx = raw.lastIndexOf(")");
+    if (closeIdx < 0) return null;
+    const fields = raw.slice(closeIdx + 2).trim().split(/\s+/);
+    // After ') ', index 11 = utime, index 12 = stime (in USER_HZ clock ticks, typically 100/sec)
+    const utime = Number(fields[11]);
+    const stime = Number(fields[12]);
+    if (!Number.isFinite(utime) || !Number.isFinite(stime)) return null;
+    return utime + stime;
+  } catch {
+    return null;
+  }
+}
+
+export function sampleInstantCpuPct(key, pids, prevSamples, nowMs = Date.now(), { readTicks = readProcJiffies, clockTicksPerSec = 100 } = {}) {
+  if (!pids || pids.size === 0 || !prevSamples) return null;
+  let totalTicks = 0;
+  let foundAny = false;
+  for (const pid of pids) {
+    const t = readTicks(pid);
+    if (t !== null && Number.isFinite(t)) {
+      totalTicks += t;
+      foundAny = true;
+    }
+  }
+  if (!foundAny) return null;
+  const prev = prevSamples.get(key);
+  prevSamples.set(key, { ticks: totalTicks, tsMs: nowMs });
+  if (!prev) return null;
+  const deltaMs = nowMs - prev.tsMs;
+  const deltaTicks = totalTicks - prev.ticks;
+  if (deltaMs < 40 || deltaTicks < 0) return null;
+  const pct = ((deltaTicks / clockTicksPerSec) / (deltaMs / 1000)) * 100;
+  return Math.round(Math.max(0, pct) * 10) / 10;
+}
+
+export function sumProcTreeStats(psOutput, rootPid) {
+  if (!rootPid || rootPid <= 0) return { cpu_pct: 0, ram_mib: 0 };
+  const { pids, rows } = collectTreePids(psOutput, rootPid);
   let cpu = 0, rssKb = 0;
   for (const r of rows) {
     if (pids.has(r.pid)) {
@@ -484,6 +530,7 @@ export function createVmFleetManager(opts = {}) {
   const lastViewportBySlot = new Map();
   const slotBaselines = new Map();
   const checkpointLocks = new Set();
+  const procCpuSamples = new Map();
   const isDirectPortCooling = (map, slot) => {
     const st = map.get(slot);
     return Boolean(st && st.ok === false && Date.now() < st.retryAfter);
@@ -650,6 +697,50 @@ export function createVmFleetManager(opts = {}) {
     const unitOf = (u) => unitMap.get(u) || { state: "unknown", pid: null };
     const estab = parseEstablishedCounts(ssRes.stdout);
     const psOut = psRes.stdout;
+    const useProcInstantCpu = !opts.execFileImpl && process.platform === "linux";
+    const localPidEntries = [];
+    if (useProcInstantCpu) {
+      const addEntry = (key, pid) => {
+        if (!pid || pid <= 0) return;
+        const { pids } = collectTreePids(psOut, pid);
+        const psSt = sumProcTreeStats(psOut, pid);
+        localPidEntries.push({ key, pid, pids, psCpu: psSt.cpu_pct });
+      };
+      for (const p of cfg.androidProd) addEntry(p.slot, unitOf(p.unit).pid);
+      for (const idx of cfg.androidPoolSlots) addEntry(`android-a${idx}`, unitOf(`vm-android@${idx}.service`).pid);
+      for (const vmid of cfg.win11VmIds) {
+        const inst = path.join(cfg.vmToolsDir, `instances/vm-${vmid}`);
+        if (fs.existsSync(inst)) addEntry(`win11-${vmid}`, qemuUnitOrPid(unitOf(`vm-pool@${vmid}.service`), inst).pid);
+      }
+      for (const lv of cfg.linuxVms) {
+        const inst = path.join(cfg.vmToolsDir, `instances/vm-${lv.vmid}`);
+        if (fs.existsSync(inst)) addEntry(lv.slot, qemuUnitOrPid(unitOf(`vm-pool@${lv.vmid}.service`), inst).pid);
+      }
+    }
+    const instantCpuBySlot = new Map();
+    if (useProcInstantCpu && localPidEntries.length > 0) {
+      const needColdDelta = localPidEntries.some((e) => !procCpuSamples.has(e.key) && e.psCpu >= 100);
+      const t0 = Date.now();
+      for (const e of localPidEntries) {
+        const pct = sampleInstantCpuPct(e.key, e.pids, procCpuSamples, t0);
+        if (pct !== null) instantCpuBySlot.set(e.key, pct);
+      }
+      if (needColdDelta) {
+        await new Promise((r) => setTimeout(r, 120));
+        const t1 = Date.now();
+        for (const e of localPidEntries) {
+          if (!instantCpuBySlot.has(e.key)) {
+            const pct = sampleInstantCpuPct(e.key, e.pids, procCpuSamples, t1);
+            if (pct !== null) instantCpuBySlot.set(e.key, pct);
+          }
+        }
+      }
+    }
+    const procTreeStatsFor = (slotName, pid) => {
+      const st = sumProcTreeStats(psOut, pid);
+      if (instantCpuBySlot.has(slotName)) return { ...st, cpu_pct: instantCpuBySlot.get(slotName) };
+      return st;
+    };
     const leases = loadLeases(cfg.leasesFile);
     const adbOnline = new Set(
       adbRes.stdout.split("\n").slice(1).map((l) => l.trim().split(/\s+/)).filter((p) => p[1] === "device").map((p) => p[0]),
@@ -675,7 +766,7 @@ export function createVmFleetManager(opts = {}) {
     const hostLabel = cfg.hostName || os.hostname();
     for (const p of cfg.androidProd) {
       const u = unitOf(p.unit);
-      const st = sumProcTreeStats(psOut, u.pid);
+      const st = procTreeStatsFor(p.slot, u.pid);
       const vmState = msSlots.get(p.id)?.vm_state || (adbOnline.has(`emulator-${p.adbPort}`) ? "ONLINE" : "");
       pushSlot({
         slot: p.slot, host: hostLabel, platform: "android", os: p.os, unit: p.unit, state: u.state,
@@ -689,7 +780,7 @@ export function createVmFleetManager(opts = {}) {
       const u = unitOf(unit);
       const avdDir = path.join(cfg.vmToolsDir, `android-avd/pool_android16_${idx}.avd`);
       if (u.state === "inactive" && !fs.existsSync(avdDir)) continue;
-      const st = sumProcTreeStats(psOut, u.pid);
+      const st = procTreeStatsFor(`android-a${idx}`, u.pid);
       const extra = adbOnline.has(`emulator-${adbP}`) ? "" : (u.state === "active" ? "BOOTING" : "");
       pushSlot({
         slot: `android-a${idx}`, host: hostLabel, platform: "android", os: "Android 16.1 (36.1)", unit, state: u.state,
@@ -728,7 +819,7 @@ export function createVmFleetManager(opts = {}) {
       if (!fs.existsSync(inst)) continue;
       const unit = `vm-pool@${vmid}.service`;
       const u = qemuUnitOrPid(unitOf(unit), inst);
-      const st = sumProcTreeStats(psOut, u.pid);
+      const st = procTreeStatsFor(`win11-${vmid}`, u.pid);
       const sshP = 22200 + vmid, rdpP = 33900 + vmid, vncP = 5900 + vmid;
       pushSlot({
         slot: `win11-${vmid}`, host: hostLabel, platform: "windows", os: "Win11 24H2 LTSC", unit, state: u.state,
@@ -741,7 +832,7 @@ export function createVmFleetManager(opts = {}) {
       if (!fs.existsSync(inst)) continue;
       const unit = `vm-pool@${lv.vmid}.service`;
       const u = qemuUnitOrPid(unitOf(unit), inst);
-      const st = sumProcTreeStats(psOut, u.pid);
+      const st = procTreeStatsFor(lv.slot, u.pid);
       const sshP = 22200 + lv.vmid, rdpP = 33900 + lv.vmid, vncP = 5900 + lv.vmid;
       pushSlot({
         slot: lv.slot, host: hostLabel, platform: "linux", os: lv.os, unit, state: u.state,

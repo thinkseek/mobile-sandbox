@@ -9378,3 +9378,35 @@ test("Stage 3+4 moat unification: declarative fleet.json, Cairn 5-OS Baseline->D
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Instantaneous CPU sampling avoids cumulative ps BUSY ghosts & guest agents load token files", async () => {
+  const { collectTreePids, sampleInstantCpuPct } = await import("../src/vm_fleet.mjs");
+  const psOut = "100 1 0.1 1024\n200 100 1288.0 4096\n201 200 0.0 512\n300 1 5.0 1024\n";
+  const { pids } = collectTreePids(psOut, 100);
+  assert.deepEqual([...pids].sort((a, b) => a - b), [100, 200, 201]);
+
+  const samples = new Map();
+  let ticks = { 100: 1000, 200: 50000, 201: 10 };
+  const readTicks = (pid) => ticks[pid] ?? null;
+
+  // Cold first tick stores baseline and returns null
+  assert.equal(sampleInstantCpuPct("android-a2", pids, samples, 1000, { readTicks, clockTicksPerSec: 100 }), null);
+  // 500ms later, 5 jiffies across tree -> 10.0% real instantaneous CPU (not 1288% cumulative ps!)
+  ticks = { 100: 1001, 200: 50004, 201: 10 };
+  assert.equal(sampleInstantCpuPct("android-a2", pids, samples, 1500, { readTicks, clockTicksPerSec: 100 }), 10.0);
+  // Negative tick jump (process restarted with new PID ticks) safely returns null
+  ticks = { 100: 5, 200: 5, 201: 0 };
+  assert.equal(sampleInstantCpuPct("android-a2", pids, samples, 2000, { readTicks, clockTicksPerSec: 100 }), null);
+
+  // Guest desktop agents support token-file loading, report auth boolean in /health, and macOS lists >=250 procs by RSS
+  const linuxAgent = fs.readFileSync(new URL("../scripts/vm/linux-ui.py", import.meta.url), "utf8");
+  const winAgent = fs.readFileSync(new URL("../scripts/vm/win-desktop-agent.ps1", import.meta.url), "utf8");
+  const macAgent = fs.readFileSync(new URL("../scripts/vm/macos-desktop-agent.pl", import.meta.url), "utf8");
+  assert.match(linuxAgent, /VM_AGENT_TOKEN_FILE/);
+  assert.match(linuxAgent, /"auth":\s*bool\(agent_token\)/);
+  assert.match(winAgent, /VM_AGENT_TOKEN_FILE/);
+  assert.match(winAgent, /auth\s*=\s*\[bool\]\$Token/);
+  assert.match(macAgent, /VM_AGENT_TOKEN_FILE/);
+  assert.match(macAgent, /auth\s*=>/);
+  assert.match(macAgent, /ps -axo pid=,pcpu=,rss=,comm= -m \| head -n 250/);
+});

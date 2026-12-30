@@ -12,6 +12,12 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
+if (-not $Token) {
+    $tokFile = if ($env:VM_AGENT_TOKEN_FILE) { $env:VM_AGENT_TOKEN_FILE } else { "C:\ProgramData\vm-pool\agent-token.txt" }
+    if (Test-Path -LiteralPath $tokFile) {
+        try { $Token = (Get-Content -LiteralPath $tokFile -Raw -ErrorAction Stop).Trim() } catch { $Token = "" }
+    }
+}
 
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -521,6 +527,7 @@ try {
                     user = $env:USERNAME
                     host = $env:COMPUTERNAME
                     pid = $PID
+                    auth = [bool]$Token
                     screen = [ordered]@{ width = [VmDesktopWin32]::ScreenWidth(); height = [VmDesktopWin32]::ScreenHeight() }
                 })
             } elseif ($method -eq "GET" -and $path -eq "/foreground") {

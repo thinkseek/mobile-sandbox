@@ -16,6 +16,15 @@ use MIME::Base64 qw(encode_base64 decode_base64);
 
 my $PORT = int($ARGV[0] || 17781);
 my $AGENT_TOKEN = $ENV{VM_AGENT_TOKEN} // "";
+if ($AGENT_TOKEN eq '') {
+    my $tok_file = $ENV{VM_AGENT_TOKEN_FILE} // (($ENV{HOME} || "/Users/darwin") . "/.vm-agent-token");
+    if (-f $tok_file && open my $tfh, '<', $tok_file) {
+        local $/ = undef;
+        $AGENT_TOKEN = <$tfh> // "";
+        close $tfh;
+        $AGENT_TOKEN =~ s/^\s+|\s+$//g;
+    }
+}
 $SIG{PIPE} = 'IGNORE';
 
 sub sh_quote {
@@ -279,7 +288,7 @@ sub get_logs {
 }
 
 sub get_processes {
-    my (undef, $out) = run_cmd("ps -axo pid=,pcpu=,rss=,comm= | head -n 45", undef, 4);
+    my (undef, $out) = run_cmd("ps -axo pid=,pcpu=,rss=,comm= -m | head -n 250", undef, 4);
     my @procs;
     for my $line (split /\r?\n/, utf8_str($out)) {
         if ($line =~ /^\s*(\d+)\s+([0-9.]+)\s+(\d+)\s+(.+?)\s*$/) {
@@ -299,7 +308,13 @@ sub send_json {
     my ($client, $status, $obj) = @_;
     my $body = encode_json($obj);
     my $len = length($body);
-    my $reason = $status == 200 ? "OK" : ($status == 400 ? "Bad Request" : ($status == 404 ? "Not Found" : "Error"));
+    my $reason = $status == 200 ? "OK"
+               : $status == 400 ? "Bad Request"
+               : $status == 401 ? "Unauthorized"
+               : $status == 403 ? "Forbidden"
+               : $status == 404 ? "Not Found"
+               : $status == 413 ? "Payload Too Large"
+               : "Error";
     print $client "HTTP/1.1 $status $reason\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: $len\r\nConnection: close\r\n\r\n$body";
 }
 
@@ -336,7 +351,7 @@ while (my $client = $server->accept()) {
         while (my $h = <$client>) {
             last if $h eq "\r\n" || $h eq "\n";
             $content_len = int($1) if $h =~ /^Content-Length:\s*(\d+)/i;
-            if ($h =~ /^X-Agent-Token:\s*(.+?)\r?\n?$/i) { $req_token = $1; }
+            if ($h =~ /^X-Agent-Token:\s*(.+?)\r?\n?$/i) { $req_token = $1; $req_token =~ s/^\s+|\s+$//g; }
         }
         my ($path, $query) = split /\?/, $target, 2;
         $path =~ s{/+$}{};
@@ -351,8 +366,12 @@ while (my $client = $server->accept()) {
                 return;
             }
         }
+        if ($content_len > 12582912) {
+            send_json($client, 413, { ok => JSON::PP::false, error => "body_too_large" });
+            return;
+        }
         my $raw_body = "";
-        if ($content_len > 0 && $content_len <= 12582912) {
+        if ($content_len > 0) {
             my $rem = $content_len;
             while ($rem > 0) {
                 my $buf = "";
@@ -379,6 +398,7 @@ while (my $client = $server->accept()) {
                 user => $ENV{USER} || "darwin",
                 pid => $$,
                 port => $PORT,
+                auth => ($AGENT_TOKEN ne '' ? JSON::PP::true : JSON::PP::false),
                 os_version => $CACHED_OS_VER || "macOS",
             });
         } elsif ($method eq 'GET' && $path eq '/foreground') {

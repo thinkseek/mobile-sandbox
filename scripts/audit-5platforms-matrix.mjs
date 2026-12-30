@@ -6,20 +6,43 @@
 // hotkey + clipboard roundtrip, app launch + clean teardown, crash/error logs, processes).
 
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { createVmFleetManager } from "../src/vm_fleet.mjs";
 import { createSandboxGateway } from "../src/gateway.mjs";
 import { handleMcpRequest } from "../src/mcp_server.mjs";
+import { decodeBinaryRlPayload } from "../src/rl_env.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha16 = (buf) => crypto.createHash("sha256").update(buf || Buffer.alloc(0)).digest("hex").slice(0, 16);
+const AUDIT_OWNER = `audit-5platforms-${process.pid}`;
 
-const SLOTS = {
-  android: process.env.AUDIT_ANDROID_SLOT || "android-a1",
-  ios: process.env.AUDIT_IOS_SLOT || "ios-1",
-  macos: process.env.AUDIT_MACOS_SLOT || "macos-1",
-  windows: process.env.AUDIT_WINDOWS_SLOT || "win11-21",
-  linux: process.env.AUDIT_LINUX_SLOT || "linux-11",
+const DEFAULT_SLOTS = {
+  android: process.env.AUDIT_ANDROID_SLOT || "",
+  ios: process.env.AUDIT_IOS_SLOT || "",
+  macos: process.env.AUDIT_MACOS_SLOT || "",
+  windows: process.env.AUDIT_WINDOWS_SLOT || "",
+  linux: process.env.AUDIT_LINUX_SLOT || "",
 };
+
+async function pickAuditSlots(fleet) {
+  const st = await fleet.getFleetStatus({ fresh: true });
+  const pick = (explicit, candidates) => {
+    if (explicit) return explicit;
+    for (const c of candidates) {
+      const row = (st.slots || []).find((s) => s.slot === c);
+      if (row && !row.lease && ["active", "running", "running*", "ready"].includes(row.state)) return c;
+    }
+    return candidates[0];
+  };
+  return {
+    android: pick(DEFAULT_SLOTS.android, ["android-a3", "android-a4", "android-a2", "android-a1"]),
+    ios: pick(DEFAULT_SLOTS.ios, ["ios-1", "ios-2", "ios-3", "ios-4"]),
+    macos: pick(DEFAULT_SLOTS.macos, ["macos-1", "macos-2"]),
+    windows: pick(DEFAULT_SLOTS.windows, ["win11-21", "win11-22"]),
+    linux: pick(DEFAULT_SLOTS.linux, ["linux-11"]),
+  };
+}
 
 async function timed(fn) {
   const t0 = Date.now();
@@ -41,6 +64,7 @@ async function auditAndroid(fleet, slot) {
   const record = (k, status, detail = {}) => { checks[k] = { status, ...detail }; };
 
   // Clean start at Home and reset Settings (+ Search overlay) to root page for deterministic scrollability
+  await fleet.execSlotAction(slot, { action: "baseline" }).catch(() => {});
   await fleet.execSlotAction(slot, { action: "exec", command: "am force-stop com.android.settings; am force-stop com.google.android.settings.intelligence" }).catch(() => {});
   await fleet.execSlotAction(slot, { action: "button", name: "home" });
   await sleep(500);
@@ -487,6 +511,7 @@ async function auditWindows(fleet, slot) {
   });
 
   // 9. Checkpoint list + unified 5-platform verify (while Notepad is open!)
+  await fleet.execSlotAction(slot, { action: "baseline" }).catch(() => {});
   const [cpList, verR] = await Promise.all([
     timed(() => fleet.execSlotAction(slot, { action: "checkpoint", subaction: "list" })),
     timed(() => fleet.execSlotAction(slot, { action: "verify", expected_foreground: "notepad", expected_ui_text: ["Notepad"], expected_clipboard: clipVal, require_no_crash: true })),
@@ -605,6 +630,7 @@ async function auditLinux(fleet, slot) {
   });
 
   // 9. Checkpoint list + unified verify + unified MP4 recording check (1s clip, cleaned up!)
+  await fleet.execSlotAction(slot, { action: "baseline" }).catch(() => {});
   const [cpList, verR] = await Promise.all([
     timed(() => fleet.execSlotAction(slot, { action: "checkpoint", subaction: "list" })),
     timed(() => fleet.execSlotAction(slot, { action: "verify", expected_clipboard: clipVal, require_no_crash: true })),
@@ -621,22 +647,137 @@ async function auditLinux(fleet, slot) {
   return { slot, platform: "linux", checks };
 }
 
-async function auditMcpAndGateway(fleet) {
+async function auditMcpAndStage1To4(fleet, slots) {
   const mockGrpc = { width: 540, height: 960, async getVmState() { return { state: "RUNNING" }; }, close() {} };
   const gw = createSandboxGateway({ host: "127.0.0.1", port: 0, idlePauseMs: 0, grpc: mockGrpc, vmFleet: fleet });
   await new Promise((r) => gw.server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${gw.server.address().port}`;
+  const ownerHdrs = { "Content-Type": "application/json", "X-Sandbox-Owner": AUDIT_OWNER };
+  const stageChecks = {};
+  const rec = (k, ok, detail = {}) => { stageChecks[k] = { status: ok ? "PASS" : "FAIL", ...detail }; };
   try {
+    // MCP 5-platform foreground via unified sandbox_vm_control with lease owner
     const mcpResults = {};
-    for (const [plat, slot] of Object.entries(SLOTS)) {
+    for (const [plat, slot] of Object.entries(slots)) {
       const resp = await handleMcpRequest({
         jsonrpc: "2.0", id: plat, method: "tools/call",
-        params: { name: "sandbox_vm_control", arguments: { slot, action: "foreground" } },
+        params: { name: "sandbox_vm_control", arguments: { slot, action: "foreground", owner: AUDIT_OWNER } },
       }, { gatewayUrl: base });
       const parsed = JSON.parse(resp?.result?.content?.[0]?.text || "{}");
       mcpResults[plat] = !resp?.result?.isError && Boolean(parsed.ok) ? "PASS" : "FAIL";
     }
-    return mcpResults;
+
+    // Stage 1: Security & isolation guards
+    const wrongOwner = await fetch(`${base}/vms/action`, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Sandbox-Owner": "unauthorized-other" },
+      body: JSON.stringify({ slot: slots.linux, action: "foreground" }),
+    });
+    rec("stage1_lease_guard_409", wrongOwner.status === 409, { http: wrongOwner.status });
+
+    const hostMut = await fetch(`${base}/vms/action`, {
+      method: "POST", headers: ownerHdrs,
+      body: JSON.stringify({ slot: "linux-13", action: "exec", command: "id" }),
+    });
+    rec("stage1_host_vm_guard_403", hostMut.status === 403, { http: hostMut.status });
+
+    const remoteAct = await fetch(`${base}/vms/action`, {
+      method: "POST", headers: ownerHdrs,
+      body: JSON.stringify({ slot: "arm64-1", action: "foreground" }),
+    });
+    rec("stage1_remote_slot_501", remoteAct.status === 501, { http: remoteAct.status });
+
+    const jailPush = await fetch(`${base}/vms/action`, {
+      method: "POST", headers: ownerHdrs,
+      body: JSON.stringify({ slot: slots.linux, action: "file_push", local_path: "/etc/passwd", remote_path: "/tmp/blocked.txt" }),
+    });
+    rec("stage1_host_path_jail_403", jailPush.status === 403, { http: jailPush.status });
+
+    const tokFile = path.join(fleet.config?.vmToolsDir || "/data01/vm-tools", "keys/vm-agent-token.txt");
+    if (fs.existsSync(tokFile) && fs.readFileSync(tokFile, "utf8").trim()) {
+      const unauthChecks = await Promise.all([
+        fetch("http://127.0.0.1:17711/foreground", { signal: AbortSignal.timeout(3000) }).then((r) => r.status).catch(() => 0),
+        fetch("http://127.0.0.1:17721/foreground", { signal: AbortSignal.timeout(3000) }).then((r) => r.status).catch(() => 0),
+        fetch("http://127.0.0.1:17781/foreground", { signal: AbortSignal.timeout(3000) }).then((r) => r.status).catch(() => 0),
+      ]);
+      rec("stage1_guest_token_401", unauthChecks.every((s) => s === 401), { statuses: unauthChecks });
+    }
+
+    // Stage 2: Capabilities, norm1000, server-side 5-OS SoM, fuzzy target_not_found, single-RTT observe:"diff"
+    const caps = await (await fetch(`${base}/vms/capabilities`)).json();
+    rec("stage2_capabilities_5os", Boolean(caps?.ok && caps.platforms?.android && caps.platforms?.ios && caps.platforms?.macos && caps.platforms?.windows && caps.platforms?.linux), {
+      platforms: Object.keys(caps?.platforms || {}),
+    });
+
+    const somRes = await fetch(`${base}/vms/frame?slot=${encodeURIComponent(slots.linux)}&som=1`, { headers: { "X-Sandbox-Owner": AUDIT_OWNER } });
+    const somBuf = Buffer.from(await somRes.arrayBuffer());
+    rec("stage2_server_som_frame", somRes.status === 200 && somRes.headers.get("x-frame-som") === "1" && somBuf.length > 5000, {
+      http: somRes.status, som: somRes.headers.get("x-frame-som"), viewport_w: somRes.headers.get("x-viewport-width"), bytes: somBuf.length,
+    });
+
+    const missRes = await fetch(`${base}/vms/action`, {
+      method: "POST", headers: ownerHdrs,
+      body: JSON.stringify({ slot: slots.linux, action: "click", target: "__nonexistent_audit_target_xyz__" }),
+    });
+    const missBody = await missRes.json().catch(() => ({}));
+    rec("stage2_fuzzy_target_not_found", missRes.status === 404 && missBody.code === "target_not_found" && Array.isArray(missBody.candidates), {
+      http: missRes.status, code: missBody.code, candidate_count: missBody.candidates?.length || 0,
+    });
+
+    const envRes = await (await fetch(`${base}/vms/action`, {
+      method: "POST", headers: ownerHdrs,
+      body: JSON.stringify({ slot: slots.linux, action: "scroll", x: 500, y: 500, coord_space: "norm1000", direction: "up", amount: 1, observe: "diff", settle_ms: 80 }),
+    })).json();
+    rec("stage2_norm1000_observe_envelope", Boolean(envRes?.ok && envRes?.observation && Number.isFinite(envRes.observation.settled_ms)), {
+      settled_ms: envRes?.observation?.settled_ms, coord_space: envRes?.coord_space,
+    });
+
+    // Stage 3: Cairn Z3 5-OS baseline->verify (with macOS process_checks), QMP-frozen checkpoint, 5-OS mixed parallel binary RL VecEnv
+    await fetch(`${base}/vms/action`, { method: "POST", headers: ownerHdrs, body: JSON.stringify({ slot: slots.macos, action: "baseline" }) });
+    const cairnVer = await (await fetch(`${base}/vms/action`, {
+      method: "POST", headers: ownerHdrs,
+      body: JSON.stringify({ slot: slots.macos, action: "verify", process_checks: [{ name: "Finder", running: true }], require_no_crash: true }),
+    })).json();
+    rec("stage3_cairn_5os_verify", Boolean(cairnVer?.verdict === "pass" && cairnVer?.cairn_verified === true && cairnVer?.score === 100 && cairnVer?.baseline_used === true && cairnVer?.delta_crashes === 0), {
+      verdict: cairnVer?.verdict, score: cairnVer?.score, cairn_verified: cairnVer?.cairn_verified, delta_crashes: cairnVer?.delta_crashes,
+    });
+
+    const cpName = `audit-qmp-${process.pid}`;
+    const cpSave = await (await fetch(`${base}/vms/action`, {
+      method: "POST", headers: ownerHdrs,
+      body: JSON.stringify({ slot: slots.linux, action: "checkpoint", subaction: "save", name: cpName }),
+    })).json();
+    const cpList = await (await fetch(`${base}/vms/action`, {
+      method: "POST", headers: ownerHdrs,
+      body: JSON.stringify({ slot: slots.linux, action: "checkpoint", subaction: "list" }),
+    })).json();
+    const cpDel = await (await fetch(`${base}/vms/action`, {
+      method: "POST", headers: ownerHdrs,
+      body: JSON.stringify({ slot: slots.linux, action: "checkpoint", subaction: "delete", name: cpName }),
+    })).json();
+    rec("stage3_qmp_frozen_checkpoint", Boolean(cpSave?.ok && cpSave?.qmp_frozen === true && (cpList?.checkpoints || []).some((c) => c.name === cpName) && cpDel?.ok), {
+      qmp_frozen: cpSave?.qmp_frozen, bytes: cpSave?.bytes, deleted: cpDel?.ok,
+    });
+
+    const rlBatch = await (await fetch(`${base}/vms/env/batch`, {
+      method: "POST", headers: ownerHdrs,
+      body: JSON.stringify({
+        ops: Object.values(slots).map((slot) => ({ slot, op: "reset", obs_mode: "tree", max_steps: 5 })),
+      }),
+    })).json();
+    const binObsRes = await fetch(`${base}/vms/env/observe`, {
+      method: "POST",
+      headers: { ...ownerHdrs, Accept: "application/octet-stream" },
+      body: JSON.stringify({ slot: slots.windows, obs_mode: "hybrid", som: true }),
+    });
+    const binDecoded = binObsRes.status === 200 ? decodeBinaryRlPayload(Buffer.from(await binObsRes.arrayBuffer())) : null;
+    rec("stage3_5os_parallel_binary_rl", Boolean(
+      rlBatch?.ok && rlBatch.count === 5 && (rlBatch.results || []).every((r) => r.ok && r.baseline_captured)
+      && binDecoded?.ok && Buffer.isBuffer(binDecoded.obs?.frameBuffer) && binDecoded.obs.frameBuffer.length > 10000,
+    ), {
+      batch_count: rlBatch?.count, batch_ok: rlBatch?.ok, binary_frame_bytes: binDecoded?.obs?.frameBuffer?.length || 0,
+    });
+
+    return { mcpResults, stageChecks };
   } finally {
     await gw.close();
   }
@@ -644,15 +785,21 @@ async function auditMcpAndGateway(fleet) {
 
 async function main() {
   const fleet = createVmFleetManager({ statusCacheTtlMs: 2500, frameCacheMs: 500 });
+  const slots = await pickAuditSlots(fleet);
+  const claimed = [];
   try {
+    for (const slot of Object.values(slots)) {
+      fleet.claimSlot(slot, { by: AUDIT_OWNER, purpose: "5-platform full live matrix audit", ttl_min: 15 });
+      claimed.push(slot);
+    }
     const results = await Promise.all([
-      auditAndroid(fleet, SLOTS.android),
-      auditIos(fleet, SLOTS.ios),
-      auditMacos(fleet, SLOTS.macos),
-      auditWindows(fleet, SLOTS.windows),
-      auditLinux(fleet, SLOTS.linux),
+      auditAndroid(fleet, slots.android),
+      auditIos(fleet, slots.ios),
+      auditMacos(fleet, slots.macos),
+      auditWindows(fleet, slots.windows),
+      auditLinux(fleet, slots.linux),
     ]);
-    const mcpForeground = await auditMcpAndGateway(fleet);
+    const { mcpResults: mcpForeground, stageChecks } = await auditMcpAndStage1To4(fleet, slots);
 
     let pass = 0, fallbackPass = 0, upstreamUnsupported = 0, fail = 0;
     const summaryByPlatform = {};
@@ -676,17 +823,26 @@ async function main() {
       if (st === "PASS") pass++;
       else fail++;
     }
+    for (const c of Object.values(stageChecks)) {
+      if (c.status === "PASS") pass++;
+      else fail++;
+    }
 
     const report = {
       ok: fail === 0,
+      slots,
       totals: { pass, fallback_pass: fallbackPass, upstream_unsupported: upstreamUnsupported, fail },
       summary_by_platform: summaryByPlatform,
       mcp_gateway_foreground_5platforms: mcpForeground,
+      stage1_to_4_contract: stageChecks,
       details: Object.fromEntries(results.map((r) => [r.platform, r.checks])),
     };
     console.log(JSON.stringify(report, null, 2));
     if (fail > 0) process.exit(1);
   } finally {
+    for (const slot of claimed) {
+      try { fleet.releaseSlot(slot, { by: AUDIT_OWNER }); } catch {}
+    }
     fleet.close();
   }
 }

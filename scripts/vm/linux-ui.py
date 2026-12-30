@@ -553,6 +553,14 @@ def cmd_serve(args):
     _get_xtest()
 
     agent_token = str(getattr(args, "token", "") or os.environ.get("VM_AGENT_TOKEN") or "").strip()
+    if not agent_token:
+        tok_file = str(os.environ.get("VM_AGENT_TOKEN_FILE") or os.path.expanduser("~/.config/vm-pool/agent-token.txt")).strip()
+        try:
+            if tok_file and os.path.isfile(tok_file):
+                with open(tok_file, "r", encoding="utf-8") as fh:
+                    agent_token = fh.read().strip()
+        except Exception:
+            agent_token = ""
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -598,7 +606,7 @@ def cmd_serve(args):
             qs = parse_qs(u.query)
             try:
                 if p in ("/", "/health"):
-                    self._send(200, {"ok": True, "platform": "linux", "pid": os.getpid(), "display": os.environ.get("DISPLAY", ":0"), "atspi_ready": _ATSPI_MOD is not None})
+                    self._send(200, {"ok": True, "platform": "linux", "pid": os.getpid(), "display": os.environ.get("DISPLAY", ":0"), "atspi_ready": _ATSPI_MOD is not None, "auth": bool(agent_token)})
                 elif p == "/foreground":
                     self._send(200, get_foreground())
                 elif p == "/snapshot":
