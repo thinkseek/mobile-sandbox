@@ -3,7 +3,7 @@
   "initiative_id": "mobile-sandbox-v1",
   "boundary": {
     "project_name": "Mobile Sandbox",
-    "description": "Zero-dependency Node 22 5-platform sandbox (Android, iOS, macOS, Windows, Linux) with Cairn Z3-verified VM/RL kernel, HTTP/2 gRPC multi-phone gateway, QMP/x86Sim VM pool, and 20-tool stdio MCP server.",
+    "description": "Pure-Rust single-binary (+ zero-dep Node 22 ESM library) 5-platform sandbox (Android, iOS, macOS, Windows, Linux) with Cairn Z3-verified VM/RL kernel, HTTP/2 gRPC multi-phone gateway, QMP/x86Sim VM pool, embedded /ui console, and profile-scoped stdio MCP server (core 3 tools + android/full profiles).",
     "included_categories": [
       "tracked-source",
       "tests",

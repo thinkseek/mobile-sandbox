@@ -1116,19 +1116,34 @@ impl PersistentAdbShell {
         }
     }
 
+const EMBEDDED_UI_DAEMON_JAR: &[u8] = include_bytes!("../../android/ms-ui-daemon.jar");
+
     async fn daemon_jar_present(&self) -> bool {
         let cached = self.daemon_jar_checked.load(Ordering::Relaxed);
         if cached == 1 {
             return true;
         }
-        if cached == 2 {
-            return false;
-        }
-        let ok = adb_exec(&self.adb_bin, &self.serial, &["shell", "test", "-s", UI_DAEMON_JAR], 2500)
+        let exists = adb_exec(&self.adb_bin, &self.serial, &["shell", "test", "-s", UI_DAEMON_JAR], 2500)
             .await
             .is_ok();
-        self.daemon_jar_checked.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
-        ok
+        if exists {
+            self.daemon_jar_checked.store(1, Ordering::Relaxed);
+            return true;
+        }
+        // Auto-push the embedded 5 KB ms-ui-daemon.jar so every Android slot gets ~20ms UI trees out of the box.
+        let tmp_jar = std::env::temp_dir().join(format!("ms-ui-daemon-{}.jar", std::process::id()));
+        if tokio::fs::write(&tmp_jar, Self::EMBEDDED_UI_DAEMON_JAR).await.is_ok() {
+            let tmp_str = tmp_jar.to_string_lossy().into_owned();
+            let pushed = adb_exec(&self.adb_bin, &self.serial, &["push", &tmp_str, UI_DAEMON_JAR], 6000)
+                .await
+                .is_ok();
+            let _ = tokio::fs::remove_file(&tmp_jar).await;
+            if pushed {
+                self.daemon_jar_checked.store(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
     }
 
     async fn spawn_daemon(&self) -> Result<UiDaemonProc, String> {
