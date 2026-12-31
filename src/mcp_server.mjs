@@ -10,9 +10,9 @@ import { fileURLToPath } from "node:url";
 const PKG_VERSION = (() => {
   try {
     const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "package.json");
-    return String(JSON.parse(fs.readFileSync(pkgPath, "utf8")).version || "0.2.0");
+    return String(JSON.parse(fs.readFileSync(pkgPath, "utf8")).version || "0.3.0");
   } catch {
-    return "0.2.0";
+    return "0.3.0";
   }
 })();
 

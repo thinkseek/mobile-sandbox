@@ -5474,7 +5474,14 @@ impl FleetInner {
                 .and_then(|m| m.get(slot).cloned())
         };
 
-        let exp_fg = payload_str(payload, "expected_foreground").trim().to_string();
+        let exp_fg = {
+            let a = payload_str(payload, "expected_foreground").trim();
+            if !a.is_empty() {
+                a.to_string()
+            } else {
+                payload_str(payload, "foreground_contains").trim().to_string()
+            }
+        };
         let str_list = |key: &str| -> Vec<String> {
             payload
                 .get(key)
@@ -5489,10 +5496,14 @@ impl FleetInner {
                 })
                 .unwrap_or_default()
         };
-        let exp_ui = str_list("expected_ui_text");
+        let mut exp_ui = str_list("expected_ui_text");
+        if exp_ui.is_empty() {
+            exp_ui = str_list("ui_contains");
+        }
         let forb_ui = str_list("forbidden_ui_text");
         let want_clip = payload
             .get("expected_clipboard")
+            .or_else(|| payload.get("clipboard_contains"))
             .map(|v| !v.is_null())
             .unwrap_or(false);
         let req_no_crash = payload.get("require_no_crash").and_then(Value::as_bool) != Some(false);

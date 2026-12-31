@@ -172,7 +172,9 @@ pub fn evaluate_verification(
         }
     };
 
-    if let Some(exp_fg) = non_empty_str(spec, "expected_foreground") {
+    let exp_fg = non_empty_str(spec, "expected_foreground")
+        .or_else(|| non_empty_str(spec, "foreground_contains"));
+    if let Some(exp_fg) = exp_fg {
         let hay = signals.foreground.as_ref().map(foreground_haystack).unwrap_or_default();
         let passed = is_res_ok(&signals.foreground) && hay.contains(&exp_fg.to_lowercase());
         mark(
@@ -182,7 +184,10 @@ pub fn evaluate_verification(
         );
     }
 
-    let exp_ui = string_list(spec.get("expected_ui_text"));
+    let mut exp_ui = string_list(spec.get("expected_ui_text"));
+    if exp_ui.is_empty() {
+        exp_ui = string_list(spec.get("ui_contains"));
+    }
     let forb_ui = string_list(spec.get("forbidden_ui_text"));
     if !exp_ui.is_empty() || !forb_ui.is_empty() {
         let hay = signals.snapshot.as_ref().map(ui_haystack).unwrap_or_default();
@@ -204,7 +209,11 @@ pub fn evaluate_verification(
         }
     }
 
-    if let Some(exp_clip_val) = spec.get("expected_clipboard").filter(|v| !v.is_null()) {
+    if let Some(exp_clip_val) = spec
+        .get("expected_clipboard")
+        .or_else(|| spec.get("clipboard_contains"))
+        .filter(|v| !v.is_null())
+    {
         let exp_clip = match exp_clip_val {
             Value::String(s) => s.clone(),
             other => other.to_string(),
