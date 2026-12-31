@@ -289,7 +289,7 @@ export function createX86SimDriver({
         headers: { Accept: "application/json, text/event-stream" },
         body: {
           jsonrpc: "2.0", id: mcpReqId++, method: "initialize",
-          params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "mobile-sandbox", version: "0.1.1" } },
+          params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "mobile-sandbox", version: "0.2.0" } },
         },
         timeoutMs: 8000,
       });

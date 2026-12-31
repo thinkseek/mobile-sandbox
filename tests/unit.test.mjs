@@ -264,7 +264,8 @@ test("gateway enforces security guards, APK jail, SMS/hierarchy/persona, and MCP
     // MCP JSON-RPC 2.0 round-trip
     const init = await handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "initialize" }, { gatewayUrl: base, token: "tok-xyz" });
     assert.equal(init.result.serverInfo.name, "mobile-sandbox-mcp");
-    assert.equal(init.result.serverInfo.version, "0.1.1");
+    const pkgVersion = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+    assert.equal(init.result.serverInfo.version, pkgVersion);
     const tools = await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, { gatewayUrl: base, token: "tok-xyz", profile: "full" });
     assert.equal(tools.result.tools.length, MCP_TOOLS.length);
     const coreTools = await handleMcpRequest({ jsonrpc: "2.0", id: 21, method: "tools/list" }, { gatewayUrl: base, token: "tok-xyz" });
@@ -2007,7 +2008,7 @@ test("vision_agent opt-in kvCache maintains append-only prefix, Super Relay head
     maxSteps: 3,
     perception: "vision",
     kvCache: true,
-    vlmUrl: "https://super-relay.byted.org/v1/chat/completions",
+    vlmUrl: "https://super-relay.example.test/v1/chat/completions",
     vlmModel: "test-ssd",
     vlmToken: "tok",
     settleMs: 0,
@@ -2235,7 +2236,7 @@ test("Round-1 review regressions: RL anti-reward-hack/lock/coord-scale, lease re
   // 6. android-pool.sh rejects unsafe pool dirs & missing sentinel; android-clone.sh --src-home/--dst-home/--with-snapshots works
   const poolScript = path.resolve(import.meta.dirname, "../scripts/android-pool.sh");
   const cloneScript = path.resolve(import.meta.dirname, "../scripts/android-clone.sh");
-  for (const unsafe of ["/tmp", "/data01", "/tmp/../home/tiger"]) {
+  for (const unsafe of ["/tmp", "/data01", "/tmp/../home/user"]) {
     const r = spawnSync("bash", [poolScript, "down", "--pool-dir", unsafe], { encoding: "utf8" });
     assert.notEqual(r.status, 0, `unsafe pool dir ${unsafe} must be rejected`);
   }
@@ -4400,7 +4401,7 @@ test("Wave 1A: runVerifiedLoop resets cross-attempt KV accounting and clears his
     perception: "vision",
     kvCache: true,
     settleMs: 0,
-    vlmUrl: "https://super-relay.byted.org/v1/chat/completions",
+    vlmUrl: "https://super-relay.example.test/v1/chat/completions",
     vlmModel: "gpt-6-sol",
     vlmToken: "tok",
     grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; }, async tap() {} },
@@ -4434,7 +4435,7 @@ test("Wave 1A: runVerifiedLoop resets cross-attempt KV accounting and clears his
     perception: "vision",
     kvCache: true,
     settleMs: 0,
-    vlmUrl: "https://super-relay.byted.org/v1/chat/completions",
+    vlmUrl: "https://super-relay.example.test/v1/chat/completions",
     vlmModel: "gpt-6-sol",
     vlmToken: "tok",
     grpc: { width: 540, height: 960, async getScreenshot() { return TINY_PNG; }, async tap() {} },

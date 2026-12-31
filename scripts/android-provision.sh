@@ -304,7 +304,7 @@ adb_sh input keyevent 3
 sleep 3
 
 # Probe device capabilities using the repo's own driver.
-NODE_BIN="$(command -v node || echo /home/tiger/.local/bin/node)"
+NODE_BIN="$(command -v node || echo "${HOME}/.local/bin/node")"
 echo "android-provision: probing capabilities via driver_android.mjs"
 "$NODE_BIN" --input-type=module -e "
   import { probeDeviceCapabilities } from '${REPO_ROOT}/src/driver_android.mjs';

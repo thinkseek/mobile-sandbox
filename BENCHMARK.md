@@ -161,7 +161,7 @@ MOBILE_SANDBOX_TMPDIR=/data01/autoprogram/tmp/u3-tmp \
 1. **帧缓存陈旧读**：所有写操作、复位与 RL `step()` 强制调用 `invalidateFrameCache()`，并新增 `?fresh=1` 与 `?format=rgb888|rgba8888`。
 2. **多 Worker 串槽污染**：移植双射车队校验（`normalizeGrpcOrigin` 禁 `/etc/hosts` 别名与 IPv4-mapped IPv6 重复）与带 TTL / `inFlightWrites` 排空的独占租约（覆盖全部写路由、`GET /hierarchy` 及 `/env/*`）。
 3. **防 Reward Hacking 与崩溃失控**：Cairn 内核新增第 5 个 Z3 证明算子 `rl_episode_step`（全量证明用例由 `34,272` 增至 **`75,744`**），硬证仅当 `agent_done && l0_terminal_ok && step >= 1 && step <= max_steps && !crash && !anr && !need_human` 时才发放 `allow_terminal_reward`，超预算或无 `verify` 块的 `done` 一律 fail-closed 拒发终局奖励；`subgoals` 严格一次性记账防刷分。
-4. **多轮 VLM KV 缓存命中**：`vision_agent.mjs` 新增默认关闭、按需开启的 `kvCache`（append-only 多轮前缀 + `super-relay.byted.org` `x-session-id` 亲和 + `cached_tokens <= prompt_tokens` 钳位 + 重试失败隔离）。
+4. **多轮 VLM KV 缓存命中**：`vision_agent.mjs` 新增默认关闭、按需开启的 `kvCache`（append-only 多轮前缀 + KV Relay `x-session-id` 亲和 + `cached_tokens <= prompt_tokens` 钳位 + 重试失败隔离）。
 5. **高密度 CoW `/dev/shm` Worker 池**：新增 `scripts/android-pool.sh` 支持一键拉起/查看/清理独立 tmpfs CoW 模拟器集群并输出 `MOBILE_SANDBOX_FLEET_JSON`。
 
 ### 4-Worker `tmpfs` CoW RL 池实测（`2026-12-27`，`scripts/android-pool.sh` + `pa_phone_golden/pa_ready`）

@@ -34,7 +34,7 @@ export { posixSingleQuote };
 export const DEFAULT_VLM_URL = "http://127.0.0.1:18080/v1/chat/completions";
 export const DEFAULT_VLM_MODEL = "gpt-6-sol";
 export const DEFAULT_KV_CACHE_MAX_TURNS = 10;
-const DEFAULT_RELAY_HOST = String(process.env.MOBILE_SANDBOX_RELAY_HOST || "super-relay.byted.org").trim().toLowerCase();
+const DEFAULT_RELAY_HOST = String(process.env.MOBILE_SANDBOX_RELAY_HOST || "").trim().toLowerCase();
 const TRUTHY_RE = /^(1|true|on|yes)$/i;
 const KV_PAYLOAD_SYM = Symbol("kvPayload");
 const KV_CARRYOVER_SYM = Symbol("kvCarryover");
@@ -60,7 +60,7 @@ function isSuperRelayUrl(url) {
   try {
     const h = new URL(String(url)).hostname.toLowerCase();
     const extra = String(process.env.MOBILE_SANDBOX_RELAY_HOSTS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
-    return (DEFAULT_RELAY_HOST && h === DEFAULT_RELAY_HOST) || extra.includes(h);
+    return h.startsWith("super-relay.") || (Boolean(DEFAULT_RELAY_HOST) && h === DEFAULT_RELAY_HOST) || extra.includes(h);
   } catch {
     return false;
   }
