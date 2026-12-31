@@ -1,0 +1,32 @@
+[package]
+name = "mobile-sandbox"
+version = "0.3.0"
+edition = "2021"
+description = "Zero-overhead 5-OS verifiable execution substrate (Android, iOS, macOS, Windows, Linux)"
+license = "MIT"
+
+[[bin]]
+name = "mobile-sandbox"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "signal", "fs"] }
+bytes = "1"
+http = "1"
+h2 = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+png = "0.17"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+crc32fast = "1"
+sha2 = "0.10"
+base64 = "0.22"
+regex = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

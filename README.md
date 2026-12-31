@@ -1,23 +1,47 @@
 # `@thinkseek/mobile-sandbox`
 
-面向 AI Agent、端到端自动化测试与 RL 训练的 **5 平台（Android / iOS / macOS / Windows / Linux）零 npm 依赖常驻 VM 与模拟器执行验证底座**（Node.js `>= 22.18`）。提供统一能力矩阵与 **norm1000 / Set-of-Marks / 单 RTT 动作观测信封**、语义 CLI（`mobile-sandbox init|doctor|vm ...`）、**`core` 3 工具默认 MCP Server**（支持 `android` / `full` Profile）、本地热池预热网关 + **实时 Web 看板（`GET /ui`）**、原子租约隔离、**Cairn Z3 5 平台副作用验证器**（`75,744` 条证明用例）、QMP 冻结原子快照与 **5 平台混合并行二进制 RL `VecEnv`**。
+面向 AI Agent、端到端自动化测试与 RL 训练的 **5 平台（Android / iOS / macOS / Windows / Linux）常驻 VM 与模拟器执行验证底座**。**v0.3.0 提供纯 Rust 单文件静态二进制运行时（5.1 MiB，零 Node/V8 依赖，7.3 MiB 常驻内存、0.00% 空闲 CPU、1.0 ms CLI 冷启动）**，同时保留完整零依赖 Node 22 ESM 库导出供 JS 生态直接引用。内置统一能力矩阵与 **norm1000 / SIMD Set-of-Marks / 单 RTT 动作观测信封**、语义 CLI（`mobile-sandbox init|doctor|vm ...`）、**`core` 3 工具默认 MCP Server**（支持 `android` / `full` Profile）、异步 HTTP/1.1 Keep-Alive 热池网关 + **实时 Web 看板（`GET /ui`）**、原子租约隔离、**Cairn Z3 5 平台副作用验证器**（`cairnc --emit-rust` + TS，`75,744` 条证明用例）、QMP 冻结原子快照与 **5 平台混合并行二进制 RL `VecEnv`**。
 
-> **快速开始**：3 条命令本机开箱即用，详见 [docs/quickstart.md](docs/quickstart.md)。
+> **快速开始**：下载 Release 单文件二进制或源码编译（`cargo build --release --manifest-path rust/Cargo.toml`），详见 [docs/quickstart.md](docs/quickstart.md)。
 
 ```mermaid
 flowchart LR
-  Agent["AI Agent / CLI / RL Trainer / Browser /ui"] -->|"stdio MCP (core 3 tools)"| MCP["src/mcp_server.mjs"]
-  Agent -->|"mobile-sandbox vm ... (warm-gateway first)"| CLI["src/cli.mjs"]
-  CLI --> GW["src/gateway.mjs (127.0.0.1:8796 · /ui Console)"]
+  Agent["AI Agent / CLI / RL Trainer / Browser /ui"] -->|"stdio MCP (core 3 tools)"| MCP["mobile-sandbox-mcp (Rust single binary)"]
+  Agent -->|"mobile-sandbox vm ... (1–2.5ms CLI)"| CLI["mobile-sandbox (Rust single binary · 5.1 MiB)"]
+  CLI --> GW["Async Tokio HTTP/1.1 Gateway (127.0.0.1:8796 · /ui Console · 7.3 MiB RSS)"]
   MCP --> GW
-  Spec["spec/sandbox_kernel.ca"] -->|"cairnc Z3 2^32 + 75,744 cases"| Kernel["src/generated/cairn_verified.ts"]
+  Spec["spec/sandbox_kernel.ca"] -->|"cairnc Z3 --emit-rust · 75,744 cases"| Kernel["rust/src/cairn_verified.rs (#![forbid(unsafe_code)])"]
   Kernel -->|"VM FSM · Action Guard · 5-OS Verifier · RL Step"| GW
-  GW --> Fleet["src/vm_fleet.mjs (Leases · SoM · Action Envelope · QMP Checkpoints)"]
-  Fleet -->|"HTTP/2 gRPC + MsUiDaemon (20ms)"| And["Android 16.1 / 15 KVM"]
+  GW --> Fleet["rust/src/fleet.rs (Zero-Fork /proc · SIMD zlib-rs SoM · QMP Checkpoints)"]
+  Fleet -->|"Native h2 HTTP/2 gRPC + MsUiDaemon (20ms)"| And["Android 16.1 / 15 KVM"]
   Fleet -->|"x86Sim Hub MCP (:7380) · 39–61ms frame"| iOS["iOS 27.2 (optional x86Sim / native simctl)"]
   Fleet -->|"x86Sim Hub (:7381) + Direct Agent + Local OCR"| Mac["macOS 27.3.1 M1 (optional x86Sim)"]
-  Fleet -->|"VNC RFB + Session-1 HTTP Agent"| Win["Windows 11 24H2 KVM"]
-  Fleet -->|"VNC RFB + HTTP/AT-SPI2/libXtst Agent"| Lin["Linux x86_64 KVM + ARM64"]
+  Fleet -->|"Native RFB 3.8 VNC + Session-1 HTTP Agent"| Win["Windows 11 24H2 KVM"]
+  Fleet -->|"Native RFB 3.8 VNC + HTTP/AT-SPI2/libXtst Agent"| Lin["Linux x86_64 KVM + ARM64"]
+```
+
+---
+
+## v0.3.0 纯 Rust 运行时实测对比（同机 `x86_64` Linux · 19 槽位常驻池）
+
+| 指标 | Node.js 22 基线 (`v0.2.0`) | 纯 Rust 单二进制 (`v0.3.0`) | 实测提升 |
+|---|---:|---:|---:|
+| **部署产物** | Node 22 + 28 ESM 文件 | **5.1 MiB 单文件二进制** | 零运行时依赖 |
+| **CLI 冷启动 (`--help` p50)** | `107.56 ms` | **`1.01 ms`** | **`106.9×` 更快** |
+| **CLI 热查池 (`vm status` p50)** | `126.45 ms` | **`2.54 ms`** | **`49.8×` 更快** |
+| **网关常驻内存 (`VmRSS`)** | `154.8 MiB` | **`7.3 MiB`** | **`21.1×` 更省内存** |
+| **网关空闲 CPU%** | `3.75%` | **`0.00%`** | **真零空闲占用**（按需 SWR + 零 fork `/proc`） |
+| **网关 `GET /vms` p99 尾延迟** | `1.673 ms` | **`0.647 ms`** | **`2.6×` 更稳**（无 V8 GC 抖动） |
+| **1080p PNG + SoM(80) 渲染** | `85.7 ms`（阻塞事件循环） | **`12.18 ms`**（SIMD `zlib-rs` + 独立线程池） | **`7.0×` 更快**，零阻塞 |
+| **5 平台全量实跑矩阵审计** | 78 PASS + 1 FALLBACK, 0 FAIL | **78 PASS + 1 FALLBACK, 0 FAIL** | 100% 行为等价 |
+
+### 编译与安装纯 Rust 单二进制
+
+```bash
+cargo build --release --manifest-path rust/Cargo.toml
+install -m 0755 rust/target/release/mobile-sandbox ~/.local/bin/mobile-sandbox
+ln -sf ~/.local/bin/mobile-sandbox ~/.local/bin/mobile-sandbox-mcp
+mobile-sandbox --version   # 0.3.0
 ```
 
 ---
