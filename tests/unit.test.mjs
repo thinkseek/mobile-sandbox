@@ -264,7 +264,8 @@ test("gateway enforces security guards, APK jail, SMS/hierarchy/persona, and MCP
     // MCP JSON-RPC 2.0 round-trip
     const init = await handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "initialize" }, { gatewayUrl: base, token: "tok-xyz" });
     assert.equal(init.result.serverInfo.name, "mobile-sandbox-mcp");
-    assert.equal(init.result.serverInfo.version, "0.1.1");
+    const pkgVersion = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+    assert.equal(init.result.serverInfo.version, pkgVersion);
     const tools = await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, { gatewayUrl: base, token: "tok-xyz", profile: "full" });
     assert.equal(tools.result.tools.length, MCP_TOOLS.length);
     const coreTools = await handleMcpRequest({ jsonrpc: "2.0", id: 21, method: "tools/list" }, { gatewayUrl: base, token: "tok-xyz" });
