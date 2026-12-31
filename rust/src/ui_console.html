@@ -1,115 +1,210 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Mobile Sandbox · 5-OS Live Fleet</title>
+<title>Mobile Sandbox · ThinkSeek Lab 5-OS Live Fleet</title>
+<script>try{var t=localStorage.getItem("ms_theme");if(t!=="light"&&t!=="dark")t=matchMedia("(prefers-color-scheme: light)").matches?"light":"dark";document.documentElement.dataset.theme=t;}catch(e){}</script>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%23161a18'/%3E%3Crect x='112' y='128' width='72' height='256' rx='20' fill='%2379d29f'/%3E%3Cpath d='M232 184h168M232 256h120M232 328h72' stroke='%23eaece9' stroke-width='38' stroke-linecap='round'/%3E%3C/svg%3E" />
 <style>
   :root {
-    --bg: #0b0e14; --panel: #131822; --panel2: #192130; --border: #253047;
-    --text: #e6edf7; --muted: #8b9bb4; --accent: #4f8cff;
-    --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --info: #38bdf8;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --bg: #121514;
+    --canvas: #161a18;
+    --surface: #1c211f;
+    --surface-2: #232927;
+    --line: #2d3532;
+    --line-strong: #3c4642;
+    --ink: #eaece9;
+    --ink-2: #a3afa9;
+    --muted: #8b9891;
+    --accent: #79d29f;
+    --accent-fg: #0c1b13;
+    --accent-soft: rgba(121,210,159,0.12);
+    --hdr-bg: rgba(18,21,20,0.88);
+    --ok: #79d29f; --warn: #e0b15e; --err: #f08076; --info: #85b8f0;
+    --warn-bg: rgba(224,177,94,0.11); --err-bg: rgba(240,128,118,0.11); --info-bg: rgba(133,184,240,0.11);
+    --ok-bg: rgba(121,210,159,0.11);
+    --ease-spring-crisp: cubic-bezier(0.2, 0.85, 0.25, 1);
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+    color-scheme: dark;
   }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 14px; }
+  :root[data-theme="light"] {
+    --bg: #f6f7f5;
+    --canvas: #eff1ee;
+    --surface: #ffffff;
+    --surface-2: #eef1ee;
+    --line: #dde2de;
+    --line-strong: #c5cec8;
+    --ink: #151b18;
+    --ink-2: #46524c;
+    --muted: #54615b;
+    --accent: #0d6f44;
+    --accent-fg: #ffffff;
+    --accent-soft: rgba(13,111,68,0.10);
+    --hdr-bg: rgba(246,247,245,0.88);
+    --ok: #0d6f44; --warn: #8a5206; --err: #c2362b; --info: #245f9e;
+    --warn-bg: rgba(138,82,6,0.09); --err-bg: rgba(194,54,43,0.09); --info-bg: rgba(36,95,158,0.09);
+    --ok-bg: rgba(13,111,68,0.09);
+    color-scheme: light;
+  }
+  @supports (animation-timing-function: linear(0, 1)) {
+    :root { --ease-spring-crisp: linear(0, 0.014, 0.055, 0.125, 0.226, 0.359, 0.518, 0.691, 0.856, 0.996, 1.105, 1.178, 1.212, 1.214, 1.192, 1.157, 1.117, 1.079, 1.047, 1.022, 1.006, 0.998, 1); }
+  }
+  * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 999px; }
+  html, body { max-width: 100%; overflow-x: clip; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 14px; line-height: 1.55;
+    text-autospace: normal; line-break: strict; font-synthesis: style; font-optical-sizing: auto; font-kerning: normal;
+    -webkit-font-smoothing: antialiased;
+  }
+  code, pre, .mono { font-family: var(--mono); text-autospace: no-autospace; font-variant-ligatures: none; font-size: 0.875em; }
+  h1, h2, strong { text-wrap: balance; }
+  button, input {
+    background: var(--surface); color: var(--ink); border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 12px; min-height: 34px; font-size: 13px; font-family: inherit; font-weight: 500;
+    transition: transform 48ms var(--ease-spring-crisp), background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+  button { cursor: pointer; white-space: nowrap; }
+  input { font-variant-numeric: tabular-nums; }
+  button:hover:not(:disabled) { background: var(--surface-2); border-color: var(--line-strong); }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  input:focus { border-color: var(--accent); }
+  button:active:not(:disabled), .tab:active { transform: scale(0.97); }
+  button.primary, .tab.active { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+  button.primary:hover:not(:disabled) { filter: brightness(1.05); }
+  button.danger { border-color: var(--line-strong); color: var(--err); }
+  button:disabled { opacity: 0.42; cursor: not-allowed; }
   header {
-    position: sticky; top: 0; z-index: 10; background: rgba(11,14,20,0.92); backdrop-filter: blur(8px);
-    border-bottom: 1px solid var(--border); padding: 12px 20px; display: flex; flex-wrap: wrap;
+    position: sticky; top: 0; z-index: 10; background: var(--hdr-bg);
+    -webkit-backdrop-filter: blur(12px) saturate(1.2); backdrop-filter: blur(12px) saturate(1.2);
+    border-bottom: 1px solid var(--line); padding: 12px 24px; display: flex; flex-wrap: wrap;
     align-items: center; justify-content: space-between; gap: 12px;
   }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 16px; }
-  .pill { font-family: var(--mono); font-size: 12px; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); color: var(--muted); }
-  .pill.ok { color: var(--ok); border-color: rgba(34,197,94,0.35); }
-  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  input, button {
-    background: var(--panel); color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 6px 10px; font-size: 13px; font-family: inherit;
+  .brand { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; min-width: 0; }
+  .mark { width: 30px; height: 30px; flex: none; }
+  .eyebrow { font-size: 10px; font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase; color: var(--accent); }
+  .brand-title { font-size: 15px; font-weight: 650; letter-spacing: -0.012em; line-height: 1.3; }
+  .brand-sub { font-weight: 400; color: var(--ink-2); }
+  .tnum, .pill, .metric, #tsText { font-variant-numeric: tabular-nums; }
+  .pill {
+    font-family: var(--mono); text-autospace: no-autospace; font-size: 11px; padding: 3px 9px; border-radius: 999px;
+    border: 1px solid var(--line); background: var(--canvas); color: var(--muted); max-width: 100%;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  input:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
-  button { cursor: pointer; font-weight: 500; }
-  button:hover { background: var(--panel2); border-color: var(--accent); }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  button.primary:hover { filter: brightness(1.08); }
-  button.danger { border-color: rgba(239,68,68,0.5); color: #fca5a5; }
-  button:disabled { opacity: 0.45; cursor: not-allowed; }
-  main { max-width: 1440px; margin: 0 auto; padding: 18px 20px 40px; }
+  .pill.ok { color: var(--ok); border-color: var(--line-strong); background: var(--ok-bg); }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+  #ownerInput { width: 172px; background: var(--canvas); }
+  .icon-btn { width: 34px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+  .icon-btn svg { width: 16px; height: 16px; }
+  :root[data-theme="dark"] .icon-moon { display: none; }
+  :root[data-theme="light"] .icon-sun { display: none; }
+  main { max-width: 1440px; margin: 0 auto; padding: 20px 24px 48px; }
   .toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 16px; }
   .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
-  .tab { padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
-  .tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .banner { margin-bottom: 14px; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel); display: none; }
+  .tab { border-radius: 999px; padding: 5px 13px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; font-variant-numeric: tabular-nums; }
+  .banner { margin-bottom: 14px; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); color: var(--ink-2); display: none; overflow-wrap: anywhere; }
   .banner.show { display: block; }
-  .banner.err { border-color: rgba(239,68,68,0.5); color: #fecaca; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 14px; }
+  .banner.err { border-color: var(--err); color: var(--err); background: var(--err-bg); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 310px), 1fr)); gap: 14px; }
   .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
-    display: flex; flex-direction: column; gap: 10px; transition: border-color 0.15s;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px; min-width: 0;
+    display: flex; flex-direction: column; gap: 10px;
+    transition: border-color 160ms ease, background-color 160ms ease;
   }
-  .card:hover { border-color: #3a4c70; }
-  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .slot-name { font-family: var(--mono); font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; background: var(--muted); }
-  .dot.online { background: var(--ok); box-shadow: 0 0 8px rgba(34,197,94,0.5); }
+  .card.enter { animation: cardIn 260ms var(--ease-spring-crisp) both; }
+  .card:hover { border-color: var(--line-strong); }
+  @keyframes cardIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+  @keyframes dotPulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.86); } }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+  .slot-name { font-family: var(--mono); text-autospace: no-autospace; font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; background: var(--muted); }
+  .dot.online { background: var(--ok); }
+  .dot.pulse { animation: dotPulse 2.4s ease-in-out infinite; }
   .dot.remote { background: var(--info); }
   .dot.offline { background: var(--err); }
-  .os-tag { font-size: 12px; color: var(--muted); }
-  .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-family: var(--mono); font-size: 12px; }
-  .metric { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.05); border-radius: 6px; padding: 6px 8px; }
-  .metric b { display: block; color: var(--text); font-size: 13px; margin-top: 2px; }
-  .usage { font-family: var(--mono); font-size: 12px; padding: 6px 8px; border-radius: 6px; background: rgba(34,197,94,0.1); color: #86efac; word-break: break-word; }
-  .usage.in-use { background: rgba(245,158,11,0.14); color: #fde68a; }
-  .usage.managed { background: rgba(56,189,248,0.12); color: #7dd3fc; }
-  .usage.busy { background: rgba(239,68,68,0.14); color: #fca5a5; }
-  .usage.muted { background: rgba(139,155,180,0.1); color: var(--muted); }
-  .endpoint { font-family: var(--mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .os-tag { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+  .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-family: var(--mono); text-autospace: no-autospace; font-size: 11px; }
+  .metric { background: var(--canvas); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; color: var(--muted); min-width: 0; }
+  .metric b { display: block; color: var(--ink); font-size: 14px; font-weight: 600; margin-top: 1px; }
+  .usage { font-family: var(--mono); text-autospace: no-autospace; font-size: 11px; padding: 6px 10px; border-radius: 8px; background: var(--ok-bg); color: var(--ok); overflow-wrap: anywhere; }
+  .usage.in-use { background: var(--warn-bg); color: var(--warn); }
+  .usage.managed { background: var(--info-bg); color: var(--info); }
+  .usage.busy { background: var(--err-bg); color: var(--err); }
+  .usage.muted { background: var(--surface-2); color: var(--muted); }
+  .endpoint { font-family: var(--mono); text-autospace: no-autospace; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .actions { display: flex; gap: 8px; margin-top: auto; }
   .actions button { flex: 1; padding: 6px 8px; font-size: 12px; }
   .modal-backdrop {
-    position: fixed; inset: 0; background: rgba(0,0,0,0.72); display: none; align-items: center;
+    position: fixed; inset: 0; background: rgba(6,9,7,0.72); display: none; align-items: center;
     justify-content: center; z-index: 50; padding: 20px;
   }
   .modal-backdrop.open { display: flex; }
   .modal {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; max-width: 960px;
-    width: 100%; max-height: 92vh; overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px;
+    background: var(--surface); border: 1px solid var(--line-strong); border-radius: 14px; max-width: 960px;
+    width: 100%; max-height: 92vh; overflow: auto; padding: 18px; display: flex; flex-direction: column; gap: 12px;
   }
-  .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  .preview-wrap { background: #05070b; border: 1px solid var(--border); border-radius: 8px; min-height: 220px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  .modal-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+  .preview-wrap { background: var(--canvas); border: 1px solid var(--line); border-radius: 10px; min-height: 220px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
   .preview-wrap img { max-width: 100%; max-height: 62vh; object-fit: contain; display: block; }
-  pre.meta { margin: 0; background: #070a0f; border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-family: var(--mono); font-size: 11px; color: #cbd5e1; max-height: 180px; overflow: auto; white-space: pre-wrap; }
+  pre.meta { margin: 0; background: var(--canvas); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font-family: var(--mono); text-autospace: no-autospace; font-size: 11px; color: var(--ink-2); max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+  @media (max-width: 640px) {
+    header { padding: 10px 14px; }
+    main { padding: 14px 14px 32px; }
+    #ownerInput { flex: 1 1 150px; width: auto; min-width: 0; }
+    button, input, .tab { min-height: 44px; }
+    .icon-btn { width: 44px; }
+    .card { padding: 14px; }
+    .actions button { padding: 6px 6px; }
+    .modal-backdrop { padding: 10px; }
+    .modal { padding: 14px; }
+    .modal-head .controls { width: 100%; }
+    .modal-head .controls button { flex: 1; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <span>Mobile Sandbox · 5-OS Fleet</span>
-    <span id="summaryPill" class="pill">Connecting…</span>
+    <svg class="mark" viewBox="0 0 512 512" aria-hidden="true"><rect width="512" height="512" rx="112" fill="#161a18"/><rect x="112" y="128" width="72" height="256" rx="20" fill="#79d29f"/><path d="M232 184h168M232 256h120M232 328h72" stroke="#eaece9" stroke-width="38" stroke-linecap="round"/></svg>
+    <div>
+      <div class="eyebrow">ThinkSeek Lab</div>
+      <div class="brand-title">Mobile Sandbox <span class="brand-sub">· 5-OS Live Fleet</span></div>
+    </div>
+    <span id="summaryPill" class="pill ok">Connecting…</span>
   </div>
   <div class="controls">
-    <input id="ownerInput" type="text" placeholder="Owner name (for Claim)" size="20" />
-    <button id="saveOwnerBtn">Set</button>
-    <button id="autoBtn">Auto: ON</button>
-    <button id="refreshBtn" class="primary">Refresh</button>
+    <input id="ownerInput" type="text" placeholder="Owner name (for Claim)" size="18" />
+    <button id="saveOwnerBtn" type="button">Set</button>
+    <button id="autoBtn" type="button">Auto: ON</button>
+    <button id="refreshBtn" type="button" class="primary">Refresh</button>
+    <button id="themeToggleBtn" type="button" class="icon-btn" aria-label="Toggle light or dark theme" title="Toggle theme">
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/></svg>
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></svg>
+    </button>
   </div>
 </header>
 <main>
   <div id="banner" class="banner"></div>
   <div class="toolbar">
     <div id="tabs" class="tabs"></div>
-    <div id="tsText" class="pill"></div>
+    <div id="tsText" class="pill" aria-live="polite"></div>
   </div>
   <div id="grid" class="grid"></div>
 </main>
-<div id="modal" class="modal-backdrop">
+<div id="modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
   <div class="modal">
     <div class="modal-head">
-      <strong id="modalTitle" style="font-family:var(--mono)">Slot Preview</strong>
+      <strong id="modalTitle" style="font-family:var(--mono);text-autospace:no-autospace">Slot Preview</strong>
       <div class="controls">
-        <button id="somToggleBtn">SoM: OFF</button>
-        <button id="modalRefreshBtn" class="primary">Capture Fresh</button>
-        <button id="modalCloseBtn">Close</button>
+        <button id="somToggleBtn" type="button">SoM: OFF</button>
+        <button id="modalRefreshBtn" type="button" class="primary">Capture Fresh</button>
+        <button id="modalCloseBtn" type="button">Close</button>
       </div>
     </div>
     <div class="preview-wrap"><img id="previewImg" alt="Live screen preview" /></div>
@@ -130,6 +225,14 @@
   };
   const $ = (id) => document.getElementById(id);
   $("ownerInput").value = state.owner;
+  let lastSig = "";
+  const seenSlots = new Set();
+
+  $("themeToggleBtn").onclick = () => {
+    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem("ms_theme", next); } catch (e) {}
+  };
 
   function reqHeaders(json) {
     const h = {};
@@ -164,9 +267,13 @@
     for (const p of plats) {
       const count = p === "all" ? state.slots.length : state.slots.filter((s) => s.platform === p).length;
       const b = document.createElement("button");
+      b.type = "button";
       b.className = "tab" + (state.filter === p ? " active" : "");
       b.textContent = p + " (" + count + ")";
-      b.onclick = () => { state.filter = p; renderTabs(); renderGrid(); };
+      b.onclick = () => {
+        if (state.filter !== p) { state.filter = p; seenSlots.clear(); }
+        renderTabs(); renderGrid();
+      };
       wrap.appendChild(b);
     }
   }
@@ -187,11 +294,19 @@
 
   function renderGrid() {
     const grid = $("grid");
-    grid.textContent = "";
     const list = state.filter === "all" ? state.slots : state.slots.filter((s) => s.platform === state.filter);
+    const sig = state.filter + "|" + list.map((s) => [
+      s.slot, s.state, s.usage, Number(s.cpu_pct || 0).toFixed(1), Math.round(Number(s.ram_mib || 0)),
+      s.endpoint, s.lease ? String(s.lease.by) + formatTtl(s.lease.expires_at_ms) : "",
+    ].join(":")).join(",");
+    if (sig === lastSig) return;
+    lastSig = sig;
+    grid.textContent = "";
     for (const s of list) {
       const card = document.createElement("div");
-      card.className = "card";
+      const isNew = !seenSlots.has(s.slot);
+      seenSlots.add(s.slot);
+      card.className = "card" + (isNew ? " enter" : "");
 
       const head = document.createElement("div");
       head.className = "card-head";
@@ -200,11 +315,13 @@
       const dot = document.createElement("span");
       const online = ["active", "running", "running*", "ready"].includes(s.state);
       dot.className = "dot " + (online ? "online" : (s.state === "remote" ? "remote" : "offline"));
+      if (online && (Boolean(s.lease) || s.state === "active")) dot.className += " pulse";
       name.appendChild(dot);
       name.appendChild(document.createTextNode(s.slot));
       const badge = document.createElement("span");
       badge.className = "pill";
       badge.textContent = s.platform + " · " + s.host;
+      badge.title = badge.textContent;
       head.appendChild(name);
       head.appendChild(badge);
       card.appendChild(head);
@@ -248,6 +365,7 @@
       const prot = isProtected(s);
 
       const prevBtn = document.createElement("button");
+      prevBtn.type = "button";
       prevBtn.textContent = "Preview";
       prevBtn.disabled = !online || s.state === "remote" || String(s.usage || "").startsWith("HOSTS_");
       prevBtn.onclick = () => openPreview(s.slot);
@@ -255,12 +373,14 @@
 
       if (s.lease) {
         const relBtn = document.createElement("button");
+        relBtn.type = "button";
         relBtn.className = "danger";
         relBtn.textContent = "Release";
         relBtn.onclick = () => doRelease(s.slot, s.lease.by);
         actions.appendChild(relBtn);
       } else {
         const clBtn = document.createElement("button");
+        clBtn.type = "button";
         clBtn.textContent = "Claim";
         clBtn.disabled = prot || !online;
         clBtn.onclick = () => doClaim(s.slot);
@@ -294,6 +414,11 @@
     });
     if (!r.ok) showBanner("Release failed (" + r.status + "): " + (r.body.error || "error"), true);
     else { showBanner("Released " + slot, false); loadFleet(true); }
+  }
+
+  function closeModal() {
+    $("modal").classList.remove("open");
+    state.modalSlot = null;
   }
 
   async function openPreview(slot) {
@@ -337,7 +462,9 @@
   }
 
   async function loadFleet(fresh) {
+    const t0 = performance.now();
     const r = await apiJson("/vms" + (fresh ? "?fresh=1" : ""), { headers: reqHeaders(false) });
+    const rtt = Math.max(0, Math.round(performance.now() - t0));
     if (!r.ok) {
       showBanner("Failed to fetch /vms (" + r.status + "): " + (r.body.error || "error"), true);
       return;
@@ -348,7 +475,7 @@
     const leased = state.slots.filter((s) => Boolean(s.lease)).length;
     $("summaryPill").className = "pill ok";
     $("summaryPill").textContent = state.slots.length + " slots · " + idle + " idle · " + leased + " leased";
-    $("tsText").textContent = "Updated " + new Date(r.body.timestamp || Date.now()).toLocaleTimeString();
+    $("tsText").textContent = rtt + " ms · " + new Date(r.body.timestamp || Date.now()).toLocaleTimeString();
     renderTabs();
     renderGrid();
   }
@@ -369,8 +496,9 @@
     refreshPreview();
   };
   $("modalRefreshBtn").onclick = () => refreshPreview();
-  $("modalCloseBtn").onclick = () => { $("modal").classList.remove("open"); state.modalSlot = null; };
-  $("modal").onclick = (e) => { if (e.target === $("modal")) { $("modal").classList.remove("open"); state.modalSlot = null; } };
+  $("modalCloseBtn").onclick = closeModal;
+  $("modal").onclick = (e) => { if (e.target === $("modal")) closeModal(); };
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
 
   loadFleet(false);
   state.timer = setInterval(() => { if (state.auto && !$("modal").classList.contains("open")) loadFleet(false); }, 3000);

@@ -205,6 +205,44 @@ const VNC_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 const VNC_IO_TIMEOUT_SECS: u64 = 10;
 const VNC_INCREMENTAL_POLL_MS: u64 = 35;
 
+/// RFB 3.8 `SetPixelFormat` (20 bytes): type=0, 3B pad, then 16B `PIXEL_FORMAT` —
+/// bpp=32, depth=24, big-endian=0, true-colour=1, RGB max 255 (BE u16),
+/// shifts (`u8` each at pf offsets 10/11/12): red=16, green=8, blue=0, then 3B pad.
+/// Negotiates little-endian bytes [B, G, R, X] on the wire.
+const VNC_SET_PIXEL_FORMAT: [u8; 20] = [
+    0, 0, 0, 0, // message-type + padding
+    32, 24, 0, 1, // bits-per-pixel, depth, big-endian-flag, true-colour-flag
+    0, 255, 0, 255, 0, 255, // red-max, green-max, blue-max (big-endian u16)
+    16, 8, 0, // red-shift, green-shift, blue-shift (u8)
+    0, 0, 0, // padding
+];
+
+/// Unpack little-endian BGRX 32bpp raw pixels (shifts 16/8/0) into an RGB888 framebuffer.
+fn blit_bgrx32(dst_rgb: &mut [u8], dst_dims: (u32, u32), rect: (u32, u32, u32, u32), data: &[u8]) {
+    let (dst_w, dst_h) = dst_dims;
+    let (rx, ry, rw, rh) = rect;
+    if rx >= dst_w || ry >= dst_h || rw == 0 || rh == 0 {
+        return;
+    }
+    let max_y = rh.min(dst_h - ry) as usize;
+    let max_x = rw.min(dst_w - rx) as usize;
+    let rw_us = rw as usize;
+    for y in 0..max_y {
+        let s_base = y * rw_us * 4;
+        let mut d = ((ry as usize) + y) * (dst_w as usize) * 3 + (rx as usize) * 3;
+        for x in 0..max_x {
+            let s = s_base + x * 4;
+            if s + 4 > data.len() || d + 3 > dst_rgb.len() {
+                return;
+            }
+            dst_rgb[d] = data[s + 2]; // R at bit 16
+            dst_rgb[d + 1] = data[s + 1]; // G at bit 8
+            dst_rgb[d + 2] = data[s]; // B at bit 0
+            d += 3;
+        }
+    }
+}
+
 struct VncConn {
     stream: TcpStream,
     width: u32,
@@ -352,20 +390,13 @@ impl VncConn {
         conn.height = height;
         conn.rgb = vec![0u8; (width as usize) * (height as usize) * 3];
 
-        // SetPixelFormat: 32bpp, depth 24, little-endian, true-colour, RGB max 255, shifts 16/8/0.
-        let mut spf = [0u8; 20];
-        spf[0] = 0; // message-type
-        spf[4] = 32; // bits-per-pixel
-        spf[5] = 24; // depth
-        spf[6] = 0; // big-endian-flag = 0 (little-endian)
-        spf[7] = 1; // true-colour-flag
-        spf[8..10].copy_from_slice(&255u16.to_be_bytes()); // red-max
-        spf[10..12].copy_from_slice(&255u16.to_be_bytes()); // green-max
-        spf[12..14].copy_from_slice(&255u16.to_be_bytes()); // blue-max
-        spf[14..16].copy_from_slice(&16u16.to_be_bytes()); // red-shift
-        spf[16..18].copy_from_slice(&8u16.to_be_bytes()); // green-shift
-        spf[18..20].copy_from_slice(&0u16.to_be_bytes()); // blue-shift
-        vnc_write_all(&mut conn.stream, &spf, "set pixel format").await?;
+        // SetPixelFormat: 32bpp little-endian BGRX (shifts 16/8/0).
+        vnc_write_all(
+            &mut conn.stream,
+            &VNC_SET_PIXEL_FORMAT,
+            "set pixel format",
+        )
+        .await?;
 
         // SetEncodings: Raw (0) only.
         let mut enc = [0u8; 8];
@@ -384,32 +415,6 @@ impl VncConn {
         m[6..8].copy_from_slice(&(self.width as u16).to_be_bytes());
         m[8..10].copy_from_slice(&(self.height as u16).to_be_bytes());
         vnc_write_all(&mut self.stream, &m, "framebuffer update request").await
-    }
-
-    fn apply_rect(&mut self, rx: u32, ry: u32, rw: u32, rh: u32, data: &[u8]) {
-        let w = self.width;
-        let h = self.height;
-        if rx >= w || ry >= h || rw == 0 || rh == 0 {
-            return;
-        }
-        let max_y = rh.min(h - ry) as usize;
-        let max_x = rw.min(w - rx) as usize;
-        let rw_us = rw as usize;
-        for y in 0..max_y {
-            let s_base = y * rw_us * 4;
-            let mut d = ((ry as usize) + y) * (w as usize) * 3 + (rx as usize) * 3;
-            for x in 0..max_x {
-                let s = s_base + x * 4;
-                if s + 4 > data.len() {
-                    return;
-                }
-                // Little-endian 32bpp with shifts 16/8/0 => bytes [B, G, R, X].
-                self.rgb[d] = data[s + 2];
-                self.rgb[d + 1] = data[s + 1];
-                self.rgb[d + 2] = data[s];
-                d += 3;
-            }
-        }
     }
 
     /// Read one FramebufferUpdate (or return `Ok(false)` if `poll_ms` is set and no
@@ -484,7 +489,8 @@ impl VncConn {
                     }
                     let changed = !rects.is_empty();
                     for (rx, ry, rw, rh, data) in rects {
-                        self.apply_rect(rx, ry, rw, rh, &data);
+                        let dims = (self.width, self.height);
+                        blit_bgrx32(&mut self.rgb, dims, (rx, ry, rw, rh), &data);
                     }
                     self.has_full_frame = true;
                     self.pending_inc = false;
@@ -1557,8 +1563,51 @@ mod tests {
 
     // ---------------- mock RFB 3.8 server ----------------
 
-    fn vnc_pixel(r: u8, g: u8, b: u8) -> [u8; 4] {
-        [b, g, r, 0]
+    #[test]
+    fn vnc_set_pixel_format_wire_layout_and_true_rgb_unpack() {
+        let spf = VNC_SET_PIXEL_FORMAT;
+        assert_eq!(spf.len(), 20);
+        assert_eq!(spf[0], 0, "SetPixelFormat message type");
+        assert_eq!(&spf[1..4], &[0, 0, 0], "message padding");
+        assert_eq!(&spf[4..8], &[32, 24, 0, 1], "bpp=32 depth=24 LE true-colour");
+        assert_eq!(u16::from_be_bytes([spf[8], spf[9]]), 255);
+        assert_eq!(u16::from_be_bytes([spf[10], spf[11]]), 255);
+        assert_eq!(u16::from_be_bytes([spf[12], spf[13]]), 255);
+        assert_eq!((spf[14], spf[15], spf[16]), (16, 8, 0), "u8 RGB shifts");
+        assert_eq!(&spf[17..20], &[0, 0, 0], "pixel-format trailing padding");
+
+        // Exact primary + non-primary colors packed as QEMU would with shifts 16/8/0.
+        let pack = |(r, g, b): (u8, u8, u8)| -> [u8; 4] {
+            (((r as u32) << 16) | ((g as u32) << 8) | (b as u32)).to_le_bytes()
+        };
+        let mut raw = Vec::new();
+        for c in [
+            (255, 0, 0),
+            (0, 255, 0),
+            (0, 0, 255),
+            (0x12, 0x9a, 0x3c),
+            (255, 0, 255), // pure magenta must stay magenta, not tint others
+            (18, 53, 36),  // forest green keeps G channel dominant
+        ] {
+            raw.extend_from_slice(&pack(c));
+        }
+        let mut rgb = vec![0u8; 3 * 2 * 3];
+        blit_bgrx32(&mut rgb, (3, 2), (0, 0, 3, 2), &raw[..3 * 2 * 4]);
+        assert_eq!(
+            rgb,
+            vec![
+                255, 0, 0, 0, 255, 0, 0, 0, 255,
+                0x12, 0x9a, 0x3c, 255, 0, 255, 18, 53, 36,
+            ]
+        );
+        // Non-zero destination offset and partial row width.
+        let mut sub = vec![9u8; 4 * 3 * 3];
+        blit_bgrx32(&mut sub, (4, 3), (2, 1, 2, 1), &raw[..2 * 4]);
+        assert_eq!(&sub[18..24], &[255, 0, 0, 0, 255, 0]);
+        // Round-trip through PNG encoder/decoder preserves exact RGB bytes.
+        let png = crate::pixel::encode_png_rgb(3, 2, &rgb).unwrap();
+        let dec = crate::pixel::decode_png_rgb(&png).unwrap();
+        assert_eq!(dec.pixels, rgb);
     }
 
     fn encode_vnc_update(rects: &[(u16, u16, u16, u16, Vec<u8>)]) -> Vec<u8> {
@@ -1608,20 +1657,15 @@ mod tests {
         si[18..20].copy_from_slice(&0u16.to_be_bytes());
         si[20..24].copy_from_slice(&0u32.to_be_bytes());
         wr.write_all(&si).await.unwrap();
-        // SetPixelFormat
+        // SetPixelFormat: RFB PIXEL_FORMAT shifts are single u8 at offsets 14/15/16.
         let mut spf = [0u8; 20];
         rd.read_exact(&mut spf).await.unwrap();
-        assert_eq!(spf[0], 0);
-        assert_eq!(spf[4], 32);
-        assert_eq!(spf[5], 24);
-        assert_eq!(spf[6], 0);
-        assert_eq!(spf[7], 1);
-        assert_eq!(u16::from_be_bytes([spf[8], spf[9]]), 255);
-        assert_eq!(u16::from_be_bytes([spf[10], spf[11]]), 255);
-        assert_eq!(u16::from_be_bytes([spf[12], spf[13]]), 255);
-        assert_eq!(u16::from_be_bytes([spf[14], spf[15]]), 16);
-        assert_eq!(u16::from_be_bytes([spf[16], spf[17]]), 8);
-        assert_eq!(u16::from_be_bytes([spf[18], spf[19]]), 0);
+        assert_eq!(spf, VNC_SET_PIXEL_FORMAT);
+        assert_eq!(
+            [spf[14], spf[15], spf[16]],
+            [16, 8, 0],
+            "red/green/blue shift offsets must be 14/15/16 (u8), padding 17..20"
+        );
         // SetEncodings [Raw]
         let mut enc = [0u8; 8];
         rd.read_exact(&mut enc).await.unwrap();
@@ -1629,13 +1673,19 @@ mod tests {
         assert_eq!(u16::from_be_bytes([enc[2], enc[3]]), 1);
         assert_eq!(i32::from_be_bytes([enc[4], enc[5], enc[6], enc[7]]), 0);
 
+        // Pack pixels using the negotiated shifts (as QEMU does).
+        let (rs, gs, bs) = (spf[14], spf[15], spf[16]);
+        let negotiated_px = |r: u8, g: u8, b: u8| -> [u8; 4] {
+            let px = ((r as u32) << rs) | ((g as u32) << gs) | ((b as u32) << bs);
+            px.to_le_bytes()
+        };
         let mut f0_data = Vec::new();
-        f0_data.extend_from_slice(&vnc_pixel(255, 0, 0));
-        f0_data.extend_from_slice(&vnc_pixel(0, 255, 0));
-        f0_data.extend_from_slice(&vnc_pixel(0, 0, 255));
-        f0_data.extend_from_slice(&vnc_pixel(255, 255, 255));
+        f0_data.extend_from_slice(&negotiated_px(255, 0, 0));
+        f0_data.extend_from_slice(&negotiated_px(0, 255, 0));
+        f0_data.extend_from_slice(&negotiated_px(0, 0, 255));
+        f0_data.extend_from_slice(&negotiated_px(255, 255, 255));
         let frame0 = vec![(0u16, 0u16, 2u16, 2u16, f0_data)];
-        let frame1 = vec![(1u16, 0u16, 1u16, 1u16, vnc_pixel(255, 255, 0).to_vec())];
+        let frame1 = vec![(1u16, 0u16, 1u16, 1u16, negotiated_px(255, 255, 0).to_vec())];
         let mut frames_sent = 0usize;
         loop {
             let mut req = [0u8; 10];
