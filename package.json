@@ -1,7 +1,7 @@
 {
   "name": "@thinkseek/mobile-sandbox",
-  "version": "0.1.1",
-  "description": "Multi-platform AI agent sandbox (Android, iOS, macOS, Windows, Linux) with HTTP/2 gRPC capture, CoW snapshots, QMP/x86Sim drivers, Cairn Z3 kernel, and stdio MCP server.",
+  "version": "0.2.0",
+  "description": "Zero-dep 5-OS verifiable execution substrate (Android, iOS, macOS, Windows, Linux): unified norm1000/SoM perception, Action-Effect Envelope, Cairn Z3 side-effect verifier, QMP-frozen checkpoints, 5-OS binary RL VecEnv, live /ui console, and stdio MCP.",
   "type": "module",
   "license": "MIT",
   "repository": {
