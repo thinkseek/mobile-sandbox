@@ -414,12 +414,16 @@ impl VncConn {
 
     /// Read one FramebufferUpdate (or return `Ok(false)` if `poll_ms` is set and no
     /// dirty-rect message arrives within `poll_ms`, leaving the stream intact).
-    async fn read_update(&mut self, poll_ms: Option<u64>) -> Result<bool, String> {
+    async fn read_update(&mut self, mut poll_ms: Option<u64>) -> Result<bool, String> {
         loop {
             let mut t = [0u8; 1];
             if let Some(ms) = poll_ms {
                 match tokio::time::timeout(Duration::from_millis(ms), self.stream.read_exact(&mut t)).await {
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(_)) => {
+                        // Once the server starts sending a response burst (e.g. Bell/CutText
+                        // preceding FramebufferUpdate), read the full burst with normal IO timeout.
+                        poll_ms = None;
+                    }
                     Ok(Err(e)) => return Err(format!("VNC message type: {e}")),
                     Err(_) => return Ok(false),
                 }
@@ -569,13 +573,14 @@ impl PersistentVncClient {
     /// fetched so unchanged desktops return in <=25ms instead of stalling 3s in QEMU.
     /// Reconnects once if the connection drops.
     pub async fn capture_rgb(&self, incremental: bool) -> Result<(u32, u32, Vec<u8>), String> {
-        let (w, h, rgb, _gen) = self.capture_inner(incremental, true).await?;
+        let (w, h, rgb, _gen) = self.capture_inner(incremental, Some(250)).await?;
         Ok((w, h, rgb))
     }
 
     /// Capture a PNG frame backed by the persistent incremental framebuffer; skips
     /// re-encoding when `frame_gen` is unchanged since the last capture.
     pub async fn capture_png(&self, wait_dirty: bool) -> Result<(u32, u32, Vec<u8>, bool), String> {
+        let poll_ms = if wait_dirty { VNC_INCREMENTAL_POLL_MS } else { 5 };
         let mut guard = self.conn.lock().await;
         let mut last_err = String::new();
         for _attempt in 0..2 {
@@ -584,7 +589,7 @@ impl PersistentVncClient {
                 *guard = Some(conn);
             }
             let conn = guard.as_mut().expect("VNC connected");
-            match conn.sync_frame(true, wait_dirty).await {
+            match conn.sync_frame(true, Some(poll_ms)).await {
                 Ok(()) => {
                     let w = conn.width;
                     let h = conn.height;
@@ -616,7 +621,7 @@ impl PersistentVncClient {
         Err(last_err)
     }
 
-    async fn capture_inner(&self, incremental: bool, wait_dirty: bool) -> Result<(u32, u32, Vec<u8>, u64), String> {
+    async fn capture_inner(&self, incremental: bool, poll_ms: Option<u64>) -> Result<(u32, u32, Vec<u8>, u64), String> {
         let mut guard = self.conn.lock().await;
         let mut last_err = String::new();
         for _attempt in 0..2 {
@@ -625,7 +630,7 @@ impl PersistentVncClient {
                 *guard = Some(conn);
             }
             let conn = guard.as_mut().expect("VNC connected");
-            match conn.sync_frame(incremental, wait_dirty).await {
+            match conn.sync_frame(incremental, poll_ms).await {
                 Ok(()) => return Ok((conn.width, conn.height, conn.rgb.clone(), conn.frame_gen)),
                 Err(e) => {
                     *guard = None;
@@ -638,7 +643,7 @@ impl PersistentVncClient {
 }
 
 impl VncConn {
-    async fn sync_frame(&mut self, incremental: bool, wait_dirty: bool) -> Result<(), String> {
+    async fn sync_frame(&mut self, incremental: bool, poll_ms: Option<u64>) -> Result<(), String> {
         if !self.has_full_frame || !incremental {
             self.request_update(false).await?;
             self.read_update(None).await?;
@@ -651,8 +656,7 @@ impl VncConn {
             self.request_update(true).await?;
             self.pending_inc = true;
         }
-        let first_wait = if wait_dirty { VNC_INCREMENTAL_POLL_MS } else { 5 };
-        if self.read_update(Some(first_wait)).await? {
+        if self.read_update(poll_ms).await? {
             // Re-arm and drain up to 2 coalesced follow-up dirty rects non-blockingly.
             let _ = self.request_update(true).await;
             self.pending_inc = true;
