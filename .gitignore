@@ -19,3 +19,6 @@ logs/
 *.png
 *.mp4
 .DS_Store
+rust/target/
+rust/Cargo.lock
+*.tgz

@@ -889,8 +889,10 @@ export function createVmFleetManager(opts = {}) {
     slots: r.slots.map(({ _baseUsage, ...rest }) => rest),
   });
 
+  let lastStatusReadAt = Date.now();
   const getFleetStatus = async ({ fresh = false } = {}) => {
     const now = Date.now();
+    lastStatusReadAt = now;
     if (!fresh && statusCacheTtlMs > 0 && cachedStatus) {
       if (now - cachedStatusAt > statusCacheTtlMs && !closed) {
         refreshStatus().catch(() => {});
@@ -902,8 +904,9 @@ export function createVmFleetManager(opts = {}) {
 
   if (backgroundRefreshMs > 0) {
     refreshStatus().catch(() => {});
+    const activeWindowMs = Math.max(15_000, backgroundRefreshMs * 6);
     refreshTimer = setInterval(() => {
-      if (!closed) refreshStatus().catch(() => {});
+      if (!closed && Date.now() - lastStatusReadAt < activeWindowMs) refreshStatus().catch(() => {});
     }, backgroundRefreshMs);
     refreshTimer.unref?.();
   }
