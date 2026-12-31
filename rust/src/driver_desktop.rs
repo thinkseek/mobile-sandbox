@@ -203,7 +203,7 @@ impl PersistentQmpClient {
 
 const VNC_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 const VNC_IO_TIMEOUT_SECS: u64 = 10;
-const VNC_INCREMENTAL_POLL_MS: u64 = 25;
+const VNC_INCREMENTAL_POLL_MS: u64 = 35;
 
 struct VncConn {
     stream: TcpStream,
@@ -569,7 +569,7 @@ impl PersistentVncClient {
     /// fetched so unchanged desktops return in <=25ms instead of stalling 3s in QEMU.
     /// Reconnects once if the connection drops.
     pub async fn capture_rgb(&self, incremental: bool) -> Result<(u32, u32, Vec<u8>), String> {
-        let (w, h, rgb, _gen) = self.capture_inner(incremental, false).await?;
+        let (w, h, rgb, _gen) = self.capture_inner(incremental, true).await?;
         Ok((w, h, rgb))
     }
 
