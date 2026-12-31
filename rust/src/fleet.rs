@@ -22,7 +22,7 @@ use crate::driver_desktop::{
 use crate::driver_x86sim::X86SimDriver;
 use crate::http_client::HttpPool;
 use crate::pixel::{
-    compute_frame_hash, compute_ui_diff, decode_png_rgb, encode_png_rgb, find_element_by_target,
+    compute_frame_hash, compute_ui_diff, decode_png_rgb, find_element_by_target,
     ppm_to_png, probe_image_dims, rank_target_candidates, render_cross_platform_som,
     resolve_norm1000_coords,
 };
@@ -1869,9 +1869,9 @@ impl FleetInner {
                 }
                 if captured.is_none() && source != "qmp" && *vnc_port > 0 {
                     let vnc = self.get_vnc_client(slot, *vnc_port);
-                    match vnc.capture_rgb(!fresh).await {
-                        Ok((vw, vh, rgb)) => {
-                            if d_fmt == "rgb888" {
+                    if d_fmt == "rgb888" {
+                        match vnc.capture_rgb(true).await {
+                            Ok((vw, vh, rgb)) => {
                                 captured = Some(FrameResult {
                                     buffer: rgb,
                                     content_type: "application/octet-stream".into(),
@@ -1884,30 +1884,27 @@ impl FleetInner {
                                     som: false,
                                     transport: "vnc-rfb".into(),
                                 });
-                            } else {
-                                let wc = vw;
-                                let hc = vh;
-                                match tokio::task::spawn_blocking(move || encode_png_rgb(wc, hc, &rgb)).await {
-                                    Ok(Ok(png)) => {
-                                        captured = Some(FrameResult {
-                                            buffer: png,
-                                            content_type: "image/png".into(),
-                                            format: "png".into(),
-                                            width: vw,
-                                            height: vh,
-                                            viewport: None,
-                                            frame_hash: String::new(),
-                                            cached: false,
-                                            som: false,
-                                            transport: "vnc-rfb".into(),
-                                        });
-                                    }
-                                    Ok(Err(e)) => last_err = e,
-                                    Err(e) => last_err = e.to_string(),
-                                }
                             }
+                            Err(e) => last_err = e,
                         }
-                        Err(e) => last_err = e,
+                    } else {
+                        match vnc.capture_png(fresh).await {
+                            Ok((vw, vh, png, enc_cached)) => {
+                                captured = Some(FrameResult {
+                                    buffer: png,
+                                    content_type: "image/png".into(),
+                                    format: "png".into(),
+                                    width: vw,
+                                    height: vh,
+                                    viewport: None,
+                                    frame_hash: String::new(),
+                                    cached: enc_cached && !fresh,
+                                    som: false,
+                                    transport: "vnc-rfb".into(),
+                                });
+                            }
+                            Err(e) => last_err = e,
+                        }
                     }
                 }
                 if captured.is_none() {
@@ -3297,10 +3294,20 @@ impl FleetInner {
             }
             "foreground" => {
                 if !is_macos {
-                    let snap_fut = driver.snapshot(&phone, true, false);
-                    let proc_fut = self.x86_processes(driver, &phone);
-                    let (snap_res, proc_res) = tokio::join!(snap_fut, proc_fut);
-                    let snap = snap_res.ok();
+                    let include_procs = payload
+                        .get("include_processes")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let snap = driver.snapshot(&phone, true, false).await.ok();
+                    let proc_count = if include_procs {
+                        self.x86_processes(driver, &phone)
+                            .await
+                            .ok()
+                            .and_then(|p| p.get("processes").and_then(Value::as_array).map(|a| a.len()))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
                     if let Some(snap) = &snap {
                         if let Some(vp_val) = snap.get("viewport").cloned() {
                             if let Ok(vp) = serde_json::from_value::<Viewport>(vp_val) {
@@ -3312,10 +3319,6 @@ impl FleetInner {
                     }
                     let snap_text = snap.as_ref().and_then(|s| s.get("snapshot")).and_then(Value::as_str).unwrap_or("");
                     let first_line = snap_text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
-                    let proc_count = proc_res
-                        .ok()
-                        .and_then(|p| p.get("processes").and_then(Value::as_array).map(|a| a.len()))
-                        .unwrap_or(0);
                     let mut out = Map::new();
                     out.insert("ok".into(), json!(true));
                     out.insert("platform".into(), json!("ios"));

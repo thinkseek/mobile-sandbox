@@ -203,12 +203,17 @@ impl PersistentQmpClient {
 
 const VNC_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 const VNC_IO_TIMEOUT_SECS: u64 = 10;
+const VNC_INCREMENTAL_POLL_MS: u64 = 25;
 
 struct VncConn {
     stream: TcpStream,
     width: u32,
     height: u32,
     rgb: Vec<u8>,
+    has_full_frame: bool,
+    pending_inc: bool,
+    frame_gen: u64,
+    cached_png: Option<(u64, Vec<u8>)>,
 }
 
 async fn vnc_read_exact(
@@ -249,6 +254,10 @@ impl VncConn {
             width: 0,
             height: 0,
             rgb: Vec::new(),
+            has_full_frame: false,
+            pending_inc: false,
+            frame_gen: 0,
+            cached_png: None,
         };
 
         // Protocol version.
@@ -403,16 +412,26 @@ impl VncConn {
         }
     }
 
-    async fn read_update(&mut self) -> Result<(), String> {
+    /// Read one FramebufferUpdate (or return `Ok(false)` if `poll_ms` is set and no
+    /// dirty-rect message arrives within `poll_ms`, leaving the stream intact).
+    async fn read_update(&mut self, poll_ms: Option<u64>) -> Result<bool, String> {
         loop {
             let mut t = [0u8; 1];
-            vnc_read_exact(
-                &mut self.stream,
-                &mut t,
-                VNC_IO_TIMEOUT_SECS,
-                "message type",
-            )
-            .await?;
+            if let Some(ms) = poll_ms {
+                match tokio::time::timeout(Duration::from_millis(ms), self.stream.read_exact(&mut t)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => return Err(format!("VNC message type: {e}")),
+                    Err(_) => return Ok(false),
+                }
+            } else {
+                vnc_read_exact(
+                    &mut self.stream,
+                    &mut t,
+                    VNC_IO_TIMEOUT_SECS,
+                    "message type",
+                )
+                .await?;
+            }
             match t[0] {
                 0 => {
                     // FramebufferUpdate: 1 padding byte + 2 byte rect count.
@@ -459,10 +478,17 @@ impl VncConn {
                         }
                         rects.push((rx, ry, rw, rhh, data));
                     }
+                    let changed = !rects.is_empty();
                     for (rx, ry, rw, rh, data) in rects {
                         self.apply_rect(rx, ry, rw, rh, &data);
                     }
-                    return Ok(());
+                    self.has_full_frame = true;
+                    self.pending_inc = false;
+                    if changed {
+                        self.frame_gen = self.frame_gen.wrapping_add(1);
+                        self.cached_png = None;
+                    }
+                    return Ok(true);
                 }
                 1 => {
                     // SetColourMapEntries: padding(1), first-colour(2), num-colours(2), RGB triplets.
@@ -539,8 +565,17 @@ impl PersistentVncClient {
     }
 
     /// Request and apply a framebuffer update, returning `(width, height, rgb888)`.
+    /// Keeps an open incremental dirty-rect stream once the first full frame has been
+    /// fetched so unchanged desktops return in <=25ms instead of stalling 3s in QEMU.
     /// Reconnects once if the connection drops.
     pub async fn capture_rgb(&self, incremental: bool) -> Result<(u32, u32, Vec<u8>), String> {
+        let (w, h, rgb, _gen) = self.capture_inner(incremental, false).await?;
+        Ok((w, h, rgb))
+    }
+
+    /// Capture a PNG frame backed by the persistent incremental framebuffer; skips
+    /// re-encoding when `frame_gen` is unchanged since the last capture.
+    pub async fn capture_png(&self, wait_dirty: bool) -> Result<(u32, u32, Vec<u8>, bool), String> {
         let mut guard = self.conn.lock().await;
         let mut last_err = String::new();
         for _attempt in 0..2 {
@@ -549,13 +584,29 @@ impl PersistentVncClient {
                 *guard = Some(conn);
             }
             let conn = guard.as_mut().expect("VNC connected");
-            let step: Result<(), String> = async {
-                conn.request_update(incremental).await?;
-                conn.read_update().await
-            }
-            .await;
-            match step {
-                Ok(()) => return Ok((conn.width, conn.height, conn.rgb.clone())),
+            match conn.sync_frame(true, wait_dirty).await {
+                Ok(()) => {
+                    let w = conn.width;
+                    let h = conn.height;
+                    let gen = conn.frame_gen;
+                    if let Some((cgen, ref png)) = conn.cached_png {
+                        if cgen == gen {
+                            return Ok((w, h, png.clone(), true));
+                        }
+                    }
+                    let rgb = conn.rgb.clone();
+                    drop(guard);
+                    let png = tokio::task::spawn_blocking(move || crate::pixel::encode_png_rgb(w, h, &rgb))
+                        .await
+                        .map_err(|e| e.to_string())??;
+                    let mut guard2 = self.conn.lock().await;
+                    if let Some(c2) = guard2.as_mut() {
+                        if c2.frame_gen == gen {
+                            c2.cached_png = Some((gen, png.clone()));
+                        }
+                    }
+                    return Ok((w, h, png, false));
+                }
                 Err(e) => {
                     *guard = None;
                     last_err = e;
@@ -563,6 +614,57 @@ impl PersistentVncClient {
             }
         }
         Err(last_err)
+    }
+
+    async fn capture_inner(&self, incremental: bool, wait_dirty: bool) -> Result<(u32, u32, Vec<u8>, u64), String> {
+        let mut guard = self.conn.lock().await;
+        let mut last_err = String::new();
+        for _attempt in 0..2 {
+            if guard.is_none() {
+                let conn = VncConn::connect(&self.host, self.port).await?;
+                *guard = Some(conn);
+            }
+            let conn = guard.as_mut().expect("VNC connected");
+            match conn.sync_frame(incremental, wait_dirty).await {
+                Ok(()) => return Ok((conn.width, conn.height, conn.rgb.clone(), conn.frame_gen)),
+                Err(e) => {
+                    *guard = None;
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+}
+
+impl VncConn {
+    async fn sync_frame(&mut self, incremental: bool, wait_dirty: bool) -> Result<(), String> {
+        if !self.has_full_frame || !incremental {
+            self.request_update(false).await?;
+            self.read_update(None).await?;
+            // Immediately arm incremental dirty-rect notifications for subsequent captures.
+            let _ = self.request_update(true).await;
+            self.pending_inc = true;
+            return Ok(());
+        }
+        if !self.pending_inc {
+            self.request_update(true).await?;
+            self.pending_inc = true;
+        }
+        let first_wait = if wait_dirty { VNC_INCREMENTAL_POLL_MS } else { 5 };
+        if self.read_update(Some(first_wait)).await? {
+            // Re-arm and drain up to 2 coalesced follow-up dirty rects non-blockingly.
+            let _ = self.request_update(true).await;
+            self.pending_inc = true;
+            for _ in 0..2 {
+                if !self.read_update(Some(2)).await? {
+                    break;
+                }
+                let _ = self.request_update(true).await;
+                self.pending_inc = true;
+            }
+        }
+        Ok(())
     }
 }
 
