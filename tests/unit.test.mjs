@@ -9693,6 +9693,7 @@ test("5-OS perception normalization: off-screen filter, Windows idle desktop for
   assert.equal(iosLogs.platform, "ios");
   assert.equal(iosLogs.crashes, 1);
   assert.equal(countLogCrashes({ ok: true, entries: ["Crash report /tmp/a.ips", "crashed word ignored"] }, "ios").crashes, 1);
+  assert.equal(countLogCrashes({ ok: true, entries: ["== no crash recorded for Preferences (this boot or the last)"] }, "ios").crashes, 0);
 
   const winNet = normalizeNetworkResult({ ok: true, platform: "windows", connections: '[{"LocalPort":49678,"RemotePort":443}]' }, "windows");
   assert.equal(winNet.count, 1);

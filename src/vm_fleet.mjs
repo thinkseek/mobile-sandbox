@@ -2176,11 +2176,24 @@ export function createVmFleetManager(opts = {}) {
         };
       }
       if (action === "processes") {
-        const r = await runShell("ps -A -o PID,RSS,NAME | head -n 40", 8000);
-        const procs = r.stdout.trim().split(/\r?\n/).slice(1).map((l) => {
-          const p = l.trim().split(/\s+/);
-          return p.length >= 3 ? { pid: Number(p[0]), mem_mb: Math.round(Number(p[1]) / 1024), name: p.slice(2).join(" ") } : { raw: l };
-        });
+        const r = await runShell("ps -A -o PID,RSS,NAME", 8000);
+        const rows = [];
+        for (const rawLine of r.stdout.trim().split(/\r?\n/).slice(1)) {
+          const l = rawLine.trim();
+          if (!l) continue;
+          const p = l.split(/\s+/);
+          if (p.length >= 3) {
+            const pid = Number(p[0]);
+            const memKb = Number(p[1]) || 0;
+            const name = p.slice(2).join(" ");
+            if (memKb <= 0 && name.startsWith("[") && name.endsWith("]")) continue;
+            rows.push({ memKb, item: { pid, mem_mb: Math.round(memKb / 1024), name } });
+          } else {
+            rows.push({ memKb: -1, item: { raw: l } });
+          }
+        }
+        rows.sort((a, b) => b.memKb - a.memKb);
+        const procs = rows.slice(0, 200).map((r2) => r2.item);
         return { ok: true, platform: "android", serial: t.serial, count: procs.length, processes: procs, transport: r.transport };
       }
       if (action === "apps") {

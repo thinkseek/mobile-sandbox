@@ -23,10 +23,16 @@ pub struct SlotBaseline {
 }
 
 const CRASH_PATTERN: &str = r"(?i)(?:\b(?:FATAL EXCEPTION|ANR in|EXC_BAD_ACCESS|EXC_CRASH|SIGABRT|SIGSEGV|SIGBUS|Termination Reason|Fatal error|Assertion failure|Terminating app due to uncaught exception|Application Error|Faulting application|segfault|core dumped|Out of memory|Crash)\b|\.ips\b)";
+const NO_CRASH_BANNER_PATTERN: &str = r"(?i)(?:^\s*==\s*no\s+crash\b|\bno\s+crash(?:es)?\s+(?:recorded|found|detected)\b)";
 
 fn crash_log_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(CRASH_PATTERN).expect("valid crash regex"))
+}
+
+fn no_crash_banner_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(NO_CRASH_BANNER_PATTERN).expect("valid no-crash banner regex"))
 }
 
 fn numeric_field(obj: &Value, key: &str) -> Option<i32> {
@@ -68,7 +74,11 @@ pub fn count_log_crashes(platform: &str, logs_val: &Value) -> i32 {
         }
     }
     let re = crash_log_re();
-    let scanned = lines.iter().filter(|l| re.is_match(l)).count() as i32;
+    let ignore = no_crash_banner_re();
+    let scanned = lines
+        .iter()
+        .filter(|l| !ignore.is_match(l) && re.is_match(l))
+        .count() as i32;
     let _ = platform;
     scanned.saturating_add(anrs)
 }
@@ -724,6 +734,16 @@ mod tests {
             ]
         });
         assert_eq!(count_log_crashes("linux", &cross_os), 4);
+        // x86Sim clean-boot status banner must not trigger a false-positive crash
+        let ios_clean = json!({
+            "ok": true,
+            "entries": [
+                "== com.apple.Preferences (device-a64-ios-1, executable Preferences)",
+                "== no crash recorded for Preferences (this boot or the last)",
+                "== no os_log of Preferences stored in the last hour"
+            ]
+        });
+        assert_eq!(count_log_crashes("ios", &ios_clean), 0);
     }
 
     #[test]

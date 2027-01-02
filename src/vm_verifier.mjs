@@ -16,6 +16,7 @@ import {
 import { shellQuote } from "./driver_x86sim.mjs";
 
 const CRASH_LOG_RE = /(?:\b(?:FATAL EXCEPTION|ANR in|EXC_BAD_ACCESS|EXC_CRASH|SIGABRT|SIGSEGV|SIGBUS|Termination Reason|Fatal error|Assertion failure|Terminating app due to uncaught exception|Application Error|Faulting application|segfault|core dumped|Out of memory|Crash)\b|\.ips\b)/i;
+const NO_CRASH_BANNER_RE = /(?:^\s*==\s*no\s+crash\b|\bno\s+crash(?:es)?\s+(?:recorded|found|detected)\b)/i;
 
 export function countLogCrashes(logRes, platform = "") {
   if (!logRes || typeof logRes !== "object") return { ok: false, crashes: 0, anrs: 0 };
@@ -35,7 +36,7 @@ export function countLogCrashes(logRes, platform = "") {
   }
   let crashes = 0;
   for (const line of lines) {
-    if (line && CRASH_LOG_RE.test(line)) crashes += 1;
+    if (line && !NO_CRASH_BANNER_RE.test(line) && CRASH_LOG_RE.test(line)) crashes += 1;
   }
   return { ok: true, crashes, anrs, scanned: platform === "ios" ? "ios-log-regex" : "generic-log-regex" };
 }
