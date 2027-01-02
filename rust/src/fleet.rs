@@ -11,6 +11,10 @@ use base64::Engine as _;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::cairn_verified::{
+    mobile_sandbox_classify_slot_usage, mobile_sandbox_decide_status_cache,
+    MobileSandboxSlotUsageClass, MobileSandboxStatusCacheDecision,
+};
 use crate::driver_android::{
     adb_exec, parse_resumed_activity, probe_android_host, scan_crashes_and_anrs, validate_remote_path,
     EmulatorGrpcClient, PersistentAdbShell,
@@ -1232,15 +1236,20 @@ impl FleetInner {
             };
             let active_conns = estab.get(&grpc_p).copied().unwrap_or(0);
             let booting = !adb_online.contains(&format!("emulator-{adb_p}")) && state == "active";
-            let busy_cpu = is_online(&state) && cpu >= BUSY_CPU_THRESHOLD_PCT;
-            let usage = if active_conns > 0 {
-                format!("BUSY({active_conns} conn)")
-            } else if busy_cpu {
-                format!("BUSY({}% CPU)", cpu.round() as i64)
-            } else if booting {
-                "BOOTING".to_string()
-            } else {
-                "IDLE".to_string()
+            let cpu_tenths = (cpu.max(0.0).min(2_000_000.0) * 10.0).floor() as i32;
+            let usage = match mobile_sandbox_classify_slot_usage(
+                is_online(&state),
+                false,
+                booting,
+                active_conns as i32,
+                cpu_tenths,
+            ) {
+                MobileSandboxSlotUsageClass::ActiveConn => format!("BUSY({active_conns} conn)"),
+                MobileSandboxSlotUsageClass::ExtraLabel => "BOOTING".to_string(),
+                MobileSandboxSlotUsageClass::BusyCpu => format!("BUSY({}% CPU)", cpu.round() as i64),
+                MobileSandboxSlotUsageClass::Leased
+                | MobileSandboxSlotUsageClass::Idle
+                | MobileSandboxSlotUsageClass::Offline => "IDLE".to_string(),
             };
             slots.push(
                 SlotBuilder {
@@ -1280,14 +1289,20 @@ impl FleetInner {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("iPhone 17 Pro");
-            let usage = if !extra.is_empty() {
-                extra
-            } else if is_online(&state) && cpu >= BUSY_CPU_THRESHOLD_PCT {
-                format!("BUSY({}% CPU)", cpu.round() as i64)
-            } else if is_online(&state) {
-                "IDLE".to_string()
-            } else {
-                state.clone()
+            let cpu_tenths = (cpu.max(0.0).min(2_000_000.0) * 10.0).floor() as i32;
+            let usage = match mobile_sandbox_classify_slot_usage(
+                is_online(&state),
+                false,
+                !extra.is_empty(),
+                0,
+                cpu_tenths,
+            ) {
+                MobileSandboxSlotUsageClass::ExtraLabel => extra,
+                MobileSandboxSlotUsageClass::BusyCpu => format!("BUSY({}% CPU)", cpu.round() as i64),
+                MobileSandboxSlotUsageClass::Idle => "IDLE".to_string(),
+                MobileSandboxSlotUsageClass::Leased
+                | MobileSandboxSlotUsageClass::ActiveConn
+                | MobileSandboxSlotUsageClass::Offline => state.clone(),
             };
             slots.push(
                 SlotBuilder {
@@ -1319,12 +1334,14 @@ impl FleetInner {
             let cpu = (cpu * 10.0).round() / 10.0;
             let ram = payload_f64(&dev, "memory_mb").unwrap_or(0.0).round() as u64;
             let dev_os = dev.get("os").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("macOS 27.3.1");
-            let usage = if is_online(&state) && cpu >= BUSY_CPU_THRESHOLD_PCT {
-                format!("BUSY({}% CPU)", cpu.round() as i64)
-            } else if is_online(&state) {
-                "IDLE".to_string()
-            } else {
-                state.clone()
+            let cpu_tenths = (cpu.max(0.0).min(2_000_000.0) * 10.0).floor() as i32;
+            let usage = match mobile_sandbox_classify_slot_usage(is_online(&state), false, false, 0, cpu_tenths) {
+                MobileSandboxSlotUsageClass::BusyCpu => format!("BUSY({}% CPU)", cpu.round() as i64),
+                MobileSandboxSlotUsageClass::Idle => "IDLE".to_string(),
+                MobileSandboxSlotUsageClass::Leased
+                | MobileSandboxSlotUsageClass::ActiveConn
+                | MobileSandboxSlotUsageClass::ExtraLabel
+                | MobileSandboxSlotUsageClass::Offline => state.clone(),
             };
             slots.push(
                 SlotBuilder {
@@ -1359,19 +1376,24 @@ impl FleetInner {
             let ssh_p = 22200u16.saturating_add(vmid);
             let rdp_p = 33900u16.saturating_add(vmid);
             let vnc_p = 5900u16.saturating_add(vmid);
-            let active_conns = [ssh_p, rdp_p, vnc_p]
+            let active_conns: u32 = [ssh_p, rdp_p, vnc_p]
                 .iter()
                 .map(|p| estab.get(p).copied().unwrap_or(0))
                 .sum();
-            let busy_cpu = is_online(&state) && cpu >= BUSY_CPU_THRESHOLD_PCT;
-            let usage = if active_conns > 0 {
-                format!("ACTIVE({active_conns} conn)")
-            } else if busy_cpu {
-                format!("BUSY({}% CPU)", cpu.round() as i64)
-            } else if is_online(&state) {
-                "IDLE".to_string()
-            } else {
-                state.to_uppercase()
+            let cpu_tenths = (cpu.max(0.0).min(2_000_000.0) * 10.0).floor() as i32;
+            let usage = match mobile_sandbox_classify_slot_usage(
+                is_online(&state),
+                false,
+                false,
+                active_conns as i32,
+                cpu_tenths,
+            ) {
+                MobileSandboxSlotUsageClass::ActiveConn => format!("ACTIVE({active_conns} conn)"),
+                MobileSandboxSlotUsageClass::BusyCpu => format!("BUSY({}% CPU)", cpu.round() as i64),
+                MobileSandboxSlotUsageClass::Idle => "IDLE".to_string(),
+                MobileSandboxSlotUsageClass::Leased
+                | MobileSandboxSlotUsageClass::ExtraLabel
+                | MobileSandboxSlotUsageClass::Offline => state.to_uppercase(),
             };
             slots.push(
                 SlotBuilder {
@@ -1404,21 +1426,23 @@ impl FleetInner {
             let ssh_p = 22200u16.saturating_add(lv.vmid);
             let rdp_p = 33900u16.saturating_add(lv.vmid);
             let vnc_p = 5900u16.saturating_add(lv.vmid);
-            let active_conns = [ssh_p, rdp_p, vnc_p]
+            let active_conns: u32 = [ssh_p, rdp_p, vnc_p]
                 .iter()
                 .map(|p| estab.get(p).copied().unwrap_or(0))
                 .sum();
-            let busy_cpu = is_online(&state) && cpu >= BUSY_CPU_THRESHOLD_PCT;
-            let usage = if active_conns > 0 {
-                format!("ACTIVE({active_conns} conn)")
-            } else if !lv.role.is_empty() {
-                lv.role.clone()
-            } else if busy_cpu {
-                format!("BUSY({}% CPU)", cpu.round() as i64)
-            } else if is_online(&state) {
-                "IDLE".to_string()
-            } else {
-                state.to_uppercase()
+            let cpu_tenths = (cpu.max(0.0).min(2_000_000.0) * 10.0).floor() as i32;
+            let usage = match mobile_sandbox_classify_slot_usage(
+                is_online(&state),
+                false,
+                !lv.role.is_empty(),
+                active_conns as i32,
+                cpu_tenths,
+            ) {
+                MobileSandboxSlotUsageClass::ActiveConn => format!("ACTIVE({active_conns} conn)"),
+                MobileSandboxSlotUsageClass::ExtraLabel => lv.role.clone(),
+                MobileSandboxSlotUsageClass::BusyCpu => format!("BUSY({}% CPU)", cpu.round() as i64),
+                MobileSandboxSlotUsageClass::Idle => "IDLE".to_string(),
+                MobileSandboxSlotUsageClass::Leased | MobileSandboxSlotUsageClass::Offline => state.to_uppercase(),
             };
             slots.push(
                 SlotBuilder {
@@ -1489,29 +1513,34 @@ impl FleetInner {
     async fn get_fleet_status_impl(self: &Arc<Self>, fresh: bool) -> FleetStatusReport {
         let now = now_ms();
         self.last_status_read_ms.store(now, Ordering::Relaxed);
-        if !fresh {
-            let cached = self.status_cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let cached = self.status_cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let age_ms = cached.as_ref().map(|c| now.saturating_sub(c.at_ms) as i64).unwrap_or(-1);
+        let cache_decision = mobile_sandbox_decide_status_cache(
+            cached.is_some(),
+            age_ms,
+            fresh,
+            STATUS_CACHE_TTL_MS as i64,
+            STATUS_MAX_STALE_MS as i64,
+        );
+        if cache_decision != MobileSandboxStatusCacheDecision::SyncRefresh {
             if let Some(c) = cached {
-                let age_ms = now.saturating_sub(c.at_ms);
-                if age_ms <= STATUS_MAX_STALE_MS {
-                    if age_ms > STATUS_CACHE_TTL_MS {
-                        if self
-                            .status_refresh_inflight
-                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                        {
-                            let inner = self.clone();
-                            tokio::spawn(async move {
-                                let _ = inner.compute_fleet_status().await;
-                                inner.status_refresh_inflight.store(false, Ordering::SeqCst);
-                            });
-                        }
+                if cache_decision == MobileSandboxStatusCacheDecision::StaleWhileRevalidate {
+                    if self
+                        .status_refresh_inflight
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        let inner = self.clone();
+                        tokio::spawn(async move {
+                            let _ = inner.compute_fleet_status().await;
+                            inner.status_refresh_inflight.store(false, Ordering::SeqCst);
+                        });
                     }
-                    let mut report = c.report;
-                    overlay_leases(&mut report, Path::new(&self.config.leases_file));
-                    report.cached = true;
-                    return report;
                 }
+                let mut report = c.report;
+                overlay_leases(&mut report, Path::new(&self.config.leases_file));
+                report.cached = true;
+                return report;
             }
         }
         let _guard = self.status_compute_lock.lock().await;
@@ -7760,5 +7789,41 @@ mod tests {
         // Within SWR window (<= STATUS_MAX_STALE_MS), cached report is still served immediately.
         let cached = mgr.get_fleet_status(false).await;
         assert!(cached.cached);
+    }
+
+    #[test]
+    fn cairn_dual_runtime_fleet_and_lease_boundaries() {
+        use crate::cairn_verified::{
+            mobile_sandbox_decide_lease_access, mobile_sandbox_decide_lease_claim,
+            mobile_sandbox_decide_lease_release, MobileSandboxLeaseAccessDecision,
+            MobileSandboxLeaseClaimStatus, MobileSandboxLeaseReleaseDecision,
+        };
+        assert_eq!(
+            mobile_sandbox_classify_slot_usage(true, false, false, 0, 1199),
+            MobileSandboxSlotUsageClass::Idle
+        );
+        assert_eq!(
+            mobile_sandbox_classify_slot_usage(true, false, false, 0, 1200),
+            MobileSandboxSlotUsageClass::BusyCpu
+        );
+        assert_eq!(
+            mobile_sandbox_decide_status_cache(true, 30_000, false, 2_500, 30_000),
+            MobileSandboxStatusCacheDecision::StaleWhileRevalidate
+        );
+        assert_eq!(
+            mobile_sandbox_decide_status_cache(true, 30_001, false, 2_500, 30_000),
+            MobileSandboxStatusCacheDecision::SyncRefresh
+        );
+        let c = mobile_sandbox_decide_lease_claim(false, false, false, 99_999);
+        assert_eq!(c.status, MobileSandboxLeaseClaimStatus::AllowClaim);
+        assert_eq!(c.clamped_ttl_min, 1_440);
+        assert_eq!(
+            mobile_sandbox_decide_lease_release(true, false, false, false),
+            MobileSandboxLeaseReleaseDecision::RejectOwnerRequired
+        );
+        assert_eq!(
+            mobile_sandbox_decide_lease_access(true, true, false),
+            MobileSandboxLeaseAccessDecision::DenyClaimed
+        );
     }
 }

@@ -1,5 +1,10 @@
 #![allow(dead_code)]
 
+use crate::cairn_verified::{
+    mobile_sandbox_decide_lease_access, mobile_sandbox_decide_lease_claim,
+    mobile_sandbox_decide_lease_release, MobileSandboxLeaseAccessDecision,
+    MobileSandboxLeaseClaimStatus, MobileSandboxLeaseReleaseDecision,
+};
 use crate::types::{now_iso, now_ms, ApiError, FleetConfig, FleetStatusReport, Lease};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -507,17 +512,20 @@ pub fn claim_slot(
     if clean_by.is_empty() {
         return Err(ApiError::bad_request("missing_owner", "slot claim requires --by <owner>"));
     }
-    let ttl = match ttl_min {
+    let ttl_raw = match ttl_min {
         None => 120.0,
         Some(v) => {
             if !v.is_finite() || v <= 0.0 {
-                return Err(ApiError::bad_request(
-                    "invalid_ttl",
-                    "ttl_min must be a positive number",
-                ));
+                0.0
+            } else {
+                v
             }
-            v.min(1440.0)
         }
+    };
+    let ttl_i32 = if ttl_raw <= 0.0 {
+        0
+    } else {
+        ttl_raw.ceil().min(i32::MAX as f64) as i32
     };
     let clean_purpose: String = purpose
         .unwrap_or("")
@@ -534,11 +542,26 @@ pub fn claim_slot(
     let _guard = acquire_lease_lock(&leases_file)?;
     let now = now_ms();
     let mut data = load_leases(&leases_file, now, true)?;
-    if let Some(cur) = data.get(clean_slot) {
-        if cur.by != clean_by && !force {
-            return Err(slot_claimed_err(clean_slot, cur));
+    let cur = data.get(clean_slot);
+    let decision = mobile_sandbox_decide_lease_claim(
+        cur.is_some(),
+        cur.is_some_and(|c| c.by == clean_by),
+        force,
+        ttl_i32,
+    );
+    match decision.status {
+        MobileSandboxLeaseClaimStatus::RejectInvalidTtl => {
+            return Err(ApiError::bad_request(
+                "invalid_ttl",
+                "ttl_min must be a positive number",
+            ));
         }
+        MobileSandboxLeaseClaimStatus::RejectClaimed => {
+            return Err(slot_claimed_err(clean_slot, cur.expect("existing lease")));
+        }
+        MobileSandboxLeaseClaimStatus::AllowClaim => {}
     }
+    let ttl = ttl_raw.min(decision.clamped_ttl_min as f64);
     let lease = Lease {
         slot: clean_slot.to_string(),
         by: clean_by.to_string(),
@@ -566,28 +589,36 @@ pub fn release_slot(
         ));
     }
     let clean_by = by.trim();
-    if !force && clean_by.is_empty() {
-        return Err(ApiError::conflict(
-            "lease_owner_required",
-            "release requires --by <owner> or --force",
-        ));
-    }
-
     let leases_file = PathBuf::from(&cfg.leases_file);
     let _guard = acquire_lease_lock(&leases_file)?;
     let now = now_ms();
     let mut data = load_leases(&leases_file, now, true)?;
-    let Some(cur) = data.get(clean_slot).cloned() else {
-        return Ok(json!({
-            "ok": true,
-            "status": 200,
-            "slot": clean_slot,
-            "released": false,
-            "already_free": true,
-        }));
-    };
-    if !force && cur.by != clean_by {
-        return Err(slot_claimed_err(clean_slot, &cur));
+    let cur = data.get(clean_slot).cloned();
+    match mobile_sandbox_decide_lease_release(
+        cur.is_some(),
+        !clean_by.is_empty(),
+        cur.as_ref().is_some_and(|c| c.by == clean_by),
+        force,
+    ) {
+        MobileSandboxLeaseReleaseDecision::RejectOwnerRequired => {
+            return Err(ApiError::conflict(
+                "lease_owner_required",
+                "release requires --by <owner> or --force",
+            ));
+        }
+        MobileSandboxLeaseReleaseDecision::AlreadyFree => {
+            return Ok(json!({
+                "ok": true,
+                "status": 200,
+                "slot": clean_slot,
+                "released": false,
+                "already_free": true,
+            }));
+        }
+        MobileSandboxLeaseReleaseDecision::RejectOwnerMismatch => {
+            return Err(slot_claimed_err(clean_slot, &cur.expect("existing lease")));
+        }
+        MobileSandboxLeaseReleaseDecision::Release => {}
     }
     data.remove(clean_slot);
     save_leases_atomic(&leases_file, &data)?;
@@ -606,14 +637,18 @@ pub fn check_lease_access(cfg: &FleetConfig, slot: &str, owner: &str) -> Result<
     }
     let leases_file = PathBuf::from(&cfg.leases_file);
     let leases = load_leases(&leases_file, now_ms(), true)?;
-    let Some(cur) = leases.get(clean_slot) else {
-        return Ok(());
-    };
+    let cur = leases.get(clean_slot);
     let clean_owner = owner.trim();
-    if !clean_owner.is_empty() && cur.by == clean_owner {
-        return Ok(());
+    match mobile_sandbox_decide_lease_access(
+        cur.is_some(),
+        !clean_owner.is_empty(),
+        cur.is_some_and(|c| c.by == clean_owner),
+    ) {
+        MobileSandboxLeaseAccessDecision::AllowAccess => Ok(()),
+        MobileSandboxLeaseAccessDecision::DenyClaimed => {
+            Err(slot_claimed_err(clean_slot, cur.expect("existing lease")))
+        }
     }
-    Err(slot_claimed_err(clean_slot, cur))
 }
 
 pub fn overlay_leases(report: &mut FleetStatusReport, leases_file: &Path) {
