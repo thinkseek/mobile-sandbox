@@ -9692,6 +9692,14 @@ test("5-OS perception normalization: off-screen filter, Windows idle desktop for
   }, "ios");
   assert.equal(iosLogs.platform, "ios");
   assert.equal(iosLogs.crashes, 1);
+  const linuxStaleCountLogs = normalizeLogsResult({
+    ok: true,
+    count: 45,
+    crashes: 0,
+    entries: ["2027-01-02T07:00:00Z ok", "2027-01-02T07:01:00Z done"],
+  }, "linux");
+  assert.equal(linuxStaleCountLogs.platform, "linux");
+  assert.equal(linuxStaleCountLogs.count, 2);
   assert.equal(countLogCrashes({ ok: true, entries: ["Crash report /tmp/a.ips", "crashed word ignored"] }, "ios").crashes, 1);
   assert.equal(countLogCrashes({ ok: true, entries: ["== no crash recorded for Preferences (this boot or the last)"] }, "ios").crashes, 0);
 
@@ -9791,4 +9799,99 @@ test("Cairn dual-runtime proof SHA-256 integrity & unified fleet/lease boundarie
   assert.equal(mod.mobile_sandbox_decide_lease_release(true, true, false, false), mod.MobileSandboxLeaseReleaseDecision.RejectOwnerMismatch);
   assert.equal(mod.mobile_sandbox_decide_lease_access(true, true, false), mod.MobileSandboxLeaseAccessDecision.DenyClaimed);
   assert.equal(mod.mobile_sandbox_decide_lease_access(true, true, true), mod.MobileSandboxLeaseAccessDecision.AllowAccess);
+});
+
+test("Windows & Linux desktop agents route /apps and /network over HTTP with legacy fallback", async () => {
+  const { createVmFleetManager } = await import("../src/vm_fleet.mjs");
+  let winAgentMode = "modern";
+  let linAgentMode = "modern";
+  const seenUrls = [];
+  const fleet = createVmFleetManager({
+    winDesktopPreferAgent: true,
+    linuxDesktopPreferAgent: true,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      seenUrls.push(u);
+      if (u.includes(":17721/apps")) {
+        return new Response(
+          JSON.stringify(winAgentMode === "modern"
+            ? { ok: true, platform: "windows", count: 2, apps: [{ name: "Notepad", source: "system" }, { name: "Edge", source: "start_menu" }] }
+            : { ok: false, error: "not_found" }),
+          { status: winAgentMode === "modern" ? 200 : 404 },
+        );
+      }
+      if (u.includes(":17721/network")) {
+        return new Response(
+          JSON.stringify(winAgentMode === "modern"
+            ? { ok: true, platform: "windows", count: 1, connections: [{ state: "Listen", local_address: "0.0.0.0", local_port: 17777, remote_address: "", remote_port: 0 }] }
+            : { ok: false, error: "not_found" }),
+          { status: winAgentMode === "modern" ? 200 : 404 },
+        );
+      }
+      if (u.includes(":17721/processes")) {
+        return new Response(JSON.stringify({ ok: true, gui: [{ pid: 42, name: "explorer" }], top: [{ pid: 42, name: "explorer" }] }), { status: 200 });
+      }
+      if (u.includes(":17711/apps")) {
+        return new Response(
+          JSON.stringify(linAgentMode === "modern"
+            ? { ok: true, platform: "linux", count: 2, apps: [{ name: "Chromium", desktop_id: "chromium" }, { name: "Terminal", desktop_id: "xfce4-terminal" }] }
+            : { ok: false, error: "not_found" }),
+          { status: linAgentMode === "modern" ? 200 : 404 },
+        );
+      }
+      if (u.includes(":17711/network")) {
+        return new Response(
+          JSON.stringify(linAgentMode === "modern"
+            ? { ok: true, platform: "linux", count: 1, connections: ["LISTEN 0 5 0.0.0.0:17711 0.0.0.0:*"] }
+            : { ok: false, error: "not_found" }),
+          { status: linAgentMode === "modern" ? 200 : 404 },
+        );
+      }
+      if (u.includes(":17711/processes")) {
+        return new Response(JSON.stringify({ ok: true, top: [{ pid: 735, name: "xfdesktop" }] }), { status: 200 });
+      }
+      if (u.includes(":17711/exec")) {
+        return new Response(JSON.stringify({ ok: true, exitCode: 0, stdout: "ESTAB 0 0 10.0.2.15:22 10.0.2.2:55555\n", stderr: "" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: false, error: "unexpected" }), { status: 404 });
+    },
+    execFileImpl: async () => ({ stdout: '[{"LocalPort":17777,"RemotePort":55555}]', stderr: "" }),
+  });
+  try {
+    const wApps = await fleet.execSlotAction("win11-21", { action: "apps" });
+    assert.equal(wApps.transport, "win-agent-http");
+    assert.equal(wApps.count, 2);
+    assert.equal(wApps.apps[0].name, "Notepad");
+
+    const wNet = await fleet.execSlotAction("win11-21", { action: "network" });
+    assert.equal(wNet.transport, "win-agent-http");
+    assert.equal(wNet.count, 1);
+    assert.equal(wNet.connections[0].local_port, 17777);
+
+    const lApps = await fleet.execSlotAction("linux-11", { action: "apps" });
+    assert.equal(lApps.transport, "linux-agent-http");
+    assert.equal(lApps.count, 2);
+    assert.equal(lApps.apps[0].name, "Chromium");
+
+    const lNet = await fleet.execSlotAction("linux-11", { action: "network" });
+    assert.equal(lNet.transport, "linux-agent-http");
+    assert.equal(lNet.count, 1);
+
+    // Older guest agents returning 404 transparently fall back to /processes and SSH/exec
+    winAgentMode = "legacy";
+    linAgentMode = "legacy";
+    const wAppsFb = await fleet.execSlotAction("win11-21", { action: "apps" });
+    assert.equal(wAppsFb.apps[0].name, "explorer");
+    const wNetFb = await fleet.execSlotAction("win11-21", { action: "network" });
+    assert.equal(wNetFb.count, 1);
+    assert.equal(wNetFb.connections[0].LocalPort, 17777);
+
+    const lAppsFb = await fleet.execSlotAction("linux-11", { action: "apps" });
+    assert.equal(lAppsFb.apps[0].name, "xfdesktop");
+    const lNetFb = await fleet.execSlotAction("linux-11", { action: "network" });
+    assert.equal(lNetFb.count, 1);
+    assert.ok(seenUrls.some((u) => u.includes(":17721/network")) && seenUrls.some((u) => u.includes(":17711/network")));
+  } finally {
+    await fleet.close?.();
+  }
 });

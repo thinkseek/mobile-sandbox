@@ -833,7 +833,7 @@ fn normalize_logs_value(res: &mut Value, platform: &str) {
             let count = entries.len();
             obj.insert("entries".into(), Value::Array(entries));
             obj.insert("count".into(), json!(count));
-        } else if !obj.get("count").map(Value::is_number).unwrap_or(false) {
+        } else {
             let count = obj.get("entries").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
             obj.insert("count".into(), json!(count));
         }
@@ -3980,7 +3980,17 @@ impl FleetInner {
                 let ln = (payload_f64(payload, "lines").unwrap_or(20.0).trunc() as i64).clamp(1, 100);
                 call("GET", format!("/logs?lines={ln}"), None, 12_000).await
             }
-            "processes" | "apps" => call("GET", "/processes".into(), None, 12_000).await,
+            "apps" => {
+                if let Ok(r) = self.win_desktop_call(slot, t, "GET", "/apps", None, 12_000).await {
+                    if r.get("ok").and_then(Value::as_bool) == Some(true)
+                        && r.get("apps").map(Value::is_array).unwrap_or(false)
+                    {
+                        return Ok(r);
+                    }
+                }
+                call("GET", "/processes".into(), None, 12_000).await
+            }
+            "processes" => call("GET", "/processes".into(), None, 12_000).await,
             "clipboard" => {
                 let c_act = resolve_clipboard_op(subaction, mode, payload);
                 if c_act == "set" {
@@ -4110,6 +4120,13 @@ impl FleetInner {
                 }
             }
             "network" => {
+                if let Ok(r) = self.win_desktop_call(slot, t, "GET", "/network", None, 12_000).await {
+                    if r.get("ok").and_then(Value::as_bool) == Some(true)
+                        && r.get("connections").map(Value::is_array).unwrap_or(false)
+                    {
+                        return Ok(r);
+                    }
+                }
                 let cmd = "(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Select-Object -First 25 LocalAddress,LocalPort,RemoteAddress,RemotePort) | ConvertTo-Json -Compress";
                 let r = self.exec_command(slot, t, cmd).await?;
                 let conns = r.get("stdout").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -4225,7 +4242,20 @@ impl FleetInner {
                 }
                 ui(vec!["logs".into(), "--lines".into(), ln.to_string()]).await
             }
-            "processes" | "apps" => {
+            "apps" => {
+                if let Some(r) = self.linux_desktop_call(slot, t, "GET", "/apps", None, 12_000).await {
+                    if r.get("ok").and_then(Value::as_bool) == Some(true)
+                        && r.get("apps").map(Value::is_array).unwrap_or(false)
+                    {
+                        return Ok(r);
+                    }
+                }
+                if let Some(r) = self.linux_desktop_call(slot, t, "GET", "/processes", None, 12_000).await {
+                    return Ok(r);
+                }
+                ui(vec!["apps".into()]).await
+            }
+            "processes" => {
                 if let Some(r) = self.linux_desktop_call(slot, t, "GET", "/processes", None, 12_000).await {
                     return Ok(r);
                 }
@@ -4535,8 +4565,15 @@ impl FleetInner {
                 ui(vec!["key".into(), "--key".into(), "super".into()]).await
             }
             "network" => {
+                if let Some(r) = self.linux_desktop_call(slot, t, "GET", "/network", None, 12_000).await {
+                    if r.get("ok").and_then(Value::as_bool) == Some(true)
+                        && r.get("connections").map(Value::is_array).unwrap_or(false)
+                    {
+                        return Ok(r);
+                    }
+                }
                 let r = self
-                    .exec_command(slot, t, "ss -Htnp state established | head -n 25")
+                    .exec_command(slot, t, "ss -Htan | head -n 40")
                     .await?;
                 let conns = r.get("stdout").and_then(Value::as_str).unwrap_or("").trim().to_string();
                 Ok(json!({
@@ -8027,7 +8064,7 @@ mod tests {
         assert_eq!(linux_procs["count"], 2);
         assert_eq!(linux_procs["processes"][1]["wm_class"], "mousepad");
 
-        // 5-OS logs contract: iOS computes numeric crashes & platform while preserving entries/count.
+        // 5-OS logs contract: iOS computes numeric crashes & platform, and count always reconciles with entries.len().
         let mut ios_logs = json!({
             "ok": true,
             "phone": "ios-1",
@@ -8038,6 +8075,16 @@ mod tests {
         assert_eq!(ios_logs["platform"], "ios");
         assert_eq!(ios_logs["crashes"], 1);
         assert_eq!(ios_logs["count"], 2);
+
+        let mut linux_stale_count_logs = json!({
+            "ok": true,
+            "count": 45,
+            "crashes": 0,
+            "entries": ["2027-01-02T07:00:00Z ok", "2027-01-02T07:01:00Z done"]
+        });
+        normalize_logs_value(&mut linux_stale_count_logs, "linux");
+        assert_eq!(linux_stale_count_logs["platform"], "linux");
+        assert_eq!(linux_stale_count_logs["count"], 2);
 
         // 5-OS network contract: Windows parses PowerShell JSON string (array & single object), Linux splits lines, iOS empty notice -> [].
         let mut win_net = json!({"ok": true, "platform": "windows", "connections": "[{\"LocalPort\":49678,\"RemotePort\":443}]"});

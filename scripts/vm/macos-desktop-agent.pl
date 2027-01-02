@@ -299,8 +299,12 @@ sub get_processes {
 }
 
 sub get_network {
-    my (undef, $out) = run_cmd("lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | head -n 30; netstat -anp tcp 2>/dev/null | grep -E 'LISTEN|ESTABLISHED' | head -n 25", undef, 4);
+    my (undef, $out) = run_cmd("/usr/sbin/lsof -nP -iTCP 2>/dev/null | tail -n +2 | head -n 40", undef, 4);
     my @lines = grep { /\S/ } split /\r?\n/, utf8_str($out);
+    if (!@lines) {
+        my (undef, $ns) = run_cmd("/usr/sbin/netstat -anp tcp 2>/dev/null | grep -E 'LISTEN|ESTABLISHED' | head -n 30", undef, 4);
+        @lines = grep { /\S/ } split /\r?\n/, utf8_str($ns);
+    }
     return { ok => JSON::PP::true, platform => "macos", count => scalar(@lines), connections => \@lines };
 }
 

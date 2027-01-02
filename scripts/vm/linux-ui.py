@@ -521,16 +521,107 @@ def cmd_launch(args):
         return {"ok": False, "error": str(exc)}
 
 
+_APPS_CACHE = (0.0, None)
+
+
 def cmd_logs(args):
     n = max(1, min(100, args.lines))
+    raw_lines = []
     rc, out, _ = run_out(["journalctl", "--user", "-n", str(n), "--no-pager", "-o", "short-iso"], timeout=5.0)
-    lines = [l for l in out.splitlines() if l.strip()] if rc == 0 else []
+    if rc == 0:
+        raw_lines.extend(out.splitlines())
     rc2, out2, _ = run_out(["journalctl", "-p", "err..emerg", "-n", str(n), "--no-pager", "-o", "short-iso"], timeout=5.0)
     if rc2 == 0:
-        lines.extend([l for l in out2.splitlines() if l.strip()])
-    crash_re = re.compile(r"segfault|core dumped|SIGSEGV|SIGABRT|Out of memory|killed process", re.I)
-    crashes = sum(1 for l in lines if crash_re.search(l))
-    return {"ok": True, "count": len(lines), "crashes": crashes, "entries": lines[-n:]}
+        raw_lines.extend(out2.splitlines())
+    seen = set()
+    iso_re = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^\s]*)")
+    dedup = []
+    for idx, raw in enumerate(raw_lines):
+        line = raw.strip()
+        if not line or line.startswith("-- Boot ") or line in seen:
+            continue
+        seen.add(line)
+        m = iso_re.match(line)
+        dedup.append((m.group(1) if m else "", idx, line))
+    dedup.sort(key=lambda item: (item[0] == "", item[0], item[1]))
+    entries = [item[2] for item in dedup][-n:]
+    crash_re = re.compile(r"segfault|core dumped|SIGSEGV|SIGABRT|Out of memory|killed process|FATAL EXCEPTION|panic:", re.I)
+    crashes = sum(1 for l in entries if crash_re.search(l))
+    return {"ok": True, "platform": "linux", "count": len(entries), "crashes": crashes, "entries": entries}
+
+
+def cmd_apps(_args):
+    global _APPS_CACHE
+    now = time.monotonic()
+    if _APPS_CACHE[1] is not None and (now - _APPS_CACHE[0]) < 30.0:
+        return _APPS_CACHE[1]
+    apps = []
+    seen = set()
+    dirs = ["/usr/share/applications", os.path.expanduser("~/.local/share/applications")]
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            names = sorted(os.listdir(d))
+        except Exception:
+            continue
+        for fn in names:
+            if not fn.endswith(".desktop"):
+                continue
+            fp = os.path.join(d, fn)
+            try:
+                with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+                    in_entry = False
+                    entry_type = ""
+                    name = ""
+                    exec_cmd = ""
+                    hidden = False
+                    for line in fh:
+                        s = line.strip()
+                        if not s or s.startswith("#"):
+                            continue
+                        if s.startswith("["):
+                            in_entry = (s == "[Desktop Entry]")
+                            continue
+                        if not in_entry or "=" not in s:
+                            continue
+                        k, v = s.split("=", 1)
+                        k = k.strip()
+                        v = v.strip()
+                        if k == "Type":
+                            entry_type = v
+                        elif k == "Name" and not name:
+                            name = v
+                        elif k == "Exec" and not exec_cmd:
+                            exec_cmd = re.sub(r"\s+%[a-zA-Z]", "", v).strip()
+                        elif k in ("NoDisplay", "Hidden") and v.lower() == "true":
+                            hidden = True
+                if hidden or entry_type != "Application" or not name:
+                    continue
+                key = name.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                apps.append({
+                    "name": name,
+                    "desktop_id": fn[:-8],
+                    "exec": exec_cmd,
+                    "path": fp,
+                })
+            except Exception:
+                continue
+    apps.sort(key=lambda a: a["name"].lower())
+    payload = {"ok": True, "platform": "linux", "count": len(apps), "apps": apps}
+    _APPS_CACHE = (now, payload)
+    return payload
+
+
+def cmd_network(_args):
+    rc, out, _ = run_out(["ss", "-Htan"], timeout=4.0)
+    if rc != 0:
+        _, out, _ = run_out(["ss", "-Htnp", "state", "established"], timeout=4.0)
+    conns = [l.strip() for l in out.splitlines() if l.strip()][:40]
+    return {"ok": True, "platform": "linux", "count": len(conns), "connections": conns}
 
 
 def cmd_processes(_args):
@@ -619,6 +710,10 @@ def cmd_serve(args):
                 elif p == "/logs":
                     ln = max(1, min(100, int((qs.get("lines") or ["25"])[0])))
                     self._send(200, cmd_logs(types.SimpleNamespace(lines=ln)))
+                elif p == "/apps":
+                    self._send(200, cmd_apps(None))
+                elif p == "/network":
+                    self._send(200, cmd_network(None))
                 elif p == "/processes":
                     self._send(200, cmd_processes(None))
                 else:
@@ -788,6 +883,12 @@ def main():
     p = sub.add_parser("logs")
     p.add_argument("--lines", type=int, default=25)
     p.set_defaults(fn=cmd_logs)
+
+    p = sub.add_parser("apps")
+    p.set_defaults(fn=cmd_apps)
+
+    p = sub.add_parser("network")
+    p.set_defaults(fn=cmd_network)
 
     p = sub.add_parser("processes")
     p.set_defaults(fn=cmd_processes)
