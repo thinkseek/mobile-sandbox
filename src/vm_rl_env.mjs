@@ -146,7 +146,10 @@ export class MultiOsRlEnvManager {
     this._requireSlotFree(s);
     this.inFlight.add(s);
     try {
-      const actName = String(actionPayload?.action || "").trim().toLowerCase();
+      const flatPayload = (actionPayload?.action && typeof actionPayload.action === "object" && !Array.isArray(actionPayload.action))
+        ? { ...actionPayload, ...actionPayload.action, action: actionPayload.action.action ?? actionPayload.action.type ?? "" }
+        : { ...actionPayload, action: actionPayload?.action ?? actionPayload?.type ?? "" };
+      const actName = String(flatPayload.action || "").trim().toLowerCase();
       if (!actName) throw Object.assign(new Error("RL step requires action"), { status: 400, code: "invalid_action" });
       const agentDone = actName === "done";
       const needHuman = actName === "need_human";
@@ -154,9 +157,9 @@ export class MultiOsRlEnvManager {
 
       let actionRes = { ok: true, action: actName };
       if (!agentDone && !needHuman && !isWait) {
-        actionRes = await this.fleetMgr.execSlotAction(s, actionPayload);
-      } else if (isWait && Number(actionPayload?.ms) > 0) {
-        await new Promise((r) => setTimeout(r, Math.min(3000, Math.max(10, Number(actionPayload.ms)))));
+        actionRes = await this.fleetMgr.execSlotAction(s, flatPayload);
+      } else if (isWait && Number(flatPayload?.ms) > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(3000, Math.max(10, Number(flatPayload.ms)))));
       }
 
       ep.step += 1;
@@ -172,11 +175,13 @@ export class MultiOsRlEnvManager {
       let verifyRes = null;
       let l0TerminalOk = false;
       let crashDetected = false;
-      const verifyCfg = actionPayload?.verify || ep.cfg.verify;
+      let anrDetected = false;
+      const verifyCfg = flatPayload?.verify || ep.cfg.verify;
       if (agentDone && verifyCfg && typeof verifyCfg === "object") {
         verifyRes = await this.fleetMgr.execSlotAction(s, { action: "verify", ...verifyCfg });
         l0TerminalOk = Boolean(verifyRes?.verdict === "pass" && verifyRes?.l0_ok);
         crashDetected = Number(verifyRes?.delta_crashes || 0) > 0;
+        anrDetected = Number(verifyRes?.delta_anrs ?? verifyRes?.checks?.no_crash?.delta_anrs ?? 0) > 0;
       }
 
       // Formal Cairn Z3 episode step transition (prevents over-budget / unverified reward hacking)
@@ -184,7 +189,7 @@ export class MultiOsRlEnvManager {
         step: ep.step,
         max_steps: ep.cfg.max_steps,
         crash_detected: crashDetected,
-        anr_detected: false,
+        anr_detected: anrDetected,
         stale_steps: ep.stale_steps,
         max_stale_steps: ep.cfg.max_stale_steps,
         agent_done: agentDone,

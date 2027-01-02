@@ -9986,3 +9986,132 @@ test("Cairn unified 200ms CPU sampling and vm_rl_env RL_OUTCOME_NAMES enum wirin
   assert.equal(clamped.action, MobileSandboxCpuSampleAction.UpdateSample);
   assert.equal(clamped.pct_tenths, 20_000_000);
 });
+
+test("5-OS logcat banner filtering, Android crash_count propagation, iOS foreground-aware verify logs, and RL nested/ANR parity", async () => {
+  const { readLogcat } = await import("../src/driver_android.mjs");
+  const { createVmFleetManager } = await import("../src/vm_fleet.mjs");
+  const { captureVerifyBaseline, verifySlotWithCairn } = await import("../src/vm_verifier.mjs");
+  const { MultiOsRlEnvManager } = await import("../src/vm_rl_env.mjs");
+
+  // 1. Android readLogcat strips `--------- beginning of ...` banners and enforces lines cap
+  const logOut = await readLogcat({
+    lines: 2,
+    adbShell: {
+      async exec() {
+        return {
+          stdout: [
+            "--------- beginning of main",
+            "01-02 10:00:01 I/A: one",
+            "--------- beginning of system",
+            "01-02 10:00:02 I/B: two",
+            "01-02 10:00:03 I/C: three",
+          ].join("\n"),
+        };
+      },
+    },
+  });
+  assert.deepEqual(logOut.lines, ["01-02 10:00:02 I/B: two", "01-02 10:00:03 I/C: three"]);
+
+  // 2. Node vm_fleet Android logs propagates fatal_count from scanCrashAndAnr into crashes
+  const fakeAdb = async (_bin, args) => {
+    const joined = (args || []).join(" ");
+    if (joined.includes("-b main,system,crash,events")) {
+      return { stdout: "01-02 10:00:01 E/AndroidRuntime: FATAL EXCEPTION: main\n01-02 10:00:02 E/ActivityManager: ANR in com.example.app\n", stderr: "" };
+    }
+    return { stdout: "--------- beginning of main\n01-02 10:00:01 I/App: booted\n01-02 10:00:02 I/App: ready\n", stderr: "" };
+  };
+  const fleet = createVmFleetManager({ useFastPools: false, execFileImpl: fakeAdb });
+  try {
+    const androidLogs = await fleet.execSlotAction("android-a1", { action: "logs", lines: 2 });
+    assert.equal(androidLogs.ok, true);
+    assert.equal(androidLogs.crashes, 1);
+    assert.equal(androidLogs.anrs, 1);
+    assert.equal(androidLogs.count, 2);
+    assert.ok(!androidLogs.entries.some((l) => l.includes("beginning of")));
+  } finally {
+    fleet.close();
+  }
+
+  // 3. iOS logs resolves live foreground front_bundle_id when bundle_id is omitted, and baseline/verify forward crashed app bundle_id
+  const iosDriverCalls = [];
+  const iosFleet = createVmFleetManager({
+    useFastPools: false,
+    iosDriver: {
+      async snapshot(phone) {
+        iosDriverCalls.push(["snapshot", phone]);
+        return { ok: true, front_bundle_id: "com.apple.mobilesafari", elements: [] };
+      },
+      async logs(phone, opts) {
+        iosDriverCalls.push(["logs", phone, opts.bundleId]);
+        return { ok: true, phone, bundle_id: opts.bundleId, entries: ["safari ok"], count: 1 };
+      },
+      close() {},
+    },
+  });
+  try {
+    const fgLogs = await iosFleet.execSlotAction("ios-1", { action: "logs", lines: 5 });
+    assert.equal(fgLogs.ok, true);
+    assert.equal(fgLogs.bundle_id, "com.apple.mobilesafari");
+    assert.deepEqual(iosDriverCalls.at(-1), ["logs", "ios-1", "com.apple.mobilesafari"]);
+  } finally {
+    iosFleet.close();
+  }
+
+  const logCalls = [];
+  const iosExec = async (_slot, payload) => {
+    if (payload.action === "foreground") {
+      return { ok: true, platform: "ios", app: "Safari", bundle_id: "com.apple.mobilesafari", title: "Safari" };
+    }
+    if (payload.action === "logs") {
+      logCalls.push(payload.bundle_id || "");
+      return { ok: true, platform: "ios", bundle_id: payload.bundle_id || "", entries: logCalls.length > 1 ? ["Exception Type: EXC_CRASH (SIGABRT)"] : [] };
+    }
+    return { ok: true };
+  };
+  const base = await captureVerifyBaseline("ios-1", { platform: "ios" }, {
+    execSlotAction: iosExec,
+    captureSlotFrame: async () => ({ frame_hash: "h0" }),
+  });
+  assert.equal(base.foreground?.bundle_id, "com.apple.mobilesafari");
+  assert.equal(logCalls[0], "com.apple.mobilesafari");
+  const verCrash = await verifySlotWithCairn("ios-1", { platform: "ios" }, { require_no_crash: true }, {
+    execSlotAction: iosExec,
+    captureSlotFrame: async () => ({ frame_hash: "h1" }),
+    baseline: base,
+  });
+  assert.equal(logCalls[1], "com.apple.mobilesafari");
+  assert.equal(verCrash.verdict, "fail");
+  assert.equal(verCrash.delta_crashes, 1);
+
+  // 4. MultiOsRlEnvManager accepts nested action objects and wires delta_anrs into Cairn anr_detected
+  const TINY_PNG = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  let frameTick = 0;
+  const dispatched = [];
+  const rlEnv = new MultiOsRlEnvManager({
+    fleetMgr: {
+      resolveSlotTarget: (slot) => ({ slot, platform: "android" }),
+      captureSlotFrame: async () => ({ format: "png", width: 1, height: 1, frame_hash: `h${++frameTick}`, buffer: TINY_PNG }),
+      execSlotAction: async (_slot, payload) => {
+        dispatched.push(payload);
+        if (payload.action === "verify") {
+          return { ok: true, verdict: "pass", l0_ok: true, delta_crashes: 0, checks: { no_crash: { delta_anrs: 1 } } };
+        }
+        return { ok: true };
+      },
+    },
+  });
+  await rlEnv.reset("android-a1", { max_steps: 5, obs_mode: "vision" });
+  const nestedStep = await rlEnv.step("android-a1", { action: { action: "tap", x: 10, y: 20 } });
+  assert.equal(nestedStep.done, false);
+  assert.equal(nestedStep.outcome, "continue");
+  const tapCall = dispatched.find((p) => p.action === "tap");
+  assert.equal(tapCall?.x, 10);
+  assert.equal(tapCall?.y, 20);
+  const anrDone = await rlEnv.step("android-a1", { action: { type: "done" }, verify: { require_no_crash: true } });
+  assert.equal(anrDone.done, true);
+  assert.equal(anrDone.outcome, "terminated_crash");
+  assert.equal(anrDone.info.reward_breakdown.terminal_reward, 0);
+});

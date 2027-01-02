@@ -619,6 +619,8 @@ export async function clearNotifications({ adbBin = findAdbBin(), serial = "", e
   }
 }
 
+const LOGCAT_BANNER_RE = /^\s*-{5,}\s*beginning of\b/i;
+
 export async function readLogcat({ lines = 100, filter = "", priority = "", adbBin = findAdbBin(), serial = "", execAdb = runAdb, adbShell = null } = {}) {
   const n = Math.max(1, Math.min(2000, Math.trunc(Number(lines) || 100)));
   const args = ["logcat", "-d", "-v", "time", "-t", String(n)];
@@ -631,7 +633,10 @@ export async function readLogcat({ lines = 100, filter = "", priority = "", adbB
     ? await adbShell.exec(cmd, { serial, timeoutMs: 6000 })
     : await execAdb(["shell", ...args], { adbBin, serial, timeoutMs: 8000 });
   const text = String(res.stdout || "");
-  return { ok: true, lines: text ? text.split(/\r?\n/).filter(Boolean) : [] };
+  const entries = text
+    ? text.split(/\r?\n/).filter((l) => l.trim().length > 0 && !LOGCAT_BANNER_RE.test(l)).slice(-n)
+    : [];
+  return { ok: true, lines: entries };
 }
 
 export async function clearLogcat({ adbBin = findAdbBin(), serial = "", execAdb = runAdb, adbShell = null } = {}) {
