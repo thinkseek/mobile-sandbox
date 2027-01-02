@@ -349,6 +349,133 @@ pub struct MobileSandboxRlStepOut {
     pub allow_terminal_reward: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum MobileSandboxSlotUsageClass {
+    Leased = 0,
+    ActiveConn = 1,
+    ExtraLabel = 2,
+    BusyCpu = 3,
+    Idle = 4,
+    Offline = 5,
+}
+
+impl MobileSandboxSlotUsageClass {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
+        match v {
+            0 => ::core::option::Option::Some(Self::Leased),
+            1 => ::core::option::Option::Some(Self::ActiveConn),
+            2 => ::core::option::Option::Some(Self::ExtraLabel),
+            3 => ::core::option::Option::Some(Self::BusyCpu),
+            4 => ::core::option::Option::Some(Self::Idle),
+            5 => ::core::option::Option::Some(Self::Offline),
+            _ => ::core::option::Option::None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum MobileSandboxStatusCacheDecision {
+    FreshHit = 0,
+    StaleWhileRevalidate = 1,
+    SyncRefresh = 2,
+}
+
+impl MobileSandboxStatusCacheDecision {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
+        match v {
+            0 => ::core::option::Option::Some(Self::FreshHit),
+            1 => ::core::option::Option::Some(Self::StaleWhileRevalidate),
+            2 => ::core::option::Option::Some(Self::SyncRefresh),
+            _ => ::core::option::Option::None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum MobileSandboxLeaseClaimStatus {
+    AllowClaim = 0,
+    RejectClaimed = 1,
+    RejectInvalidTtl = 2,
+}
+
+impl MobileSandboxLeaseClaimStatus {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
+        match v {
+            0 => ::core::option::Option::Some(Self::AllowClaim),
+            1 => ::core::option::Option::Some(Self::RejectClaimed),
+            2 => ::core::option::Option::Some(Self::RejectInvalidTtl),
+            _ => ::core::option::Option::None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MobileSandboxLeaseClaimOut {
+    pub status: MobileSandboxLeaseClaimStatus,
+    pub clamped_ttl_min: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum MobileSandboxLeaseReleaseDecision {
+    Release = 0,
+    AlreadyFree = 1,
+    RejectOwnerRequired = 2,
+    RejectOwnerMismatch = 3,
+}
+
+impl MobileSandboxLeaseReleaseDecision {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
+        match v {
+            0 => ::core::option::Option::Some(Self::Release),
+            1 => ::core::option::Option::Some(Self::AlreadyFree),
+            2 => ::core::option::Option::Some(Self::RejectOwnerRequired),
+            3 => ::core::option::Option::Some(Self::RejectOwnerMismatch),
+            _ => ::core::option::Option::None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum MobileSandboxLeaseAccessDecision {
+    AllowAccess = 0,
+    DenyClaimed = 1,
+}
+
+impl MobileSandboxLeaseAccessDecision {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
+        match v {
+            0 => ::core::option::Option::Some(Self::AllowAccess),
+            1 => ::core::option::Option::Some(Self::DenyClaimed),
+            _ => ::core::option::Option::None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
 pub fn mobile_sandbox_vm_transition(req: MobileSandboxVmTransitionReq) -> MobileSandboxVmTransitionOut {
     if req.event == MobileSandboxVmEvent::Fault {
         return MobileSandboxVmTransitionOut { status: MobileSandboxVmTransitionStatus::Allowed, next_state: MobileSandboxVmState::Faulted, should_call_resume: false, should_call_pause: false };
@@ -493,4 +620,77 @@ pub fn mobile_sandbox_rl_episode_step(req: MobileSandboxRlStepReq) -> MobileSand
         return MobileSandboxRlStepOut { outcome: MobileSandboxRlStepOutcome::TruncatedStale, done: true, truncated: true, allow_terminal_reward: false };
     }
     MobileSandboxRlStepOut { outcome: MobileSandboxRlStepOutcome::Continue, done: false, truncated: false, allow_terminal_reward: false }
+}
+
+pub fn mobile_sandbox_classify_slot_usage(is_online: bool, has_lease: bool, has_extra: bool, active_conns: i32, cpu_pct_tenths: i32) -> MobileSandboxSlotUsageClass {
+    if has_lease {
+        return MobileSandboxSlotUsageClass::Leased;
+    }
+    if active_conns > 0i32 {
+        return MobileSandboxSlotUsageClass::ActiveConn;
+    }
+    if has_extra {
+        return MobileSandboxSlotUsageClass::ExtraLabel;
+    }
+    if is_online && cpu_pct_tenths >= 1200i32 {
+        return MobileSandboxSlotUsageClass::BusyCpu;
+    }
+    if is_online {
+        return MobileSandboxSlotUsageClass::Idle;
+    }
+    MobileSandboxSlotUsageClass::Offline
+}
+
+pub fn mobile_sandbox_decide_status_cache(has_cached: bool, age_ms: i64, force_refresh: bool, ttl_ms: i64, max_stale_ms: i64) -> MobileSandboxStatusCacheDecision {
+    if force_refresh || !has_cached || ttl_ms <= 0i64 || age_ms < 0i64 {
+        return MobileSandboxStatusCacheDecision::SyncRefresh;
+    }
+    let mut eff_max: i64 = max_stale_ms;
+    if eff_max < ttl_ms {
+        eff_max = ttl_ms;
+    }
+    if age_ms > eff_max {
+        return MobileSandboxStatusCacheDecision::SyncRefresh;
+    }
+    if age_ms > ttl_ms {
+        return MobileSandboxStatusCacheDecision::StaleWhileRevalidate;
+    }
+    MobileSandboxStatusCacheDecision::FreshHit
+}
+
+pub fn mobile_sandbox_decide_lease_claim(has_existing: bool, same_owner: bool, force: bool, ttl_min: i32) -> MobileSandboxLeaseClaimOut {
+    if ttl_min <= 0i32 {
+        return MobileSandboxLeaseClaimOut { status: MobileSandboxLeaseClaimStatus::RejectInvalidTtl, clamped_ttl_min: 0i32 };
+    }
+    if has_existing && !same_owner && !force {
+        return MobileSandboxLeaseClaimOut { status: MobileSandboxLeaseClaimStatus::RejectClaimed, clamped_ttl_min: 0i32 };
+    }
+    let mut clamped: i32 = ttl_min;
+    if clamped > 1440i32 {
+        clamped = 1440i32;
+    }
+    MobileSandboxLeaseClaimOut { status: MobileSandboxLeaseClaimStatus::AllowClaim, clamped_ttl_min: clamped }
+}
+
+pub fn mobile_sandbox_decide_lease_release(has_existing: bool, has_owner: bool, same_owner: bool, force: bool) -> MobileSandboxLeaseReleaseDecision {
+    if !force && !has_owner {
+        return MobileSandboxLeaseReleaseDecision::RejectOwnerRequired;
+    }
+    if !has_existing {
+        return MobileSandboxLeaseReleaseDecision::AlreadyFree;
+    }
+    if !force && !same_owner {
+        return MobileSandboxLeaseReleaseDecision::RejectOwnerMismatch;
+    }
+    MobileSandboxLeaseReleaseDecision::Release
+}
+
+pub fn mobile_sandbox_decide_lease_access(has_existing: bool, has_owner: bool, same_owner: bool) -> MobileSandboxLeaseAccessDecision {
+    if !has_existing {
+        return MobileSandboxLeaseAccessDecision::AllowAccess;
+    }
+    if has_owner && same_owner {
+        return MobileSandboxLeaseAccessDecision::AllowAccess;
+    }
+    MobileSandboxLeaseAccessDecision::DenyClaimed
 }

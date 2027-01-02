@@ -17,6 +17,18 @@ import path from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { EmulatorGrpcClient, findAdbBin } from "./grpc_client.mjs";
+import {
+  MobileSandboxLeaseAccessDecision,
+  MobileSandboxLeaseClaimStatus,
+  MobileSandboxLeaseReleaseDecision,
+  MobileSandboxSlotUsageClass,
+  MobileSandboxStatusCacheDecision,
+  mobile_sandbox_classify_slot_usage,
+  mobile_sandbox_decide_lease_access,
+  mobile_sandbox_decide_lease_claim,
+  mobile_sandbox_decide_lease_release,
+  mobile_sandbox_decide_status_cache,
+} from "./generated/cairn_verified.ts";
 import { PersistentAdbShell } from "./adb_shell.mjs";
 import { UiHierarchyDaemon, fastHierarchyEnabled, resolveHierarchyDumper } from "./fast_hierarchy.mjs";
 import {
@@ -420,9 +432,13 @@ export function checkVmLeaseAccess(slot, owner = "", { leasesFile, nowMs = Date.
   const targetFile = leasesFile || defaultFleetCatalog().leasesFile;
   const leases = loadLeases(targetFile, { nowMs, strict: true });
   const cur = leases[cleanSlot];
-  if (!cur) return null;
   const cleanOwner = String(owner || "").trim();
-  if (cleanOwner && cur.by === cleanOwner) return null;
+  if (
+    mobile_sandbox_decide_lease_access(Boolean(cur), Boolean(cleanOwner), Boolean(cur && cur.by === cleanOwner))
+    === MobileSandboxLeaseAccessDecision.AllowAccess
+  ) {
+    return null;
+  }
   return {
     status: 409,
     body: {
@@ -445,14 +461,19 @@ export function claimSlot(slot, { by, purpose = "testing", ttlMin = 120, force =
   const targetFile = leasesFile || defaultFleetCatalog().leasesFile;
   const rawTtl = ttlMin === undefined || ttlMin === null || ttlMin === "" ? 120 : Number(ttlMin);
   if (!Number.isFinite(rawTtl) || rawTtl <= 0) {
-    throw Object.assign(new Error("ttl_min must be a positive number (1..10080)"), { status: 400, code: "invalid_ttl" });
+    throw Object.assign(new Error("ttl_min must be a positive number (1..1440)"), { status: 400, code: "invalid_ttl" });
   }
-  const ttl = Math.max(1, Math.min(10_080, Math.trunc(rawTtl)));
+  const ttlInt = Math.min(2_147_483_647, Math.max(1, Math.trunc(rawTtl)));
   return withLeaseLock(targetFile, (data) => {
     const cur = data[cleanSlot];
-    if (cur && cur.by !== cleanBy && !force) {
+    const decision = mobile_sandbox_decide_lease_claim(Boolean(cur), Boolean(cur && cur.by === cleanBy), Boolean(force), ttlInt);
+    if (decision.status === MobileSandboxLeaseClaimStatus.RejectInvalidTtl) {
+      throw Object.assign(new Error("ttl_min must be a positive number (1..1440)"), { status: 400, code: "invalid_ttl" });
+    }
+    if (decision.status === MobileSandboxLeaseClaimStatus.RejectClaimed) {
       return { ok: false, status: 409, error: "slot_claimed", slot: cleanSlot, lease: cur };
     }
+    const ttl = decision.clamped_ttl_min;
     const nowMs = Date.now();
     const lease = {
       slot: cleanSlot,
@@ -473,15 +494,20 @@ export function releaseSlot(slot, { by = "", force = false, leasesFile } = {}) {
   const targetFile = leasesFile || defaultFleetCatalog().leasesFile;
   return withLeaseLock(targetFile, (data) => {
     const cur = data[cleanSlot];
-    if (!cur) return { ok: true, status: 200, slot: cleanSlot, released: false, already_free: true };
-    if (!force && (!cleanBy || cur.by !== cleanBy)) {
-      return {
-        ok: false,
-        status: 409,
-        error: cleanBy ? "lease_owner_mismatch" : "lease_owner_required",
-        slot: cleanSlot,
-        owner: cur.by,
-      };
+    const relDecision = mobile_sandbox_decide_lease_release(
+      Boolean(cur),
+      Boolean(cleanBy),
+      Boolean(cur && cur.by === cleanBy),
+      Boolean(force),
+    );
+    if (relDecision === MobileSandboxLeaseReleaseDecision.RejectOwnerRequired) {
+      return { ok: false, status: 409, error: "lease_owner_required", slot: cleanSlot, owner: cur?.by || "" };
+    }
+    if (relDecision === MobileSandboxLeaseReleaseDecision.AlreadyFree) {
+      return { ok: true, status: 200, slot: cleanSlot, released: false, already_free: true };
+    }
+    if (relDecision === MobileSandboxLeaseReleaseDecision.RejectOwnerMismatch) {
+      return { ok: false, status: 409, error: "lease_owner_mismatch", slot: cleanSlot, owner: cur.by };
     }
     delete data[cleanSlot];
     return { ok: true, status: 200, slot: cleanSlot, released: true };
@@ -765,11 +791,24 @@ export function createVmFleetManager(opts = {}) {
       const active_conns = ports.reduce((acc, p) => acc + (estab.get(p) || 0), 0);
       const lease = leases[slot] || null;
       const isOnline = ["active", "running", "running*", "ready"].includes(state);
-      const busyCpu = !extra && isOnline && Number(cpu_pct) >= 120;
-      const baseUsage = active_conns > 0
-        ? `ACTIVE(${active_conns} conn)`
-        : extra || (busyCpu ? `BUSY(${Math.round(cpu_pct)}% CPU)` : (isOnline ? "IDLE" : state.toUpperCase()));
-      const usage = lease ? `IN_USE(${lease.by}: ${lease.purpose})` : baseUsage;
+      const cpuTenths = Math.floor(Math.max(0, Math.min(2_000_000, Number(cpu_pct || 0))) * 10);
+      const usageClass = mobile_sandbox_classify_slot_usage(isOnline, Boolean(lease), Boolean(extra), active_conns, cpuTenths);
+      let baseUsage = state.toUpperCase();
+      if (active_conns > 0) baseUsage = `ACTIVE(${active_conns} conn)`;
+      else if (extra) baseUsage = extra;
+      else if (isOnline && cpuTenths >= 1200) baseUsage = `BUSY(${Math.round(cpu_pct)}% CPU)`;
+      else if (isOnline) baseUsage = "IDLE";
+      const usage = usageClass === MobileSandboxSlotUsageClass.Leased
+        ? `IN_USE(${lease.by}: ${lease.purpose})`
+        : usageClass === MobileSandboxSlotUsageClass.ActiveConn
+          ? `ACTIVE(${active_conns} conn)`
+          : usageClass === MobileSandboxSlotUsageClass.ExtraLabel
+            ? extra
+            : usageClass === MobileSandboxSlotUsageClass.BusyCpu
+              ? `BUSY(${Math.round(cpu_pct)}% CPU)`
+              : usageClass === MobileSandboxSlotUsageClass.Idle
+                ? "IDLE"
+                : state.toUpperCase();
       slots.push({ slot, host, platform, os: osName, unit, state, cpu_pct, ram_mib, active_conns, lease, usage, endpoint, _baseUsage: baseUsage });
     };
 
@@ -896,14 +935,19 @@ export function createVmFleetManager(opts = {}) {
   const getFleetStatus = async ({ fresh = false } = {}) => {
     const now = Date.now();
     lastStatusReadAt = now;
-    if (!fresh && statusCacheTtlMs > 0 && cachedStatus) {
-      const ageMs = now - cachedStatusAt;
-      if (ageMs <= statusMaxStaleMs) {
-        if (ageMs > statusCacheTtlMs && !closed) {
-          refreshStatus().catch(() => {});
-        }
-        return sanitizeReport(overlayLeases(cachedStatus, cfg.leasesFile), true);
+    const ageMs = cachedStatus ? Math.trunc(now - cachedStatusAt) : -1;
+    const cacheDecision = mobile_sandbox_decide_status_cache(
+      Boolean(cachedStatus),
+      BigInt(ageMs),
+      Boolean(fresh),
+      BigInt(Math.trunc(statusCacheTtlMs)),
+      BigInt(Math.trunc(statusMaxStaleMs)),
+    );
+    if (cacheDecision !== MobileSandboxStatusCacheDecision.SyncRefresh) {
+      if (cacheDecision === MobileSandboxStatusCacheDecision.StaleWhileRevalidate && !closed) {
+        refreshStatus().catch(() => {});
       }
+      return sanitizeReport(overlayLeases(cachedStatus, cfg.leasesFile), true);
     }
     return sanitizeReport(await refreshStatus(), false);
   };

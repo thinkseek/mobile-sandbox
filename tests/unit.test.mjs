@@ -9655,3 +9655,32 @@ test("5-OS perception normalization: off-screen filter, Windows idle desktop for
     server.close();
   }
 });
+
+test("Cairn dual-runtime proof SHA-256 integrity & unified fleet/lease boundaries", async () => {
+  const crypto = await import("node:crypto");
+  const mod = await import("../src/generated/cairn_verified.ts");
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const proof = JSON.parse(fs.readFileSync(path.join(root, "src/generated/cairn.proof.json"), "utf8"));
+  const sha = (rel) => crypto.createHash("sha256").update(fs.readFileSync(path.join(root, rel))).digest("hex");
+
+  assert.equal(proof.sources[0].sha256, sha("spec/sandbox_kernel.ca"));
+  assert.equal(proof.ts_sha256, sha("src/generated/cairn_verified.ts"));
+  assert.equal(proof.rust_sha256, sha("rust/src/cairn_verified.rs"));
+
+  assert.equal(mod.mobile_sandbox_classify_slot_usage(true, true, true, 3, 2000), mod.MobileSandboxSlotUsageClass.Leased);
+  assert.equal(mod.mobile_sandbox_classify_slot_usage(true, false, true, 1, 2000), mod.MobileSandboxSlotUsageClass.ActiveConn);
+  assert.equal(mod.mobile_sandbox_classify_slot_usage(true, false, false, 0, 1199), mod.MobileSandboxSlotUsageClass.Idle);
+  assert.equal(mod.mobile_sandbox_classify_slot_usage(true, false, false, 0, 1200), mod.MobileSandboxSlotUsageClass.BusyCpu);
+
+  assert.equal(mod.mobile_sandbox_decide_status_cache(true, 100n, false, 2500n, 30000n), mod.MobileSandboxStatusCacheDecision.FreshHit);
+  assert.equal(mod.mobile_sandbox_decide_status_cache(true, 3000n, false, 2500n, 30000n), mod.MobileSandboxStatusCacheDecision.StaleWhileRevalidate);
+  assert.equal(mod.mobile_sandbox_decide_status_cache(true, 30001n, false, 2500n, 30000n), mod.MobileSandboxStatusCacheDecision.SyncRefresh);
+
+  assert.equal(mod.mobile_sandbox_decide_lease_claim(false, false, false, 99999).clamped_ttl_min, 1440);
+  assert.equal(mod.mobile_sandbox_decide_lease_claim(false, false, false, 0).status, mod.MobileSandboxLeaseClaimStatus.RejectInvalidTtl);
+  assert.equal(mod.mobile_sandbox_decide_lease_claim(true, false, false, 30).status, mod.MobileSandboxLeaseClaimStatus.RejectClaimed);
+  assert.equal(mod.mobile_sandbox_decide_lease_release(true, false, false, false), mod.MobileSandboxLeaseReleaseDecision.RejectOwnerRequired);
+  assert.equal(mod.mobile_sandbox_decide_lease_release(true, true, false, false), mod.MobileSandboxLeaseReleaseDecision.RejectOwnerMismatch);
+  assert.equal(mod.mobile_sandbox_decide_lease_access(true, true, false), mod.MobileSandboxLeaseAccessDecision.DenyClaimed);
+  assert.equal(mod.mobile_sandbox_decide_lease_access(true, true, true), mod.MobileSandboxLeaseAccessDecision.AllowAccess);
+});

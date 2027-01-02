@@ -326,3 +326,161 @@ op rl_episode_step(req: RlStepReq) -> RlStepOut
   }
   return RlStepOut { outcome: RlStepOutcome.Continue, done: false, truncated: false, allow_terminal_reward: false };
 }
+
+type SlotUsageClass = Leased | ActiveConn | ExtraLabel | BusyCpu | Idle | Offline
+
+// 6. Fleet Slot Usage Classification (shared across Rust & Node ESM)
+// Locks BUSY_CPU_THRESHOLD_PCT = 120.0% (1_200 tenths) and strict precedence:
+// Leased > ActiveConn > ExtraLabel > BusyCpu > Idle > Offline.
+op classify_slot_usage(
+  is_online: bool,
+  has_lease: bool,
+  has_extra: bool,
+  active_conns: i32,
+  cpu_pct_tenths: i32
+) -> SlotUsageClass
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when has_lease => out == SlotUsageClass.Leased
+  rule   when !has_lease && active_conns > 0 => out == SlotUsageClass.ActiveConn
+  rule   when !has_lease && active_conns <= 0 && has_extra => out == SlotUsageClass.ExtraLabel
+  rule   when !has_lease && active_conns <= 0 && !has_extra && is_online && cpu_pct_tenths >= 1_200 => out == SlotUsageClass.BusyCpu
+  rule   when !has_lease && active_conns <= 0 && !has_extra && is_online && cpu_pct_tenths < 1_200 => out == SlotUsageClass.Idle
+  rule   when !has_lease && active_conns <= 0 && !has_extra && !is_online => out == SlotUsageClass.Offline
+{
+  if has_lease {
+    return SlotUsageClass.Leased;
+  }
+  if active_conns > 0 {
+    return SlotUsageClass.ActiveConn;
+  }
+  if has_extra {
+    return SlotUsageClass.ExtraLabel;
+  }
+  if is_online && cpu_pct_tenths >= 1_200 {
+    return SlotUsageClass.BusyCpu;
+  }
+  if is_online {
+    return SlotUsageClass.Idle;
+  }
+  return SlotUsageClass.Offline;
+}
+
+type StatusCacheDecision = FreshHit | StaleWhileRevalidate | SyncRefresh
+
+// 7. Bounded-Staleness Fleet Status SWR Cache Gate
+// Forces synchronous refresh whenever cache is missing, forced, disabled (ttl <= 0),
+// has negative clock delta, or exceeds effective max_stale_ms (default 30_000ms).
+op decide_status_cache(
+  has_cached: bool,
+  age_ms: i64,
+  force_refresh: bool,
+  ttl_ms: i64,
+  max_stale_ms: i64
+) -> StatusCacheDecision
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when force_refresh || !has_cached || ttl_ms <= 0i64 || age_ms < 0i64 => out == StatusCacheDecision.SyncRefresh
+  rule   when !force_refresh && has_cached && ttl_ms > 0i64 && age_ms >= 0i64 && age_ms > max_stale_ms && age_ms > ttl_ms => out == StatusCacheDecision.SyncRefresh
+  rule   when !force_refresh && has_cached && ttl_ms > 0i64 && age_ms >= 0i64 && age_ms > ttl_ms && age_ms <= max_stale_ms => out == StatusCacheDecision.StaleWhileRevalidate
+  rule   when !force_refresh && has_cached && ttl_ms > 0i64 && age_ms >= 0i64 && age_ms <= ttl_ms => out == StatusCacheDecision.FreshHit
+{
+  if force_refresh || !has_cached || ttl_ms <= 0i64 || age_ms < 0i64 {
+    return StatusCacheDecision.SyncRefresh;
+  }
+  let eff_max: i64 = max_stale_ms;
+  if eff_max < ttl_ms {
+    eff_max = ttl_ms;
+  }
+  if age_ms > eff_max {
+    return StatusCacheDecision.SyncRefresh;
+  }
+  if age_ms > ttl_ms {
+    return StatusCacheDecision.StaleWhileRevalidate;
+  }
+  return StatusCacheDecision.FreshHit;
+}
+
+type LeaseClaimStatus = AllowClaim | RejectClaimed | RejectInvalidTtl
+
+type LeaseClaimOut = {
+  status: LeaseClaimStatus,
+  clamped_ttl_min: i32
+}
+
+// 8. Exclusive Slot Lease Claim Policy (unifies Rust & Node ESM TTL cap to 1..=1440 min)
+op decide_lease_claim(
+  has_existing: bool,
+  same_owner: bool,
+  force: bool,
+  ttl_min: i32
+) -> LeaseClaimOut
+  budget mem <= 16B, steps <= 24
+  trace  forbid io
+  rule   when ttl_min <= 0 => out.status == LeaseClaimStatus.RejectInvalidTtl && out.clamped_ttl_min == 0
+  rule   when ttl_min > 0 && has_existing && !same_owner && !force => out.status == LeaseClaimStatus.RejectClaimed && out.clamped_ttl_min == 0
+  rule   when ttl_min > 0 && (!has_existing || same_owner || force) => out.status == LeaseClaimStatus.AllowClaim && out.clamped_ttl_min >= 1 && out.clamped_ttl_min <= 1_440
+{
+  if ttl_min <= 0 {
+    return LeaseClaimOut { status: LeaseClaimStatus.RejectInvalidTtl, clamped_ttl_min: 0 };
+  }
+  if has_existing && !same_owner && !force {
+    return LeaseClaimOut { status: LeaseClaimStatus.RejectClaimed, clamped_ttl_min: 0 };
+  }
+  let clamped: i32 = ttl_min;
+  if clamped > 1_440 {
+    clamped = 1_440;
+  }
+  return LeaseClaimOut { status: LeaseClaimStatus.AllowClaim, clamped_ttl_min: clamped };
+}
+
+type LeaseReleaseDecision = Release | AlreadyFree | RejectOwnerRequired | RejectOwnerMismatch
+
+// 9. Exclusive Slot Lease Release Policy
+op decide_lease_release(
+  has_existing: bool,
+  has_owner: bool,
+  same_owner: bool,
+  force: bool
+) -> LeaseReleaseDecision
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when !force && !has_owner => out == LeaseReleaseDecision.RejectOwnerRequired
+  rule   when (force || has_owner) && !has_existing => out == LeaseReleaseDecision.AlreadyFree
+  rule   when !force && has_owner && has_existing && !same_owner => out == LeaseReleaseDecision.RejectOwnerMismatch
+  rule   when has_existing && (force || (has_owner && same_owner)) => out == LeaseReleaseDecision.Release
+{
+  if !force && !has_owner {
+    return LeaseReleaseDecision.RejectOwnerRequired;
+  }
+  if !has_existing {
+    return LeaseReleaseDecision.AlreadyFree;
+  }
+  if !force && !same_owner {
+    return LeaseReleaseDecision.RejectOwnerMismatch;
+  }
+  return LeaseReleaseDecision.Release;
+}
+
+type LeaseAccessDecision = AllowAccess | DenyClaimed
+
+// 10. Exclusive Slot Lease Access Check
+op decide_lease_access(
+  has_existing: bool,
+  has_owner: bool,
+  same_owner: bool
+) -> LeaseAccessDecision
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when !has_existing => out == LeaseAccessDecision.AllowAccess
+  rule   when has_existing && has_owner && same_owner => out == LeaseAccessDecision.AllowAccess
+  rule   when has_existing && (!has_owner || !same_owner) => out == LeaseAccessDecision.DenyClaimed
+{
+  if !has_existing {
+    return LeaseAccessDecision.AllowAccess;
+  }
+  if has_owner && same_owner {
+    return LeaseAccessDecision.AllowAccess;
+  }
+  return LeaseAccessDecision.DenyClaimed;
+}
