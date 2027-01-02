@@ -1074,11 +1074,11 @@ impl FleetInner {
         );
         let (snap, estab) = proc_res.unwrap_or_else(|_| {
             (
-                ProcSnapshot { procs: HashMap::new(), clk_tck: 100, page_size: 4096 },
+                ProcSnapshot { procs: HashMap::new(), clk_tck: 100, page_size: 4096, sampled_at_ms: now_ms() },
                 HashMap::new(),
             )
         });
-        let now = now_ms();
+        let proc_ts = if snap.sampled_at_ms > 0 { snap.sampled_at_ms } else { now_ms() };
 
         let mut adb_online: HashSet<String> = HashSet::new();
         for line in adb_stdout.lines().skip(1) {
@@ -1183,7 +1183,7 @@ impl FleetInner {
         for p in &cfg.android_prod {
             let (state, pid) = unit_of(&p.unit);
             let (cpu, ram) = if pid > 0 {
-                self.cpu_tracker.sample_tree_stats(&snap, &p.slot, pid, now)
+                self.cpu_tracker.sample_tree_stats(&snap, &p.slot, pid, proc_ts)
             } else {
                 (0.0, 0)
             };
@@ -1230,7 +1230,7 @@ impl FleetInner {
             let (state, pid) = unit_of(&unit);
             let slot_name = format!("android-a{idx}");
             let (cpu, ram) = if pid > 0 {
-                self.cpu_tracker.sample_tree_stats(&snap, &slot_name, pid, now)
+                self.cpu_tracker.sample_tree_stats(&snap, &slot_name, pid, proc_ts)
             } else {
                 (0.0, 0)
             };
@@ -1369,7 +1369,7 @@ impl FleetInner {
             let (state, pid) = qemu_unit_or_pid(ustate, upid, &inst);
             let slot_name = format!("win11-{vmid}");
             let (cpu, ram) = if pid > 0 {
-                self.cpu_tracker.sample_tree_stats(&snap, &slot_name, pid, now)
+                self.cpu_tracker.sample_tree_stats(&snap, &slot_name, pid, proc_ts)
             } else {
                 (0.0, 0)
             };
@@ -1419,7 +1419,7 @@ impl FleetInner {
             let (ustate, upid) = unit_of(&unit);
             let (state, pid) = qemu_unit_or_pid(ustate, upid, &inst);
             let (cpu, ram) = if pid > 0 {
-                self.cpu_tracker.sample_tree_stats(&snap, &lv.slot, pid, now)
+                self.cpu_tracker.sample_tree_stats(&snap, &lv.slot, pid, proc_ts)
             } else {
                 (0.0, 0)
             };
@@ -1510,6 +1510,11 @@ impl FleetInner {
         report
     }
 
+    async fn compute_fleet_status_serialized(self: &Arc<Self>) -> FleetStatusReport {
+        let _guard = self.status_compute_lock.lock().await;
+        self.compute_fleet_status().await
+    }
+
     async fn get_fleet_status_impl(self: &Arc<Self>, fresh: bool) -> FleetStatusReport {
         let now = now_ms();
         self.last_status_read_ms.store(now, Ordering::Relaxed);
@@ -1532,8 +1537,14 @@ impl FleetInner {
                     {
                         let inner = self.clone();
                         tokio::spawn(async move {
-                            let _ = inner.compute_fleet_status().await;
-                            inner.status_refresh_inflight.store(false, Ordering::SeqCst);
+                            struct ResetInflight<'a>(&'a AtomicBool);
+                            impl Drop for ResetInflight<'_> {
+                                fn drop(&mut self) {
+                                    self.0.store(false, Ordering::SeqCst);
+                                }
+                            }
+                            let _reset = ResetInflight(&inner.status_refresh_inflight);
+                            let _ = inner.compute_fleet_status_serialized().await;
                         });
                     }
                 }
@@ -1543,8 +1554,7 @@ impl FleetInner {
                 return report;
             }
         }
-        let _guard = self.status_compute_lock.lock().await;
-        let mut report = self.compute_fleet_status().await;
+        let mut report = self.compute_fleet_status_serialized().await;
         overlay_leases(&mut report, Path::new(&self.config.leases_file));
         report.cached = false;
         report
@@ -1585,8 +1595,14 @@ impl VmFleetManager {
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                     {
-                        let _ = inner.compute_fleet_status().await;
-                        inner.status_refresh_inflight.store(false, Ordering::SeqCst);
+                        struct ResetInflight<'a>(&'a AtomicBool);
+                        impl Drop for ResetInflight<'_> {
+                            fn drop(&mut self) {
+                                self.0.store(false, Ordering::SeqCst);
+                            }
+                        }
+                        let _reset = ResetInflight(&inner.status_refresh_inflight);
+                        let _ = inner.compute_fleet_status_serialized().await;
                     }
                 }
             }

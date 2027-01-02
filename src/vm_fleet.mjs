@@ -279,13 +279,22 @@ export function sampleInstantCpuPct(key, pids, prevSamples, nowMs = Date.now(), 
   }
   if (!foundAny) return null;
   const prev = prevSamples.get(key);
-  prevSamples.set(key, { ticks: totalTicks, tsMs: nowMs });
-  if (!prev) return null;
+  if (!prev) {
+    prevSamples.set(key, { ticks: totalTicks, tsMs: nowMs, lastPct: null });
+    return null;
+  }
   const deltaMs = nowMs - prev.tsMs;
+  if (deltaMs <= 0) return prev.lastPct ?? null;
   const deltaTicks = totalTicks - prev.ticks;
-  if (deltaMs < 40 || deltaTicks < 0) return null;
+  if (deltaTicks < 0) {
+    prevSamples.set(key, { ticks: totalTicks, tsMs: nowMs, lastPct: null });
+    return null;
+  }
+  if (deltaMs < 40) return prev.lastPct ?? null;
   const pct = ((deltaTicks / clockTicksPerSec) / (deltaMs / 1000)) * 100;
-  return Math.round(Math.max(0, pct) * 10) / 10;
+  const rounded = Math.round(Math.max(0, pct) * 10) / 10;
+  prevSamples.set(key, { ticks: totalTicks, tsMs: nowMs, lastPct: rounded });
+  return rounded;
 }
 
 export function sumProcTreeStats(psOutput, rootPid) {

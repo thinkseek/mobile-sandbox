@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_CLK_TCK: u64 = 100;
 const DEFAULT_PAGE_SIZE: u64 = 4096;
+const MIN_CPU_SAMPLE_WINDOW_MS: u64 = 200;
 
 // ---------------------------------------------------------------------------
 // Zero-fork /proc process scanner
@@ -38,6 +39,8 @@ pub struct ProcSnapshot {
     pub procs: HashMap<u32, ProcStat>,
     pub clk_tck: u64,
     pub page_size: u64,
+    /// Wall-clock timestamp captured immediately when `/proc` scanning finished.
+    pub sampled_at_ms: u64,
 }
 
 impl ProcSnapshot {
@@ -65,6 +68,7 @@ impl ProcSnapshot {
             procs,
             clk_tck: DEFAULT_CLK_TCK,
             page_size: detect_page_size(),
+            sampled_at_ms: now_ms(),
         }
     }
 }
@@ -137,7 +141,7 @@ pub fn collect_tree_pids(snap: &ProcSnapshot, root_pid: u32) -> HashSet<u32> {
 
 #[derive(Debug, Default)]
 pub struct ProcCpuTracker {
-    samples: Mutex<HashMap<String, (u64, u64)>>,
+    samples: Mutex<HashMap<String, (u64, u64, f64)>>,
 }
 
 impl ProcCpuTracker {
@@ -148,6 +152,8 @@ impl ProcCpuTracker {
     }
 
     /// Returns `(instant_cpu_pct, ram_mib)` for the process tree rooted at `root_pid`.
+    /// Preserves the prior baseline and last stable percentage on out-of-order snapshots
+    /// or sub-200ms refresh bursts so 100Hz tick quantization never spikes into false BUSY.
     pub fn sample_tree_stats(
         &self,
         snap: &ProcSnapshot,
@@ -181,22 +187,33 @@ impl ProcCpuTracker {
             ((total_rss_pages as f64 * page_size as f64) / (1024.0 * 1024.0)).round() as u64;
 
         let mut map = self.samples.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = map.insert(key.to_string(), (total_ticks, now_ms));
-        let pct = match prev {
-            None => 0.0,
-            Some((prev_ticks, prev_ts)) => {
-                let delta_ms = now_ms.saturating_sub(prev_ts);
-                if delta_ms < 40 || total_ticks < prev_ticks {
+        let pct = match map.get(key).copied() {
+            None => {
+                map.insert(key.to_string(), (total_ticks, now_ms, 0.0));
+                0.0
+            }
+            Some((prev_ticks, prev_ts, last_pct)) => {
+                if now_ms <= prev_ts {
+                    last_pct
+                } else if total_ticks < prev_ticks {
+                    map.insert(key.to_string(), (total_ticks, now_ms, 0.0));
                     0.0
                 } else {
-                    let delta_ticks = total_ticks - prev_ticks;
-                    let clk = if snap.clk_tck > 0 {
-                        snap.clk_tck
+                    let delta_ms = now_ms - prev_ts;
+                    if delta_ms < MIN_CPU_SAMPLE_WINDOW_MS {
+                        last_pct
                     } else {
-                        DEFAULT_CLK_TCK
-                    } as f64;
-                    let pct = ((delta_ticks as f64 / clk) / (delta_ms as f64 / 1000.0)) * 100.0;
-                    (pct.max(0.0) * 10.0).round() / 10.0
+                        let delta_ticks = total_ticks - prev_ticks;
+                        let clk = if snap.clk_tck > 0 {
+                            snap.clk_tck
+                        } else {
+                            DEFAULT_CLK_TCK
+                        } as f64;
+                        let pct = ((delta_ticks as f64 / clk) / (delta_ms as f64 / 1000.0)) * 100.0;
+                        let rounded = (pct.max(0.0) * 10.0).round() / 10.0;
+                        map.insert(key.to_string(), (total_ticks, now_ms, rounded));
+                        rounded
+                    }
                 }
             }
         };
@@ -972,7 +989,7 @@ mod tests {
         procs.insert(12, ProcStat { pid: 12, ppid: 11, ticks: 3, rss_pages: 1 });
         procs.insert(20, ProcStat { pid: 20, ppid: 1, ticks: 4, rss_pages: 1 });
         procs.insert(21, ProcStat { pid: 21, ppid: 20, ticks: 5, rss_pages: 1 });
-        let snap = ProcSnapshot { procs, clk_tck: 100, page_size: 4096 };
+        let snap = ProcSnapshot { procs, clk_tck: 100, page_size: 4096, sampled_at_ms: 1_000 };
 
         let tree = collect_tree_pids(&snap, 10);
         let expected: HashSet<u32> = [10, 11, 12].into_iter().collect();
@@ -996,7 +1013,7 @@ mod tests {
         procs.insert(10, ProcStat { pid: 10, ppid: 1, ticks: 100, rss_pages: 1024 });
         procs.insert(11, ProcStat { pid: 11, ppid: 10, ticks: 50, rss_pages: 1024 });
         procs.insert(20, ProcStat { pid: 20, ppid: 1, ticks: 999, rss_pages: 4096 });
-        let mut snap = ProcSnapshot { procs, clk_tck: 100, page_size: 4096 };
+        let mut snap = ProcSnapshot { procs, clk_tck: 100, page_size: 4096, sampled_at_ms: 1_000 };
 
         // Cold sample: no CPU yet, ram = (1024+1024)*4096 bytes = 8 MiB.
         let (pct, ram) = tracker.sample_tree_stats(&snap, "slot-a", 10, 1_000);
@@ -1016,9 +1033,19 @@ mod tests {
         let (pct, _) = tracker.sample_tree_stats(&snap, "slot-a", 10, 2_300);
         assert_eq!(pct, 16.7);
 
-        // Too-short interval yields 0.0.
-        let (pct, _) = tracker.sample_tree_stats(&snap, "slot-a", 10, 2_310);
-        assert_eq!(pct, 0.0);
+        // Sub-window burst (<200ms) keeps last stable percentage and preserves the 2_300ms baseline.
+        snap.procs.get_mut(&10).unwrap().ticks = 135;
+        let (pct, _) = tracker.sample_tree_stats(&snap, "slot-a", 10, 2_350);
+        assert_eq!(pct, 16.7);
+
+        // Out-of-order older snapshot (ts <= 2_300ms) does not overwrite baseline or spike.
+        let (pct, _) = tracker.sample_tree_stats(&snap, "slot-a", 10, 2_250);
+        assert_eq!(pct, 16.7);
+
+        // Next full window from preserved 2_300ms baseline: +10 ticks over 500ms = 20.0%.
+        snap.procs.get_mut(&10).unwrap().ticks = 143;
+        let (pct, _) = tracker.sample_tree_stats(&snap, "slot-a", 10, 2_800);
+        assert_eq!(pct, 20.0);
 
         // Process restart (ticks go backwards) yields 0.0 and resets baseline.
         snap.procs.get_mut(&10).unwrap().ticks = 5;
