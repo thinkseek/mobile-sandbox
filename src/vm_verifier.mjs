@@ -15,7 +15,7 @@ import {
 } from "./generated/cairn_verified.ts";
 import { shellQuote } from "./driver_x86sim.mjs";
 
-const CRASH_LOG_RE = /\b(FATAL EXCEPTION|ANR in|EXC_BAD_ACCESS|EXC_CRASH|SIGSEGV|SIGABRT|SIGBUS|Termination Reason|Fatal error|Application Error|Faulting application|segfault|core dumped|Out of memory)\b/i;
+const CRASH_LOG_RE = /(?:\b(?:FATAL EXCEPTION|ANR in|EXC_BAD_ACCESS|EXC_CRASH|SIGABRT|SIGSEGV|SIGBUS|Termination Reason|Fatal error|Assertion failure|Terminating app due to uncaught exception|Application Error|Faulting application|segfault|core dumped|Out of memory|Crash)\b|\.ips\b)/i;
 
 export function countLogCrashes(logRes, platform = "") {
   if (!logRes || typeof logRes !== "object") return { ok: false, crashes: 0, anrs: 0 };
@@ -237,7 +237,10 @@ export async function verifySlotWithCairn(slot, target, payload = {}, { execSlot
     mark("sqlite_checks", allSqlOk, { results: sqliteResults });
   }
   if (procChecks.length) {
-    const procHay = JSON.stringify(procRes?.processes || procRes?.top || procRes?.gui || procRes?.windows || []).toLowerCase();
+    const procParts = ["processes", "gui", "top", "windows"]
+      .map((k) => procRes?.[k])
+      .filter((v) => v !== undefined && v !== null);
+    const procHay = JSON.stringify(procParts.length ? procParts : (procRes || [])).toLowerCase();
     const procResults = procChecks.map((pc) => {
       const pname = String(pc?.name || "").trim();
       const wantRunning = pc?.running !== false;

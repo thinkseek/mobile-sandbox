@@ -3,6 +3,7 @@
 
 import crypto from "node:crypto";
 import { annotateSomScreenshot } from "./png_overlay.mjs";
+import { countLogCrashes } from "./vm_verifier.mjs";
 
 export const PLATFORM_CAPABILITIES = Object.freeze({
   android: Object.freeze({
@@ -218,6 +219,121 @@ export function normalizeAppsResult(res, platform) {
     platform: plat,
     apps,
     count,
+  };
+}
+
+export function normalizeProcessesResult(res, platform) {
+  if (!res || typeof res !== "object") return res;
+  const plat = res.platform || platform;
+  let processes = Array.isArray(res.processes) ? res.processes : null;
+  if (!processes) {
+    processes = [];
+    const seenPids = new Set();
+    const seenKeys = new Set();
+    for (const key of ["gui", "top", "windows"]) {
+      if (!Array.isArray(res[key])) continue;
+      for (const item of res[key]) {
+        if (item && typeof item === "object") {
+          const pid = Number(item.pid);
+          if (Number.isInteger(pid) && pid > 0) {
+            if (seenPids.has(pid)) continue;
+            seenPids.add(pid);
+          } else {
+            const k = `${String(item.name || "")}|${String(item.title || "")}|${String(item.wm_class || "")}`;
+            if (k !== "||") {
+              if (seenKeys.has(k)) continue;
+              seenKeys.add(k);
+            }
+          }
+        }
+        processes.push(item);
+      }
+    }
+  }
+  const count = Array.isArray(res.processes) && Number.isFinite(Number(res.count))
+    ? Number(res.count)
+    : processes.length;
+  return {
+    ...res,
+    platform: plat,
+    processes,
+    count,
+  };
+}
+
+export function normalizeLogsResult(res, platform) {
+  if (!res || typeof res !== "object") return res;
+  const plat = res.platform || platform;
+  let entries = Array.isArray(res.entries) ? res.entries : null;
+  if (!entries) {
+    const raw = typeof res.logs === "string" ? res.logs : (typeof res.output === "string" ? res.output : "");
+    entries = raw ? raw.split(/\r?\n/).filter((l) => l.trim().length > 0) : [];
+  }
+  const count = Array.isArray(res.entries) && Number.isFinite(Number(res.count))
+    ? Number(res.count)
+    : entries.length;
+  const next = {
+    ...res,
+    platform: plat,
+    entries,
+    count,
+  };
+  if (res.crashes === undefined || res.crashes === null || !Number.isFinite(Number(res.crashes))) {
+    next.crashes = countLogCrashes(next, plat).crashes;
+  }
+  return next;
+}
+
+export function normalizeNetworkResult(res, platform) {
+  if (!res || typeof res !== "object") return res;
+  const plat = res.platform || platform;
+  let connections;
+  let synthesized = false;
+  if (Array.isArray(res.connections)) {
+    connections = res.connections;
+  } else if (typeof res.connections === "string") {
+    synthesized = true;
+    const trimmed = res.connections.trim();
+    if (!trimmed) {
+      connections = [];
+    } else if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        connections = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === "object" ? [parsed] : []);
+      } catch {
+        connections = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      }
+    } else {
+      connections = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    }
+  } else if (typeof res.output === "string") {
+    synthesized = true;
+    const trimmed = res.output.trim();
+    if (!trimmed || /^no requests\b/i.test(trimmed)) {
+      connections = [];
+    } else {
+      connections = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    }
+  } else {
+    synthesized = true;
+    connections = [];
+  }
+  const count = !synthesized && Number.isFinite(Number(res.count))
+    ? Number(res.count)
+    : connections.length;
+  return {
+    ...res,
+    platform: plat,
+    connections,
+    count,
+  };
+}
+
+export function normalizeClipboardResult(res, platform) {
+  if (!res || typeof res !== "object") return res;
+  return {
+    ...res,
+    platform: res.platform || platform,
   };
 }
 

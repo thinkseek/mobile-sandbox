@@ -9607,7 +9607,16 @@ test("VmFleetManager bounds status cache staleness and maps iOS tap misses to 40
 
 test("5-OS perception normalization: off-screen filter, Windows idle desktop foreground, and iOS app_logs envelope unwrapping", async () => {
   const http = await import("node:http");
-  const { normalizeSnapshotElements, normalizeForegroundResult, normalizeAppsResult } = await import("../src/vm_contract.mjs");
+  const {
+    normalizeSnapshotElements,
+    normalizeForegroundResult,
+    normalizeAppsResult,
+    normalizeProcessesResult,
+    normalizeLogsResult,
+    normalizeNetworkResult,
+    normalizeClipboardResult,
+  } = await import("../src/vm_contract.mjs");
+  const { countLogCrashes, verifySlotWithCairn } = await import("../src/vm_verifier.mjs");
   const { createX86SimDriver } = await import("../src/driver_x86sim.mjs");
 
   const norm = normalizeSnapshotElements([
@@ -9652,6 +9661,66 @@ test("5-OS perception normalization: off-screen filter, Windows idle desktop for
   assert.equal(linuxApps.platform, "linux");
   assert.equal(linuxApps.count, 2);
   assert.equal(linuxApps.apps[0].name, "xfdesktop");
+
+  // 5-OS processes/logs/network/clipboard normalization + process_checks gui/windows union
+  const winProcs = normalizeProcessesResult({
+    ok: true,
+    gui: [{ pid: 9001, name: "notepad", title: "Untitled" }, { pid: 6520, name: "explorer", title: "Program Manager" }],
+    gui_count: 2,
+    top: [{ pid: 6520, name: "explorer", title: "" }, { pid: 3416, name: "svchost", title: "" }],
+  }, "windows");
+  assert.equal(winProcs.platform, "windows");
+  assert.equal(winProcs.count, 3);
+  assert.equal(winProcs.processes[0].name, "notepad");
+  assert.equal(winProcs.processes[1].title, "Program Manager");
+  assert.equal(winProcs.gui_count, 2);
+
+  const linuxProcs = normalizeProcessesResult({
+    ok: true,
+    top: [{ pid: 601, name: "Xorg" }],
+    windows: [{ pid: 601, title: "Desktop" }, { pid: 4242, title: "Mousepad", wm_class: "mousepad" }],
+  }, "linux");
+  assert.equal(linuxProcs.platform, "linux");
+  assert.equal(linuxProcs.count, 2);
+  assert.equal(linuxProcs.processes[1].wm_class, "mousepad");
+
+  const iosLogs = normalizeLogsResult({
+    ok: true,
+    phone: "ios-1",
+    count: 2,
+    entries: ["normal", "Assertion failure in -[Foo bar]"],
+  }, "ios");
+  assert.equal(iosLogs.platform, "ios");
+  assert.equal(iosLogs.crashes, 1);
+  assert.equal(countLogCrashes({ ok: true, entries: ["Crash report /tmp/a.ips", "crashed word ignored"] }, "ios").crashes, 1);
+
+  const winNet = normalizeNetworkResult({ ok: true, platform: "windows", connections: '[{"LocalPort":49678,"RemotePort":443}]' }, "windows");
+  assert.equal(winNet.count, 1);
+  assert.equal(winNet.connections[0].RemotePort, 443);
+  const winNetSingle = normalizeNetworkResult({ ok: true, connections: '{"LocalPort":1234,"RemotePort":80}' }, "windows");
+  assert.equal(winNetSingle.platform, "windows");
+  assert.equal(winNetSingle.count, 1);
+  assert.equal(winNetSingle.connections[0].LocalPort, 1234);
+  const iosNet = normalizeNetworkResult({ ok: true, phone: "ios-1", output: "no requests (capture is off)" }, "ios");
+  assert.equal(iosNet.platform, "ios");
+  assert.equal(iosNet.count, 0);
+  assert.deepEqual(iosNet.connections, []);
+  const clipNorm = normalizeClipboardResult({ ok: true, text: "abc" }, "macos");
+  assert.equal(clipNorm.platform, "macos");
+
+  const verWin = await verifySlotWithCairn(
+    "win11-21",
+    { platform: "windows" },
+    { require_no_crash: false, process_checks: [{ name: "notepad", running: true }, { name: "svchost", running: true }] },
+    {
+      execSlotAction: async (_slot, p) => (p.action === "processes"
+        ? { ok: true, gui: [{ pid: 9001, name: "notepad" }], top: [{ pid: 3416, name: "svchost" }] }
+        : { ok: true }),
+      captureSlotFrame: async () => ({ frame_hash: "h1" }),
+    },
+  );
+  assert.equal(verWin.verdict, "pass");
+  assert.equal(verWin.checks.process_checks.ok, true);
 
   const server = http.createServer((req, res) => {
     let raw = "";

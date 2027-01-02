@@ -59,7 +59,11 @@ import {
   computeUiDiff,
   getPlatformCapabilities,
   normalizeAppsResult,
+  normalizeClipboardResult,
   normalizeForegroundResult,
+  normalizeLogsResult,
+  normalizeNetworkResult,
+  normalizeProcessesResult,
   normalizeSnapshotElements,
   probeImageDimensions,
   rankTargetCandidates,
@@ -1855,7 +1859,7 @@ export function createVmFleetManager(opts = {}) {
         return await t.driver.launch(t.phone, { bundleId: pkgName, url, args, after });
       }
       if (action === "clipboard") {
-        const cAct = subaction || mode || (text !== undefined ? "set" : "get");
+        const cAct = subaction || mode || payload?.operation || (text !== undefined ? "set" : "get");
         if (t.platform === "macos") {
           try {
             return cAct === "set"
@@ -1920,7 +1924,7 @@ export function createVmFleetManager(opts = {}) {
       if (action === "logs") return await winDesktopCall(slot, t, "GET", `/logs?lines=${Math.max(1, Math.min(100, Math.trunc(Number(lines) || 20)))}`);
       if (action === "processes" || action === "apps") return await winDesktopCall(slot, t, "GET", "/processes");
       if (action === "clipboard") {
-        const cAct = subaction || mode || (text !== undefined ? "set" : "get");
+        const cAct = subaction || mode || payload?.operation || (text !== undefined ? "set" : "get");
         return cAct === "set"
           ? await winDesktopCall(slot, t, "POST", "/clipboard", { text: String(text ?? "") })
           : await winDesktopCall(slot, t, "GET", "/clipboard");
@@ -1996,7 +2000,7 @@ export function createVmFleetManager(opts = {}) {
         return (await linuxDesktopCall(slot, t, "GET", "/processes")) || (await linuxUiCall(slot, t, ["processes"]));
       }
       if (action === "clipboard") {
-        const cAct = subaction || mode || (text !== undefined ? "set" : "get");
+        const cAct = subaction || mode || payload?.operation || (text !== undefined ? "set" : "get");
         if (cAct === "set") {
           const direct = await linuxDesktopCall(slot, t, "POST", "/clipboard", { text: String(text ?? "") });
           if (direct) return direct;
@@ -2253,7 +2257,7 @@ export function createVmFleetManager(opts = {}) {
         return { ok: true, serial: t.serial, package: String(pkgName), ...r };
       }
       if (action === "clipboard" && useFastPools && t.grpcPort) {
-        const cAct = subaction || mode || (text !== undefined ? "set" : "get");
+        const cAct = subaction || mode || payload?.operation || (text !== undefined ? "set" : "get");
         if (cAct === "set") {
           await getAndroidGrpc(slot, t).setClipboard(String(text ?? ""));
           return { ok: true, serial: t.serial, action: "set", length: String(text ?? "").length, transport: "android-grpc" };
@@ -2278,8 +2282,10 @@ export function createVmFleetManager(opts = {}) {
     const action = payload?.action;
     const subaction = payload?.subaction;
     const mode = payload?.mode;
+    const op = payload?.operation;
+    const clipOp = subaction || mode || op || (payload?.text !== undefined ? "set" : "get");
     const isReadOnly = READ_ONLY_ACTIONS.has(action)
-      || (action === "clipboard" && (subaction === "get" || mode === "get" || (subaction !== "set" && mode !== "set" && payload?.text === undefined)))
+      || (action === "clipboard" && clipOp === "get")
       || (action === "checkpoint" && (subaction === "list" || !subaction))
       || (action === "record" && String(subaction || mode || "status").toLowerCase() === "status");
     if (t.isHostVm && !isReadOnly && payload?.allow_host_control !== true) {
@@ -2326,6 +2332,14 @@ export function createVmFleetManager(opts = {}) {
       res = normalizeForegroundResult(res, t.platform, resolveSlotViewport(t.platform, { lastViewport: res.viewport || lastViewportBySlot.get(slot) }));
     } else if (action === "apps" && res && typeof res === "object") {
       res = normalizeAppsResult(res, t.platform);
+    } else if (action === "processes" && res && typeof res === "object") {
+      res = normalizeProcessesResult(res, t.platform);
+    } else if (action === "logs" && res && typeof res === "object") {
+      res = normalizeLogsResult(res, t.platform);
+    } else if (action === "network" && res && typeof res === "object") {
+      res = normalizeNetworkResult(res, t.platform);
+    } else if (action === "clipboard" && res && typeof res === "object") {
+      res = normalizeClipboardResult(res, t.platform);
     }
 
     if (observeMode && res && typeof res === "object" && res.ok !== false) {
