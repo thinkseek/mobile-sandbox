@@ -4765,10 +4765,10 @@ impl FleetInner {
             }
             "processes" => {
                 let r = self
-                    .android_run_shell(slot, serial, "ps -A -o PID,RSS,NAME | head -n 40", 8000)
+                    .android_run_shell(slot, serial, "ps -A -o PID,RSS,NAME", 8000)
                     .await?;
                 let stdout = r.get("stdout").and_then(Value::as_str).unwrap_or("");
-                let mut procs = Vec::new();
+                let mut rows: Vec<(f64, Value)> = Vec::new();
                 for line in stdout.lines().skip(1) {
                     let l = line.trim();
                     if l.is_empty() {
@@ -4778,15 +4778,25 @@ impl FleetInner {
                     if p.len() >= 3 {
                         let pid = p[0].parse::<i64>().unwrap_or(0);
                         let mem_kb = p[1].parse::<f64>().unwrap_or(0.0);
-                        procs.push(json!({
-                            "pid": pid,
-                            "mem_mb": (mem_kb / 1024.0).round() as i64,
-                            "name": p[2..].join(" ")
-                        }));
+                        let name = p[2..].join(" ");
+                        // Skip zero-RSS kernel threads ([kthreadd], [kworker/...]) so user-space apps aren't crowded out.
+                        if mem_kb <= 0.0 && name.starts_with('[') && name.ends_with(']') {
+                            continue;
+                        }
+                        rows.push((
+                            mem_kb,
+                            json!({
+                                "pid": pid,
+                                "mem_mb": (mem_kb / 1024.0).round() as i64,
+                                "name": name
+                            }),
+                        ));
                     } else {
-                        procs.push(json!({ "raw": l }));
+                        rows.push((-1.0, json!({ "raw": l })));
                     }
                 }
+                rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let procs: Vec<Value> = rows.into_iter().take(200).map(|(_, v)| v).collect();
                 let count = procs.len();
                 Ok(json!({
                     "ok": true, "platform": "android", "serial": serial,
