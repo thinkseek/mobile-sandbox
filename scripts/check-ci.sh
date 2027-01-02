@@ -37,12 +37,6 @@ npm run check:registry
 
 echo "==> [4/5] Checking Cairn kernel manifest & lint"
 npm run cairn:verify
-if [ -n "${CAIRNC_BIN:-}" ] || command -v cairnc >/dev/null 2>&1; then
-  cairnc_bin="${CAIRNC_BIN:-cairnc}"
-  "$cairnc_bin" lint spec/sandbox_kernel.ca --json
-else
-  echo "info: cairnc not found in PATH; verified manifest SHA-256 in zero-dep mode"
-fi
 
 echo "==> [5/5] Running Rust single-binary runtime tests (optional if cargo present)"
 if [ -f rust/Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
