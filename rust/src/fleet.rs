@@ -327,7 +327,7 @@ fn b64_encode(bytes: &[u8]) -> String {
 fn b64_decode(raw: &str) -> Option<Vec<u8>> {
     let clean: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
     if clean.is_empty() {
-        return None;
+        return Some(Vec::new());
     }
     base64::engine::general_purpose::STANDARD
         .decode(&clean)
@@ -356,6 +356,56 @@ fn try_json(s: &str) -> Option<Value> {
 fn set_transport(v: &mut Value, transport: &str) {
     if let Some(obj) = v.as_object_mut() {
         obj.insert("transport".to_string(), json!(transport));
+    }
+}
+
+fn annotate_agent_response(v: &mut Value, transport: &str, status: u16) {
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("transport".to_string(), json!(transport));
+        if status >= 400 && !obj.contains_key("status") {
+            obj.insert("status".to_string(), json!(status));
+        }
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn parse_sqlite_stdout(stdout: &str) -> (Value, i64) {
+    let trimmed = stdout.trim();
+    match try_json(trimmed) {
+        Some(Value::Object(obj)) => {
+            let rows = obj
+                .get("rows")
+                .and_then(Value::as_array)
+                .cloned()
+                .map(Value::Array)
+                .unwrap_or_else(|| json!([]));
+            let count = obj
+                .get("count")
+                .and_then(as_f64_value)
+                .map(|f| f.trunc() as i64)
+                .unwrap_or_else(|| rows.as_array().map(|a| a.len() as i64).unwrap_or(0));
+            (rows, count)
+        }
+        Some(Value::Array(arr)) => {
+            let n = arr.len() as i64;
+            (Value::Array(arr), n)
+        }
+        _ => {
+            let lines: Vec<Value> = trimmed
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| json!(l))
+                .collect();
+            let n = lines.len() as i64;
+            (Value::Array(lines), n)
+        }
     }
 }
 
@@ -3260,8 +3310,8 @@ impl FleetInner {
                 Some(b) => self.agent.post_json(slot, direct_port, route, b, timeout_ms).await,
                 None => self.agent.get_json(slot, direct_port, route, timeout_ms).await,
             };
-            if let Ok((_status, mut val)) = res {
-                set_transport(&mut val, "win-agent-http");
+            if let Ok((status, mut val)) = res {
+                annotate_agent_response(&mut val, "win-agent-http", status);
                 return Ok(val);
             }
         }
@@ -3330,8 +3380,8 @@ impl FleetInner {
             None => self.agent.get_json(slot, direct_port, route, timeout_ms).await,
         };
         match res {
-            Ok((_status, mut val)) => {
-                set_transport(&mut val, "linux-agent-http");
+            Ok((status, mut val)) => {
+                annotate_agent_response(&mut val, "linux-agent-http", status);
                 Some(val)
             }
             Err(_) => None,
@@ -3382,8 +3432,8 @@ impl FleetInner {
                 Some(b) => self.agent.post_json(slot, port, route, b, timeout_ms).await,
                 None => self.agent.get_json(slot, port, route, timeout_ms).await,
             };
-            if let Ok((_status, mut val)) = res {
-                set_transport(&mut val, "macos-agent-http");
+            if let Ok((status, mut val)) = res {
+                annotate_agent_response(&mut val, "macos-agent-http", status);
                 return Ok(val);
             }
         }
@@ -3672,13 +3722,15 @@ impl FleetInner {
                         .unwrap_or(false);
                     let snap = driver.snapshot(&phone, true, false).await.ok();
                     let proc_count = if include_procs {
-                        self.x86_processes(driver, &phone)
-                            .await
-                            .ok()
-                            .and_then(|p| p.get("processes").and_then(Value::as_array).map(|a| a.len()))
-                            .unwrap_or(0)
+                        Some(
+                            self.x86_processes(driver, &phone)
+                                .await
+                                .ok()
+                                .and_then(|p| p.get("processes").and_then(Value::as_array).map(|a| a.len()))
+                                .unwrap_or(0),
+                        )
                     } else {
-                        0
+                        None
                     };
                     if let Some(snap) = &snap {
                         if let Some(vp_val) = snap.get("viewport").cloned() {
@@ -3705,7 +3757,9 @@ impl FleetInner {
                         out.insert("viewport".into(), vp.clone());
                     }
                     out.insert("header".into(), json!(first_line));
-                    out.insert("process_count".into(), json!(proc_count));
+                    if let Some(pc) = proc_count {
+                        out.insert("process_count".into(), json!(pc));
+                    }
                     out.insert(
                         "transport".into(),
                         json!(snap.as_ref().and_then(|s| s.get("transport")).and_then(Value::as_str).unwrap_or("hub-mcp")),
@@ -5610,12 +5664,16 @@ impl FleetInner {
                         return Ok(direct);
                     }
                     let dir = posix_dirname(&remote_path);
-                    let cmd = format!(
-                        "mkdir -p {} && printf '%s' {} | base64 -d > {}",
-                        shell_quote(&dir),
-                        shell_quote(&b64),
-                        shell_quote(&remote_path)
-                    );
+                    let cmd = if buf.is_empty() {
+                        format!("mkdir -p {} && : > {}", shell_quote(&dir), shell_quote(&remote_path))
+                    } else {
+                        format!(
+                            "mkdir -p {} && printf '%s' {} | base64 -d > {}",
+                            shell_quote(&dir),
+                            shell_quote(&b64),
+                            shell_quote(&remote_path)
+                        )
+                    };
                     let r = self.exec_command(slot, t, &cmd).await?;
                     Ok(json!({
                         "ok": r.get("ok").and_then(Value::as_bool) != Some(false),
@@ -5660,12 +5718,16 @@ impl FleetInner {
                         }));
                     }
                     let dir = posix_dirname(&remote_path);
-                    let cmd = format!(
-                        "mkdir -p {} && printf '%s' {} | base64 -d > {}",
-                        shell_quote(&dir),
-                        shell_quote(&b64),
-                        shell_quote(&remote_path)
-                    );
+                    let cmd = if buf.is_empty() {
+                        format!("mkdir -p {} && : > {}", shell_quote(&dir), shell_quote(&remote_path))
+                    } else {
+                        format!(
+                            "mkdir -p {} && printf '%s' {} | base64 -d > {}",
+                            shell_quote(&dir),
+                            shell_quote(&b64),
+                            shell_quote(&remote_path)
+                        )
+                    };
                     let r = self.exec_command(slot, t, &cmd).await?;
                     Ok(json!({
                         "ok": r.get("ok").and_then(Value::as_bool) != Some(false),
@@ -5767,15 +5829,18 @@ impl FleetInner {
     }
 
     async fn pull_via_exec(&self, slot: &str, t: &SlotTarget, remote_path: &str) -> Result<Value, ApiError> {
+        let qp = shell_quote(remote_path);
         let cmd = format!(
-            "sz=$(wc -c < {} 2>/dev/null) || exit 2; [ \"$sz\" -le {} ] || {{ echo \"__MS_TOO_LARGE__:$sz\"; exit 3; }}; base64 -w0 {} 2>/dev/null || base64 {} | tr -d '\\r\\n'",
-            shell_quote(remote_path),
-            MAX_FILE_TRANSFER_BYTES,
-            shell_quote(remote_path),
-            shell_quote(remote_path)
+            "if [ ! -f {qp} ]; then echo \"__MS_NOT_FOUND__\"; else sz=$(wc -c < {qp} 2>/dev/null || echo 0); if [ \"$sz\" -gt {MAX_FILE_TRANSFER_BYTES} ]; then echo \"__MS_TOO_LARGE__:$sz\"; elif [ \"$sz\" -eq 0 ]; then echo \"__MS_EMPTY__\"; else base64 -w0 {qp} 2>/dev/null || base64 {qp} | tr -d '\\r\\n'; fi; fi"
         );
         let r = self.exec_command(slot, t, &cmd).await?;
         let stdout = r.get("stdout").and_then(Value::as_str).unwrap_or("");
+        if stdout.contains("__MS_NOT_FOUND__") {
+            return Ok(json!({
+                "ok": false, "status": 404, "platform": t.platform(),
+                "remote_path": remote_path, "error": "file_not_found"
+            }));
+        }
         if stdout.contains("__MS_TOO_LARGE__:") {
             return Err(ApiError::new(
                 413,
@@ -5783,12 +5848,19 @@ impl FleetInner {
                 format!("file_pull exceeds {MAX_FILE_TRANSFER_BYTES} byte limit"),
             ));
         }
+        if stdout.trim() == "__MS_EMPTY__" {
+            return Ok(json!({
+                "ok": true, "platform": t.platform(), "remote_path": remote_path,
+                "bytes": 0, "content_base64": "",
+                "transport": r.get("transport").cloned().unwrap_or(json!("exec"))
+            }));
+        }
         let b64: String = stdout.chars().filter(|c| !c.is_whitespace()).collect();
         let ok = r.get("ok").and_then(Value::as_bool) != Some(false);
         if !ok || b64.is_empty() {
             return Ok(json!({
                 "ok": false, "status": 404, "platform": t.platform(),
-                "remote_path": remote_path, "error": "file_not_found_or_empty"
+                "remote_path": remote_path, "error": "file_not_found"
             }));
         }
         let raw = b64_decode(&b64).unwrap_or_default();
@@ -6148,6 +6220,74 @@ impl FleetInner {
         Value::Object(out)
     }
 
+    async fn run_host_sqlite_fallback(
+        &self,
+        slot: &str,
+        t: &SlotTarget,
+        db_path: &str,
+        query: &str,
+        py_code: &str,
+    ) -> Result<String, String> {
+        let pull_res = self
+            .handle_file_transfer(slot, t, "file_pull", &json!({ "remote_path": db_path }))
+            .await
+            .map_err(|e| e.message)?;
+        if pull_res.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(pull_res
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("sqlite_file_pull_failed")
+                .to_string());
+        }
+        let b64 = pull_res
+            .get("content_base64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "sqlite_file_pull_missing_content".to_string())?;
+        let raw = b64_decode(b64).ok_or_else(|| "sqlite_file_pull_invalid_base64".to_string())?;
+        let tmp_dir = std::env::temp_dir().join(format!("ms-sqlite-{}", uuid::Uuid::new_v4().simple()));
+        tokio::fs::create_dir_all(&tmp_dir)
+            .await
+            .map_err(|e| format!("sqlite tmpdir failed: {e}"))?;
+        let _guard = TempDirGuard(tmp_dir.clone());
+        let local_db = tmp_dir.join("target.db");
+        tokio::fs::write(&local_db, raw)
+            .await
+            .map_err(|e| format!("sqlite write failed: {e}"))?;
+        for suffix in ["-wal", "-shm"] {
+            if let Ok(side) = self
+                .handle_file_transfer(slot, t, "file_pull", &json!({ "remote_path": format!("{db_path}{suffix}") }))
+                .await
+            {
+                if side.get("ok").and_then(Value::as_bool) == Some(true) {
+                    if let Some(sb64) = side.get("content_base64").and_then(Value::as_str) {
+                        if let Some(sraw) = b64_decode(sb64) {
+                            if !sraw.is_empty() {
+                                let _ = tokio::fs::write(tmp_dir.join(format!("target.db{suffix}")), sraw).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let child = tokio::process::Command::new("python3")
+            .arg("-c")
+            .arg(py_code)
+            .arg(local_db.as_os_str())
+            .arg(query)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("host python3 sqlite spawn failed: {e}"))?;
+        let out = wait_child_output_timeout(child, Duration::from_secs(10), "host sqlite query timeout").await?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() { "host_sqlite_query_failed".into() } else { err });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
     async fn run_guest_sqlite_check(&self, slot: &str, t: &SlotTarget, check: &Value) -> Value {
         let db_path = {
             let p = check.get("db_path").and_then(Value::as_str).unwrap_or("");
@@ -6165,68 +6305,90 @@ impl FleetInner {
             return json!({ "ok": false, "db_path": db_path, "error": "sqlite_check_unsupported_on_ios" });
         }
         let py_code = "import sqlite3, json, sys; con = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True); cur = con.execute(sys.argv[2]); rows = cur.fetchall(); print(json.dumps({'ok': True, 'count': len(rows), 'rows': rows[:50]}, default=str))";
-        let cmd = match t.platform() {
-            "windows" => {
-                let b64_py = b64_encode(py_code.as_bytes());
-                let b64_db = b64_encode(db_path.as_bytes());
-                let b64_sql = b64_encode(query.as_bytes());
-                format!(
-                    "python -c \"import base64,sys; code=base64.b64decode('{b64_py}').decode(); sys.argv=['q',base64.b64decode('{b64_db}').decode(),base64.b64decode('{b64_sql}').decode()]; exec(code)\""
-                )
+        let stdout = if t.platform() == "windows" {
+            match self.run_host_sqlite_fallback(slot, t, &db_path, &query, py_code).await {
+                Ok(out) => out,
+                Err(pull_err) => {
+                    let b64_py = b64_encode(py_code.as_bytes());
+                    let b64_db = b64_encode(db_path.as_bytes());
+                    let b64_sql = b64_encode(query.as_bytes());
+                    let cmd = format!(
+                        "python -c \"import base64,sys; code=base64.b64decode('{b64_py}').decode(); sys.argv=['q',base64.b64decode('{b64_db}').decode(),base64.b64decode('{b64_sql}').decode()]; exec(code)\""
+                    );
+                    match self.exec_command(slot, t, &cmd).await {
+                        Ok(r) if r.get("ok").and_then(Value::as_bool) != Some(false) => {
+                            r.get("stdout").and_then(Value::as_str).unwrap_or("").trim().to_string()
+                        }
+                        _ => {
+                            return json!({
+                                "ok": false, "db_path": db_path,
+                                "error": pull_err.chars().take(200).collect::<String>()
+                            });
+                        }
+                    }
+                }
             }
-            "android" => format!("sqlite3 {} {}", shell_quote(&db_path), shell_quote(&query)),
-            _ => format!(
-                "python3 -c {} {} {}",
-                shell_quote(py_code),
-                shell_quote(&db_path),
-                shell_quote(&query)
-            ),
+        } else {
+            let cmd = match t.platform() {
+                // Retail macOS bundles native /usr/bin/sqlite3 (avoids Xcode CLT python3 stub dialog).
+                "macos" => format!(
+                    "[ -f {} ] && /usr/bin/sqlite3 -readonly -json {} {}",
+                    shell_quote(&db_path),
+                    shell_quote(&db_path),
+                    shell_quote(&query)
+                ),
+                "android" => format!(
+                    "[ -f {} ] && sqlite3 -readonly {} {}",
+                    shell_quote(&db_path),
+                    shell_quote(&db_path),
+                    shell_quote(&query)
+                ),
+                _ => format!(
+                    "python3 -c {} {} {}",
+                    shell_quote(py_code),
+                    shell_quote(&db_path),
+                    shell_quote(&query)
+                ),
+            };
+            let r = match self.exec_command(slot, t, &cmd).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return json!({ "ok": false, "db_path": db_path, "error": e.message });
+                }
+            };
+            if r.get("ok").and_then(Value::as_bool) == Some(false) {
+                let err_src = r
+                    .get("stderr")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| r.get("error").and_then(Value::as_str))
+                    .unwrap_or("sqlite_exec_failed");
+                let low = err_src.to_lowercase();
+                let missing_tool = low.contains("not found")
+                    || low.contains("not recognized")
+                    || low.contains("no developer tools")
+                    || low.contains("xcode-select");
+                if missing_tool {
+                    match self.run_host_sqlite_fallback(slot, t, &db_path, &query, py_code).await {
+                        Ok(out) => out,
+                        Err(pull_err) => {
+                            return json!({
+                                "ok": false, "db_path": db_path,
+                                "error": pull_err.chars().take(200).collect::<String>()
+                            });
+                        }
+                    }
+                } else {
+                    return json!({
+                        "ok": false, "db_path": db_path,
+                        "error": err_src.chars().take(200).collect::<String>()
+                    });
+                }
+            } else {
+                r.get("stdout").and_then(Value::as_str).unwrap_or("").trim().to_string()
+            }
         };
-        let r = match self.exec_command(slot, t, &cmd).await {
-            Ok(r) => r,
-            Err(e) => {
-                return json!({ "ok": false, "db_path": db_path, "error": e.message });
-            }
-        };
-        if r.get("ok").and_then(Value::as_bool) == Some(false) {
-            let err_src = r
-                .get("stderr")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| r.get("error").and_then(Value::as_str))
-                .unwrap_or("sqlite_exec_failed");
-            return json!({
-                "ok": false, "db_path": db_path,
-                "error": err_src.chars().take(200).collect::<String>()
-            });
-        }
-        let stdout = r.get("stdout").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        let parsed = try_json(&stdout);
-        let (rows, row_count) = match parsed.as_ref().and_then(|p| p.as_object()) {
-            Some(obj) => {
-                let rows = obj
-                    .get("rows")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .map(Value::Array)
-                    .unwrap_or_else(|| json!([]));
-                let count = obj
-                    .get("count")
-                    .and_then(as_f64_value)
-                    .map(|f| f.trunc() as i64)
-                    .unwrap_or_else(|| rows.as_array().map(|a| a.len() as i64).unwrap_or(0));
-                (rows, count)
-            }
-            None => {
-                let lines: Vec<Value> = stdout
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .map(|l| json!(l))
-                    .collect();
-                let n = lines.len() as i64;
-                (Value::Array(lines), n)
-            }
-        };
+        let (rows, row_count) = parse_sqlite_stdout(&stdout);
         let serialized = rows.to_string();
         let mut reasons: Vec<String> = Vec::new();
         if let Some(min_rows) = check.get("min_rows").and_then(as_f64_value) {
@@ -8345,5 +8507,30 @@ mod tests {
         let nested_type = normalize_rl_step_payload(&json!({ "action": { "type": "wait", "ms": 25 } }));
         assert_eq!(nested_type["action"], "wait");
         assert_eq!(nested_type["ms"], 25);
+    }
+
+    #[test]
+    fn empty_base64_agent_status_propagation_and_sqlite_json_array_parsing() {
+        assert_eq!(b64_decode(""), Some(Vec::new()));
+        assert_eq!(b64_decode("   \n "), Some(Vec::new()));
+        assert_eq!(b64_decode("aGk="), Some(b"hi".to_vec()));
+        assert_eq!(b64_decode("!!!invalid!!!"), None);
+
+        let mut err_val = json!({ "ok": false, "error": "file_not_found" });
+        annotate_agent_response(&mut err_val, "win-agent-http", 404);
+        assert_eq!(err_val["status"], 404);
+        assert_eq!(err_val["transport"], "win-agent-http");
+
+        let mut ok_val = json!({ "ok": true });
+        annotate_agent_response(&mut ok_val, "linux-agent-http", 200);
+        assert!(ok_val.get("status").is_none());
+
+        let (arr_rows, arr_cnt) = parse_sqlite_stdout(r#"[{"k":"ok_nonce_42"},{"k":"second"}]"#);
+        assert_eq!(arr_cnt, 2);
+        assert!(arr_rows.to_string().contains("ok_nonce_42"));
+
+        let (empty_rows, empty_cnt) = parse_sqlite_stdout("");
+        assert_eq!(empty_cnt, 0);
+        assert_eq!(empty_rows, json!([]));
     }
 }

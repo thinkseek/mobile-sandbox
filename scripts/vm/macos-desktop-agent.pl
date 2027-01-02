@@ -274,17 +274,24 @@ sub get_logs {
         closedir($dh);
     }
     my @entries;
-    for my $lf ("/var/log/system.log", "/var/log/install.log") {
-        next unless -r $lf;
-        my ($rc, $out) = run_cmd("tail -n $lines " . sh_quote($lf), undef, 3);
-        if ($rc == 0 && $out ne "") {
-            push @entries, grep { /\S/ } split /\r?\n/, utf8_str($out);
-            last if @entries >= $lines;
-        }
+    my $fetch_n = $lines + 5;
+    my ($lrc, $lout) = run_cmd("/usr/bin/log show --last 1m --style compact 2>/dev/null | tail -n $fetch_n", undef, 5);
+    if ($lrc == 0 && $lout ne "") {
+        @entries = grep {
+            /\S/
+            && $_ !~ /^\s*Timestamp\s+Ty\b/
+            && $_ !~ /^\s*Filtering the log data\b/
+        } split /\r?\n/, utf8_str($lout);
     }
     if (!@entries) {
-        my ($rc, $out) = run_cmd("log show --last 1m --style compact 2>/dev/null | tail -n $lines", undef, 4);
-        @entries = grep { /\S/ } split /\r?\n/, utf8_str($out) if $rc == 0;
+        for my $lf ("/var/log/system.log", "/var/log/install.log") {
+            next unless -r $lf;
+            my ($rc, $out) = run_cmd("tail -n $lines " . sh_quote($lf), undef, 3);
+            if ($rc == 0 && $out ne "") {
+                push @entries, grep { /\S/ } split /\r?\n/, utf8_str($out);
+                last if @entries >= $lines;
+            }
+        }
     }
     if (@entries > $lines) {
         @entries = @entries[-$lines..-1];

@@ -1176,7 +1176,11 @@ export function createVmFleetManager(opts = {}) {
         });
         markDirectPortOk(winDirectPortState, slot);
         const parsed = await res.json();
-        return { ...parsed, transport: "win-agent-http" };
+        return {
+          ...parsed,
+          ...(res.status >= 400 && parsed?.status === undefined ? { status: res.status } : {}),
+          transport: "win-agent-http",
+        };
       } catch (err) {
         const code = err?.cause?.code || err?.code || "";
         if (code === "ECONNREFUSED" || code === "ECONNRESET" || /fetch failed/i.test(String(err?.message || ""))) {
@@ -1222,7 +1226,11 @@ export function createVmFleetManager(opts = {}) {
       });
       markDirectPortOk(linuxDirectPortState, slot);
       const parsed = await res.json();
-      return { ...parsed, transport: "linux-agent-http" };
+      return {
+        ...parsed,
+        ...(res.status >= 400 && parsed?.status === undefined ? { status: res.status } : {}),
+        transport: "linux-agent-http",
+      };
     } catch (err) {
       const code = err?.cause?.code || err?.code || "";
       if (code === "ECONNREFUSED" || code === "ECONNRESET" || /fetch failed/i.test(String(err?.message || ""))) {
@@ -1258,7 +1266,11 @@ export function createVmFleetManager(opts = {}) {
         });
         markDirectPortOk(macDirectPortState, slot);
         const parsed = await res.json();
-        return { ...parsed, transport: "macos-agent-http" };
+        return {
+          ...parsed,
+          ...(res.status >= 400 && parsed?.status === undefined ? { status: res.status } : {}),
+          transport: "macos-agent-http",
+        };
       } catch (err) {
         const code = err?.cause?.code || err?.code || "";
         if (code === "ECONNREFUSED" || code === "ECONNRESET" || /fetch failed/i.test(String(err?.message || ""))) {
@@ -1567,7 +1579,9 @@ export function createVmFleetManager(opts = {}) {
         const direct = await linuxDesktopCall(slot, target, "POST", "/file/push", { remote_path: remotePath, content_base64: b64 }, { timeoutMs: 25_000 });
         if (direct) return direct;
         const dir = path.posix.dirname(remotePath);
-        const cmd = `mkdir -p ${shellQuote(dir)} && printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(remotePath)}`;
+        const cmd = buf.length === 0
+          ? `mkdir -p ${shellQuote(dir)} && : > ${shellQuote(remotePath)}`
+          : `mkdir -p ${shellQuote(dir)} && printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(remotePath)}`;
         const r = await execSlotAction(slot, { action: "exec", command: cmd });
         return { ok: r.ok !== false, platform: "linux", remote_path: remotePath, bytes: buf.length, transport: r.transport };
       }
@@ -1577,7 +1591,9 @@ export function createVmFleetManager(opts = {}) {
           return { ok: true, platform: "android", serial: target.serial, remote_path: remotePath, bytes: buf.length, transport: "adb-push" };
         }
         const dir = path.posix.dirname(remotePath);
-        const cmd = `mkdir -p ${shellQuote(dir)} && printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(remotePath)}`;
+        const cmd = buf.length === 0
+          ? `mkdir -p ${shellQuote(dir)} && : > ${shellQuote(remotePath)}`
+          : `mkdir -p ${shellQuote(dir)} && printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(remotePath)}`;
         const r = await execSlotAction(slot, { action: "exec", command: cmd });
         return { ok: r.ok !== false, platform: "android", serial: target.serial, remote_path: remotePath, bytes: buf.length, transport: r.transport };
       }
@@ -1597,21 +1613,29 @@ export function createVmFleetManager(opts = {}) {
         }
       }
       if (!res) {
-        const cmd = `sz=$(wc -c < ${shellQuote(remotePath)} 2>/dev/null) || exit 2; [ "$sz" -le ${MAX_FILE_TRANSFER_BYTES} ] || { echo "__MS_TOO_LARGE__:$sz"; exit 3; }; base64 -w0 ${shellQuote(remotePath)} 2>/dev/null || base64 ${shellQuote(remotePath)} | tr -d '\\r\\n'`;
+        const qPath = shellQuote(remotePath);
+        const cmd = `if [ ! -f ${qPath} ]; then echo "__MS_NOT_FOUND__"; else sz=$(wc -c < ${qPath} 2>/dev/null || echo 0); if [ "$sz" -gt ${MAX_FILE_TRANSFER_BYTES} ]; then echo "__MS_TOO_LARGE__:$sz"; elif [ "$sz" -eq 0 ]; then echo "__MS_EMPTY__"; else base64 -w0 ${qPath} 2>/dev/null || base64 ${qPath} | tr -d '\\r\\n'; fi; fi`;
         const r = await execSlotAction(slot, { action: "exec", command: cmd });
         const stdoutStr = String(r.stdout || "");
+        if (stdoutStr.includes("__MS_NOT_FOUND__")) {
+          return { ok: false, status: 404, platform: target.platform, remote_path: remotePath, error: "file_not_found" };
+        }
         if (stdoutStr.includes("__MS_TOO_LARGE__:")) {
           throw Object.assign(new Error(`file_pull exceeds ${MAX_FILE_TRANSFER_BYTES} byte limit`), { status: 413, code: "file_too_large" });
         }
-        const b64 = stdoutStr.replace(/\s+/g, "");
-        if (!r.ok || !b64) {
-          return { ok: false, status: 404, platform: target.platform, remote_path: remotePath, error: "file_not_found_or_empty" };
+        if (stdoutStr.trim() === "__MS_EMPTY__") {
+          res = { ok: true, platform: target.platform, remote_path: remotePath, bytes: 0, content_base64: "", transport: r.transport };
+        } else {
+          const b64 = stdoutStr.replace(/\s+/g, "");
+          if (!r.ok || !b64) {
+            return { ok: false, status: 404, platform: target.platform, remote_path: remotePath, error: "file_not_found" };
+          }
+          const raw = Buffer.from(b64, "base64");
+          if (raw.length > MAX_FILE_TRANSFER_BYTES) {
+            throw Object.assign(new Error(`file_pull exceeds ${MAX_FILE_TRANSFER_BYTES} byte limit`), { status: 413, code: "file_too_large" });
+          }
+          res = { ok: true, platform: target.platform, remote_path: remotePath, bytes: raw.length, content_base64: b64, transport: r.transport };
         }
-        const raw = Buffer.from(b64, "base64");
-        if (raw.length > MAX_FILE_TRANSFER_BYTES) {
-          throw Object.assign(new Error(`file_pull exceeds ${MAX_FILE_TRANSFER_BYTES} byte limit`), { status: 413, code: "file_too_large" });
-        }
-        res = { ok: true, platform: target.platform, remote_path: remotePath, bytes: raw.length, content_base64: b64, transport: r.transport };
       }
     } else {
       return { ok: false, status: 501, platform: target.platform, error: "file_pull_unsupported_on_ios_without_app_container" };

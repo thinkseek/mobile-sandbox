@@ -10115,3 +10115,159 @@ test("5-OS logcat banner filtering, Android crash_count propagation, iOS foregro
   assert.equal(anrDone.outcome, "terminated_crash");
   assert.equal(anrDone.info.reward_breakdown.terminal_reward, 0);
 });
+
+test("5-OS file/SQLite/shell/ranking hardening: subshell isolation, empty/404 file transfer, macOS/Windows sqlite_checks, OCR noise guard, and macOS unified logs", async () => {
+  const { spawn } = await import("node:child_process");
+  const { DatabaseSync } = await import("node:sqlite");
+  const { PersistentAdbShell } = await import("../src/adb_shell.mjs");
+  const { createVmFleetManager } = await import("../src/vm_fleet.mjs");
+  const { rankTargetCandidates } = await import("../src/vm_contract.mjs");
+  const { verifySlotWithCairn } = await import("../src/vm_verifier.mjs");
+
+  // 1. PersistentAdbShell wraps commands in a subshell so inner `exit` and `cd` never kill or pollute the persistent shell.
+  let spawnedCount = 0;
+  const realShell = new PersistentAdbShell({
+    adbBin: "/bin/sh",
+    serial: "",
+    spawnImpl: () => {
+      spawnedCount += 1;
+      return spawn("/bin/sh", [], { stdio: ["pipe", "pipe", "pipe"] });
+    },
+  });
+  try {
+    const rExit = await realShell.exec("echo inside; exit 7");
+    assert.equal(rExit.exitCode, 7);
+    assert.equal(rExit.stdout.trim(), "inside");
+    const rCd = await realShell.exec("cd /tmp && pwd");
+    assert.equal(rCd.exitCode, 0);
+    assert.equal(rCd.stdout.trim(), "/tmp");
+    const rPwd = await realShell.exec("pwd");
+    assert.equal(rPwd.exitCode, 0);
+    assert.notEqual(rPwd.stdout.trim(), "/tmp");
+    assert.equal(spawnedCount, 1, "persistent shell must not respawn after inner exit");
+  } finally {
+    await realShell.stop();
+  }
+
+  // 2. Desktop agent 404/413 status propagation + Android empty & missing file_pull without bare exit
+  const seenAndroidCmds = [];
+  const fleet = createVmFleetManager({
+    winDesktopPreferAgent: true,
+    linuxDesktopPreferAgent: true,
+    useFastPools: false,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes(":17721/file/pull")) {
+        return new Response(JSON.stringify({ ok: false, error: "file_not_found" }), { status: 404 });
+      }
+      if (u.includes(":17711/file/pull")) {
+        return new Response(JSON.stringify({ ok: false, error: "file_too_large" }), { status: 413 });
+      }
+      if (u.includes(":17781/file/pull")) {
+        return new Response(JSON.stringify({ ok: false, error: "file_not_found" }), { status: 404 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+    execFileImpl: async (_bin, args) => {
+      const cmd = String(args[args.length - 1] || "");
+      seenAndroidCmds.push(cmd);
+      if (cmd.includes("/missing.txt")) return { stdout: "__MS_NOT_FOUND__\n", stderr: "" };
+      if (cmd.includes("/empty.txt")) return { stdout: "__MS_EMPTY__\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  try {
+    const wMiss = await fleet.execSlotAction("win11-21", { action: "file_pull", remote_path: "C:\\Temp\\missing.txt" });
+    assert.equal(wMiss.ok, false);
+    assert.equal(wMiss.status, 404);
+    const lBig = await fleet.execSlotAction("linux-11", { action: "file_pull", remote_path: "/tmp/big.bin" });
+    assert.equal(lBig.ok, false);
+    assert.equal(lBig.status, 413);
+    const mMiss = await fleet.execSlotAction("macos-1", { action: "file_pull", remote_path: "/tmp/missing.txt" });
+    assert.equal(mMiss.ok, false);
+    assert.equal(mMiss.status, 404);
+
+    const aEmptyPush = await fleet.execSlotAction("android-a1", { action: "file_push", remote_path: "/data/local/tmp/empty.txt", content_base64: "" });
+    assert.equal(aEmptyPush.ok, true);
+    assert.equal(aEmptyPush.bytes, 0);
+    assert.ok(seenAndroidCmds.some((c) => c.includes(": > '/data/local/tmp/empty.txt'")));
+
+    const aMiss = await fleet.execSlotAction("android-a1", { action: "file_pull", remote_path: "/data/local/tmp/missing.txt" });
+    assert.equal(aMiss.ok, false);
+    assert.equal(aMiss.status, 404);
+    assert.equal(aMiss.error, "file_not_found");
+    assert.ok(!seenAndroidCmds.some((c) => /\bexit\s+[23]\b/.test(c)), "file_pull must not embed bare exit 2/3");
+
+    const aEmptyPull = await fleet.execSlotAction("android-a1", { action: "file_pull", remote_path: "/data/local/tmp/empty.txt" });
+    assert.equal(aEmptyPull.ok, true);
+    assert.equal(aEmptyPull.bytes, 0);
+    assert.equal(aEmptyPull.content_base64, "");
+  } finally {
+    await fleet.close?.();
+  }
+
+  // 3. sqlite_checks: macOS uses native /usr/bin/sqlite3 -readonly -json (no python3 stub); Windows uses read-only host pull fallback
+  const macSqlCmds = [];
+  const verMacSql = await verifySlotWithCairn(
+    "macos-1",
+    { platform: "macos" },
+    { require_no_crash: false, sqlite_checks: [{ db_path: "/tmp/app.db", query: "SELECT k FROM t", min_rows: 1, nonce: "ok_nonce_42" }] },
+    {
+      execSlotAction: async (_slot, p) => {
+        if (p.action === "exec") {
+          macSqlCmds.push(p.command);
+          return { ok: true, stdout: '[{"k":"ok_nonce_42"}]' };
+        }
+        return { ok: true };
+      },
+      captureSlotFrame: async () => ({ frame_hash: "h1" }),
+    },
+  );
+  assert.equal(verMacSql.verdict, "pass");
+  assert.equal(verMacSql.checks.sqlite_checks.ok, true);
+  assert.ok(macSqlCmds[0].includes("/usr/bin/sqlite3 -readonly -json") && !macSqlCmds[0].includes("python3"));
+
+  const tmpDbDir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-win-sqlite-test-"));
+  try {
+    const sampleDb = path.join(tmpDbDir, "win.db");
+    const db = new DatabaseSync(sampleDb);
+    db.exec("CREATE TABLE kv(k TEXT); INSERT INTO kv VALUES ('win_nonce_99');");
+    db.close();
+    const dbB64 = fs.readFileSync(sampleDb).toString("base64");
+    const verWinSql = await verifySlotWithCairn(
+      "win11-21",
+      { platform: "windows" },
+      { require_no_crash: false, sqlite_checks: [{ db_path: "C:\\Windows\\Temp\\win.db", query: "SELECT k FROM kv", min_rows: 1, nonce: "win_nonce_99" }] },
+      {
+        execSlotAction: async (_slot, p) => {
+          if (p.action === "file_pull" && p.remote_path === "C:\\Windows\\Temp\\win.db") {
+            return { ok: true, content_base64: dbB64 };
+          }
+          if (p.action === "file_pull") {
+            return { ok: false, status: 404, error: "file_not_found" };
+          }
+          return { ok: false, error: "unexpected_exec" };
+        },
+        captureSlotFrame: async () => ({ frame_hash: "h1" }),
+      },
+    );
+    assert.equal(verWinSql.verdict, "pass");
+    assert.equal(verWinSql.checks.sqlite_checks.ok, true);
+    assert.equal(verWinSql.checks.sqlite_checks.results[0].row_count, 1);
+  } finally {
+    fs.rmSync(tmpDbDir, { recursive: true, force: true });
+  }
+
+  // 4. rankTargetCandidates does not inflate 1-2 char OCR noise labels to score 60 on long queries
+  const rankedPreferToken = rankTargetCandidates([
+    { ref: "@o1", role: "ocr", name: "a", cx: 10, cy: 10 },
+    { ref: "@o2", role: "ocr", name: "ne", cx: 20, cy: 20 },
+    { ref: "@e3", role: "button", name: "Submit Order", cx: 30, cy: 30 },
+  ], "Submit_nonexistent_bar", 3);
+  assert.equal(rankedPreferToken[0].name, "Submit Order");
+
+  // 5. macOS desktop agent prefers /usr/bin/log unified logging over stale /var/log/install.log
+  const macAgent = fs.readFileSync(new URL("../scripts/vm/macos-desktop-agent.pl", import.meta.url), "utf8");
+  assert.match(macAgent, /\/usr\/bin\/log show --last 1m --style compact/);
+  assert.ok(macAgent.indexOf("/usr/bin/log show") < macAgent.indexOf("/var/log/install.log"));
+});

@@ -9,6 +9,10 @@
 //   and `sqlite_checks` (read-only query verification on Linux/macOS/Android/Windows)
 
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   MobileSandboxVerifyVerdict,
   mobile_sandbox_decide_verification,
@@ -128,6 +132,39 @@ async function runGuestFileCheck(slot, target, check, { execSlotAction }) {
   };
 }
 
+async function runHostSqliteFallback(slot, dbPath, query, { execSlotAction }) {
+  const pullRes = await execSlotAction(slot, { action: "file_pull", remote_path: dbPath }).catch((e) => ({
+    ok: false,
+    error: String(e?.message || e),
+  }));
+  if (!pullRes || pullRes.ok === false || typeof pullRes.content_base64 !== "string") {
+    return { ok: false, error: String(pullRes?.error || "sqlite_file_pull_failed").slice(0, 200) };
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-sqlite-"));
+  const localDb = path.join(tmpDir, "target.db");
+  try {
+    fs.writeFileSync(localDb, Buffer.from(pullRes.content_base64, "base64"));
+    // Best-effort fetch WAL/SHM sidecars so uncommitted WAL pages are visible in read-only mode.
+    for (const suffix of ["-wal", "-shm"]) {
+      const side = await execSlotAction(slot, { action: "file_pull", remote_path: `${dbPath}${suffix}` }).catch(() => null);
+      if (side?.ok && typeof side.content_base64 === "string" && side.content_base64.length > 0) {
+        fs.writeFileSync(`${localDb}${suffix}`, Buffer.from(side.content_base64, "base64"));
+      }
+    }
+    const db = new DatabaseSync(localDb, { readOnly: true });
+    try {
+      const allRows = db.prepare(query).all();
+      return { ok: true, count: allRows.length, rows: allRows.slice(0, 50) };
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err).slice(0, 200) };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function runGuestSqliteCheck(slot, target, check, { execSlotAction }) {
   const dbPath = String(check?.db_path || check?.path || "").trim();
   const query = String(check?.query || "").trim();
@@ -135,7 +172,6 @@ async function runGuestSqliteCheck(slot, target, check, { execSlotAction }) {
   if (target.platform === "ios") {
     return { ok: false, db_path: dbPath, error: "sqlite_check_unsupported_on_ios" };
   }
-  // Safe read-only query via guest python3 sqlite3 (or sqlite3 CLI fallback) on Linux/macOS/Windows/Android.
   const pyCode = [
     "import sqlite3, json, sys",
     "con = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)",
@@ -143,32 +179,73 @@ async function runGuestSqliteCheck(slot, target, check, { execSlotAction }) {
     "rows = cur.fetchall()",
     "print(json.dumps({'ok': True, 'count': len(rows), 'rows': rows[:50]}, default=str))",
   ].join("; ");
-  let cmd;
-  if (target.platform === "windows") {
-    const b64Py = Buffer.from(pyCode, "utf8").toString("base64");
-    const b64Db = Buffer.from(dbPath, "utf8").toString("base64");
-    const b64Sql = Buffer.from(query, "utf8").toString("base64");
-    cmd = `python -c "import base64,sys; code=base64.b64decode('${b64Py}').decode(); sys.argv=['q',base64.b64decode('${b64Db}').decode(),base64.b64decode('${b64Sql}').decode()]; exec(code)"`;
-  } else if (target.platform === "android") {
-    cmd = `sqlite3 ${shellQuote(dbPath)} ${shellQuote(query)}`;
-  } else {
-    cmd = `python3 -c ${shellQuote(pyCode)} ${shellQuote(dbPath)} ${shellQuote(query)}`;
-  }
-  const r = await execSlotAction(slot, { action: "exec", command: cmd }).catch((e) => ({ ok: false, error: e.message }));
-  if (!r || r.ok === false) {
-    return { ok: false, db_path: dbPath, error: String(r?.stderr || r?.error || "sqlite_exec_failed").slice(0, 200) };
-  }
-  const stdout = String(r.stdout || "").trim();
+
   let rows = [];
   let rowCount = 0;
-  try {
-    const parsed = JSON.parse(stdout);
-    rows = Array.isArray(parsed.rows) ? parsed.rows : [];
-    rowCount = Number(parsed.count ?? rows.length);
-  } catch {
-    const lines = stdout ? stdout.split(/\r?\n/).filter(Boolean) : [];
-    rows = lines;
-    rowCount = lines.length;
+
+  // Windows golden images rarely bundle Python or sqlite3; prefer fast read-only host pull first.
+  if (target.platform === "windows") {
+    const pulled = await runHostSqliteFallback(slot, dbPath, query, { execSlotAction });
+    if (pulled.ok) {
+      rows = pulled.rows;
+      rowCount = pulled.count;
+    } else {
+      const b64Py = Buffer.from(pyCode, "utf8").toString("base64");
+      const b64Db = Buffer.from(dbPath, "utf8").toString("base64");
+      const b64Sql = Buffer.from(query, "utf8").toString("base64");
+      const cmd = `python -c "import base64,sys; code=base64.b64decode('${b64Py}').decode(); sys.argv=['q',base64.b64decode('${b64Db}').decode(),base64.b64decode('${b64Sql}').decode()]; exec(code)"`;
+      const r = await execSlotAction(slot, { action: "exec", command: cmd }).catch((e) => ({ ok: false, error: e.message }));
+      if (!r || r.ok === false) {
+        return { ok: false, db_path: dbPath, error: pulled.error || String(r?.stderr || r?.error || "sqlite_exec_failed").slice(0, 200) };
+      }
+      const stdout = String(r.stdout || "").trim();
+      try {
+        const parsed = JSON.parse(stdout);
+        rows = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.rows) ? parsed.rows : []);
+        rowCount = Array.isArray(parsed) ? parsed.length : Number(parsed?.count ?? rows.length);
+      } catch {
+        const lines = stdout ? stdout.split(/\r?\n/).filter(Boolean) : [];
+        rows = lines;
+        rowCount = lines.length;
+      }
+    }
+  } else {
+    let cmd;
+    if (target.platform === "macos") {
+      // Retail macOS bundles native /usr/bin/sqlite3 (no Xcode CLT python3 stub dialog).
+      cmd = `[ -f ${shellQuote(dbPath)} ] && /usr/bin/sqlite3 -readonly -json ${shellQuote(dbPath)} ${shellQuote(query)}`;
+    } else if (target.platform === "android") {
+      cmd = `[ -f ${shellQuote(dbPath)} ] && sqlite3 -readonly ${shellQuote(dbPath)} ${shellQuote(query)}`;
+    } else {
+      cmd = `python3 -c ${shellQuote(pyCode)} ${shellQuote(dbPath)} ${shellQuote(query)}`;
+    }
+    const r = await execSlotAction(slot, { action: "exec", command: cmd }).catch((e) => ({ ok: false, error: e.message }));
+    if (!r || r.ok === false) {
+      const errMsg = String(r?.stderr || r?.error || "");
+      const missingTool = /not found|not recognized|No developer tools|xcode-select/i.test(errMsg);
+      if (missingTool) {
+        const pulled = await runHostSqliteFallback(slot, dbPath, query, { execSlotAction });
+        if (pulled.ok) {
+          rows = pulled.rows;
+          rowCount = pulled.count;
+        } else {
+          return { ok: false, db_path: dbPath, error: (pulled.error || errMsg || "sqlite_exec_failed").slice(0, 200) };
+        }
+      } else {
+        return { ok: false, db_path: dbPath, error: String(r?.stderr || r?.error || "sqlite_exec_failed").slice(0, 200) };
+      }
+    } else {
+      const stdout = String(r.stdout || "").trim();
+      try {
+        const parsed = JSON.parse(stdout);
+        rows = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.rows) ? parsed.rows : []);
+        rowCount = Array.isArray(parsed) ? parsed.length : Number(parsed?.count ?? rows.length);
+      } catch {
+        const lines = stdout ? stdout.split(/\r?\n/).filter(Boolean) : [];
+        rows = lines;
+        rowCount = lines.length;
+      }
+    }
   }
   const serialized = JSON.stringify(rows);
   const reasons = [];

@@ -313,8 +313,8 @@ export class PersistentAdbShell extends PersistentAdbProcess {
         timer.unref?.();
         this._pending = { marker, resolve, reject, timer };
         try {
-          // Ensure previous command ends cleanly with newline before sentinel echo.
-          const script = `{ ${cleanCmd}\n}; __ms_rc=$?; printf '\\n${marker}%s\\n' "$__ms_rc"\n`;
+          // Run inside a subshell so `exit`, `cd`, or `set -e` never kills or pollutes the persistent shell.
+          const script = `( ${cleanCmd}\n); __ms_rc=$?; printf '\\n${marker}%s\\n' "$__ms_rc"\n`;
           proc.stdin.write(script);
         } catch (writeErr) {
           if (this._proc === proc) this._detachActive(writeErr);
