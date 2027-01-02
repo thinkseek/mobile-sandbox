@@ -768,6 +768,163 @@ fn normalize_apps_value(res: &mut Value, platform: &str) {
     }
 }
 
+fn ensure_platform(obj: &mut Map<String, Value>, platform: &str) -> String {
+    if let Some(existing) = obj.get("platform").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return existing.to_string();
+    }
+    obj.insert("platform".into(), json!(platform));
+    platform.to_string()
+}
+
+fn normalize_processes_value(res: &mut Value, platform: &str) {
+    let Some(obj) = res.as_object_mut() else { return };
+    ensure_platform(obj, platform);
+    if !obj.get("processes").map(Value::is_array).unwrap_or(false) {
+        let mut merged: Vec<Value> = Vec::new();
+        let mut seen_pids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for key in ["gui", "top", "windows"] {
+            let Some(arr) = obj.get(key).and_then(Value::as_array) else { continue };
+            for item in arr {
+                if let Some(m) = item.as_object() {
+                    if let Some(pid) = m.get("pid").and_then(Value::as_i64).filter(|p| *p > 0) {
+                        if !seen_pids.insert(pid) {
+                            continue;
+                        }
+                    } else {
+                        let k = format!(
+                            "{}|{}|{}",
+                            m.get("name").and_then(Value::as_str).unwrap_or(""),
+                            m.get("title").and_then(Value::as_str).unwrap_or(""),
+                            m.get("wm_class").and_then(Value::as_str).unwrap_or("")
+                        );
+                        if k != "||" && !seen_keys.insert(k) {
+                            continue;
+                        }
+                    }
+                }
+                merged.push(item.clone());
+            }
+        }
+        let count = merged.len();
+        obj.insert("processes".into(), Value::Array(merged));
+        obj.insert("count".into(), json!(count));
+    } else if !obj.get("count").map(Value::is_number).unwrap_or(false) {
+        let count = obj.get("processes").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+        obj.insert("count".into(), json!(count));
+    }
+}
+
+fn normalize_logs_value(res: &mut Value, platform: &str) {
+    let plat = {
+        let Some(obj) = res.as_object_mut() else { return };
+        let plat = ensure_platform(obj, platform);
+        if !obj.get("entries").map(Value::is_array).unwrap_or(false) {
+            let raw = obj
+                .get("logs")
+                .and_then(Value::as_str)
+                .or_else(|| obj.get("output").and_then(Value::as_str))
+                .unwrap_or("");
+            let entries: Vec<Value> = raw
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| Value::String(l.to_string()))
+                .collect();
+            let count = entries.len();
+            obj.insert("entries".into(), Value::Array(entries));
+            obj.insert("count".into(), json!(count));
+        } else if !obj.get("count").map(Value::is_number).unwrap_or(false) {
+            let count = obj.get("entries").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            obj.insert("count".into(), json!(count));
+        }
+        plat
+    };
+    let need_crashes = res
+        .as_object()
+        .map(|o| !o.get("crashes").map(Value::is_number).unwrap_or(false))
+        .unwrap_or(false);
+    if need_crashes {
+        let crashes = count_log_crashes(&plat, res);
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("crashes".into(), json!(crashes));
+        }
+    }
+}
+
+fn normalize_network_value(res: &mut Value, platform: &str) {
+    let Some(obj) = res.as_object_mut() else { return };
+    ensure_platform(obj, platform);
+    if obj.get("connections").map(Value::is_array).unwrap_or(false) {
+        if !obj.get("count").map(Value::is_number).unwrap_or(false) {
+            let count = obj.get("connections").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            obj.insert("count".into(), json!(count));
+        }
+        return;
+    }
+    let connections: Vec<Value> = if let Some(raw) = obj.get("connections").and_then(Value::as_str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Vec::new()
+        } else if trimmed.starts_with('[') || trimmed.starts_with('{') {
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(Value::Array(arr)) => arr,
+                Ok(v @ Value::Object(_)) => vec![v],
+                _ => trimmed
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(|l| Value::String(l.to_string()))
+                    .collect(),
+            }
+        } else {
+            trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(|l| Value::String(l.to_string()))
+                .collect()
+        }
+    } else if let Some(raw) = obj.get("output").and_then(Value::as_str) {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty() || lower.starts_with("no requests") {
+            Vec::new()
+        } else {
+            trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(|l| Value::String(l.to_string()))
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+    let count = connections.len();
+    obj.insert("connections".into(), Value::Array(connections));
+    obj.insert("count".into(), json!(count));
+}
+
+fn normalize_clipboard_value(res: &mut Value, platform: &str) {
+    let Some(obj) = res.as_object_mut() else { return };
+    ensure_platform(obj, platform);
+}
+
+fn resolve_clipboard_op<'a>(subaction: &'a str, mode: &'a str, payload: &'a Value) -> &'a str {
+    let op = payload_str(payload, "operation");
+    if !subaction.is_empty() {
+        subaction
+    } else if !mode.is_empty() {
+        mode
+    } else if !op.is_empty() {
+        op
+    } else if payload.get("text").map(|v| !v.is_null()).unwrap_or(false) {
+        "set"
+    } else {
+        "get"
+    }
+}
+
 fn parse_x86_logs_entries(out: &str, max_lines: usize) -> Vec<String> {
     let parsed = try_json(out);
     let body = parsed
@@ -3646,15 +3803,7 @@ impl FleetInner {
                 self.x86_launch(driver, &phone, pkg_name, url, payload.get("args"), after).await
             }
             "clipboard" => {
-                let c_act = if !subaction.is_empty() {
-                    subaction.to_string()
-                } else if !mode.is_empty() {
-                    mode.to_string()
-                } else if payload.get("text").map(|v| !v.is_null()).unwrap_or(false) {
-                    "set".to_string()
-                } else {
-                    "get".to_string()
-                };
+                let c_act = resolve_clipboard_op(subaction, mode, payload);
                 let text = payload_str(payload, "text");
                 if is_macos {
                     if let Ok(r) = if c_act == "set" {
@@ -3833,15 +3982,7 @@ impl FleetInner {
             }
             "processes" | "apps" => call("GET", "/processes".into(), None, 12_000).await,
             "clipboard" => {
-                let c_act = if !subaction.is_empty() {
-                    subaction.to_string()
-                } else if !mode.is_empty() {
-                    mode.to_string()
-                } else if payload.get("text").map(|v| !v.is_null()).unwrap_or(false) {
-                    "set".to_string()
-                } else {
-                    "get".to_string()
-                };
+                let c_act = resolve_clipboard_op(subaction, mode, payload);
                 if c_act == "set" {
                     call("POST", "/clipboard".into(), Some(json!({ "text": payload_str(payload, "text") })), 12_000).await
                 } else {
@@ -4091,15 +4232,7 @@ impl FleetInner {
                 ui(vec!["processes".into()]).await
             }
             "clipboard" => {
-                let c_act = if !subaction.is_empty() {
-                    subaction.to_string()
-                } else if !mode.is_empty() {
-                    mode.to_string()
-                } else if payload.get("text").map(|v| !v.is_null()).unwrap_or(false) {
-                    "set".to_string()
-                } else {
-                    "get".to_string()
-                };
+                let c_act = resolve_clipboard_op(subaction, mode, payload);
                 let text = payload_str(payload, "text");
                 if c_act == "set" {
                     if let Some(r) = self
@@ -4968,15 +5101,7 @@ impl FleetInner {
                 }))
             }
             "clipboard" => {
-                let c_act = if !subaction.is_empty() {
-                    subaction.to_string()
-                } else if !mode.is_empty() {
-                    mode.to_string()
-                } else if payload.get("text").map(|v| !v.is_null()).unwrap_or(false) {
-                    "set".to_string()
-                } else {
-                    "get".to_string()
-                };
+                let c_act = resolve_clipboard_op(subaction, mode, payload);
                 if c_act == "set" {
                     let text = payload_str(payload, "text");
                     grpc.set_clipboard(text)
@@ -6239,19 +6364,7 @@ fn is_read_only_action(action: &str, subaction: &str, mode: &str, payload: &Valu
         return true;
     }
     if action == "clipboard" {
-        let op = payload_str(payload, "operation");
-        let c_act = if !subaction.is_empty() {
-            subaction
-        } else if !mode.is_empty() {
-            mode
-        } else if !op.is_empty() {
-            op
-        } else if payload.get("text").map(|v| !v.is_null()).unwrap_or(false) {
-            "set"
-        } else {
-            "get"
-        };
-        return c_act == "get";
+        return resolve_clipboard_op(subaction, mode, payload) == "get";
     }
     if action == "checkpoint" {
         let s = if !subaction.is_empty() { subaction } else { payload_str(payload, "op") };
@@ -6621,6 +6734,14 @@ impl FleetInner {
             normalize_foreground_value(&mut res, t.platform(), vp);
         } else if action == "apps" && res.is_object() {
             normalize_apps_value(&mut res, t.platform());
+        } else if action == "processes" && res.is_object() {
+            normalize_processes_value(&mut res, t.platform());
+        } else if action == "logs" && res.is_object() {
+            normalize_logs_value(&mut res, t.platform());
+        } else if action == "network" && res.is_object() {
+            normalize_network_value(&mut res, t.platform());
+        } else if action == "clipboard" && res.is_object() {
+            normalize_clipboard_value(&mut res, t.platform());
         }
 
         if !observe_mode.is_empty() && res.get("ok").and_then(Value::as_bool) != Some(false) {
@@ -7871,6 +7992,72 @@ mod tests {
         assert_eq!(linux_apps["platform"], "linux");
         assert_eq!(linux_apps["count"], 2);
         assert_eq!(linux_apps["apps"][0]["name"], "xfdesktop");
+
+        // 5-OS processes contract: Windows/Linux merge gui+top+windows with pid dedup, iOS gains platform.
+        let mut win_procs = json!({
+            "ok": true,
+            "gui": [{"pid": 9001, "name": "notepad", "title": "Untitled"}, {"pid": 6520, "name": "explorer", "title": "Program Manager"}],
+            "gui_count": 2,
+            "top": [{"pid": 6520, "name": "explorer", "title": ""}, {"pid": 3416, "name": "svchost", "title": ""}]
+        });
+        normalize_processes_value(&mut win_procs, "windows");
+        assert_eq!(win_procs["platform"], "windows");
+        assert_eq!(win_procs["count"], 3);
+        assert_eq!(win_procs["processes"][0]["name"], "notepad");
+        assert_eq!(win_procs["processes"][1]["title"], "Program Manager");
+        assert_eq!(win_procs["gui_count"], 2);
+
+        let mut linux_procs = json!({
+            "ok": true,
+            "top": [{"pid": 601, "name": "Xorg"}],
+            "windows": [{"pid": 601, "title": "Desktop"}, {"pid": 4242, "title": "Mousepad", "wm_class": "mousepad"}]
+        });
+        normalize_processes_value(&mut linux_procs, "linux");
+        assert_eq!(linux_procs["platform"], "linux");
+        assert_eq!(linux_procs["count"], 2);
+        assert_eq!(linux_procs["processes"][1]["wm_class"], "mousepad");
+
+        // 5-OS logs contract: iOS computes numeric crashes & platform while preserving entries/count.
+        let mut ios_logs = json!({
+            "ok": true,
+            "phone": "ios-1",
+            "count": 2,
+            "entries": ["info startup", "Exception Type: EXC_BAD_ACCESS (SIGSEGV)"]
+        });
+        normalize_logs_value(&mut ios_logs, "ios");
+        assert_eq!(ios_logs["platform"], "ios");
+        assert_eq!(ios_logs["crashes"], 1);
+        assert_eq!(ios_logs["count"], 2);
+
+        // 5-OS network contract: Windows parses PowerShell JSON string (array & single object), Linux splits lines, iOS empty notice -> [].
+        let mut win_net = json!({"ok": true, "platform": "windows", "connections": "[{\"LocalPort\":49678,\"RemotePort\":443}]"});
+        normalize_network_value(&mut win_net, "windows");
+        assert_eq!(win_net["count"], 1);
+        assert_eq!(win_net["connections"][0]["RemotePort"], 443);
+
+        let mut win_net_single = json!({"ok": true, "connections": "{\"LocalPort\":1234,\"RemotePort\":80}"});
+        normalize_network_value(&mut win_net_single, "windows");
+        assert_eq!(win_net_single["platform"], "windows");
+        assert_eq!(win_net_single["count"], 1);
+        assert_eq!(win_net_single["connections"][0]["LocalPort"], 1234);
+
+        let mut ios_net = json!({"ok": true, "phone": "ios-1", "output": "no requests (capture is off: net_capture)"});
+        normalize_network_value(&mut ios_net, "ios");
+        assert_eq!(ios_net["platform"], "ios");
+        assert_eq!(ios_net["count"], 0);
+        assert_eq!(ios_net["connections"].as_array().unwrap().len(), 0);
+        assert!(ios_net["output"].as_str().unwrap().starts_with("no requests"));
+
+        let mut linux_net = json!({"ok": true, "connections": "0 0 10.0.2.15:17711 10.0.2.2:55794\n0 0 10.0.2.15:22 10.0.2.2:41000"});
+        normalize_network_value(&mut linux_net, "linux");
+        assert_eq!(linux_net["platform"], "linux");
+        assert_eq!(linux_net["count"], 2);
+
+        let mut clip = json!({"ok": true, "text": "hello"});
+        normalize_clipboard_value(&mut clip, "macos");
+        assert_eq!(clip["platform"], "macos");
+        assert_eq!(resolve_clipboard_op("", "", &json!({"operation": "get", "text": "ignored"})), "get");
+        assert_eq!(resolve_clipboard_op("", "", &json!({"operation": "set", "text": "hi"})), "set");
     }
 
     #[tokio::test]

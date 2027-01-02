@@ -22,7 +22,7 @@ pub struct SlotBaseline {
     pub foreground: Value,
 }
 
-const CRASH_PATTERN: &str = r"(?:EXC_BAD_ACCESS|EXC_CRASH|SIGABRT|SIGSEGV|Fatal error|Assertion failure|Terminating app due to uncaught exception|\bCrash\b|\.ips\b)";
+const CRASH_PATTERN: &str = r"(?i)(?:\b(?:FATAL EXCEPTION|ANR in|EXC_BAD_ACCESS|EXC_CRASH|SIGABRT|SIGSEGV|SIGBUS|Termination Reason|Fatal error|Assertion failure|Terminating app due to uncaught exception|Application Error|Faulting application|segfault|core dumped|Out of memory|Crash)\b|\.ips\b)";
 
 fn crash_log_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -291,11 +291,15 @@ pub fn evaluate_verification(
             .processes
             .as_ref()
             .map(|p| {
-                let inner = ["processes", "top", "gui", "windows"]
+                let parts: Vec<String> = ["processes", "gui", "top", "windows"]
                     .iter()
-                    .find_map(|k| p.get(*k).filter(|v| !v.is_null()))
-                    .unwrap_or(p);
-                inner.to_string().to_lowercase()
+                    .filter_map(|k| p.get(*k).filter(|v| !v.is_null()).map(Value::to_string))
+                    .collect();
+                if parts.is_empty() {
+                    p.to_string().to_lowercase()
+                } else {
+                    parts.join(" ").to_lowercase()
+                }
             })
             .unwrap_or_default();
         let results: Vec<Value> = proc_checks
@@ -708,6 +712,51 @@ mod tests {
         assert_eq!(count_log_crashes("ios", &ios_logs), 5);
         let entries = json!({ "entries": ["EXC_CRASH (SIGABRT)", { "msg": "SIGSEGV in thread 1" }, "clean"] });
         assert_eq!(count_log_crashes("macos", &entries), 2);
+        // Cross-OS signatures unified with Node verifier (Android/Windows/Linux, case-insensitive)
+        let cross_os = json!({
+            "ok": true,
+            "entries": [
+                "FATAL EXCEPTION: main",
+                "Faulting application name: app.exe",
+                "kernel: app[123]: segfault at 0 ip 0000",
+                "Out of memory: Killed process 42",
+                "normal info line"
+            ]
+        });
+        assert_eq!(count_log_crashes("linux", &cross_os), 4);
+    }
+
+    #[test]
+    fn process_checks_scans_gui_and_windows_even_when_top_present() {
+        let win_procs = json!({
+            "ok": true,
+            "gui": [{ "pid": 9001, "name": "notepad", "title": "Untitled - Notepad", "mem_mb": 14 }],
+            "top": [{ "pid": 3416, "name": "svchost", "mem_mb": 120 }]
+        });
+        let win_res = evaluate_verification(
+            "win11-21",
+            "windows",
+            &json!({ "require_no_crash": false, "process_checks": [{ "name": "notepad", "running": true }, { "name": "svchost", "running": true }] }),
+            None,
+            &VerifySignals { processes: Some(win_procs), ..VerifySignals::default() },
+        );
+        assert_eq!(win_res["verdict"], "pass");
+        assert_eq!(win_res["checks"]["process_checks"]["ok"], true);
+
+        let linux_procs = json!({
+            "ok": true,
+            "top": [{ "pid": 601, "name": "Xorg", "mem_mb": 99 }],
+            "windows": [{ "pid": 4242, "title": "Mousepad", "wm_class": "mousepad" }]
+        });
+        let linux_res = evaluate_verification(
+            "linux-11",
+            "linux",
+            &json!({ "require_no_crash": false, "process_checks": [{ "name": "mousepad", "running": true }] }),
+            None,
+            &VerifySignals { processes: Some(linux_procs), ..VerifySignals::default() },
+        );
+        assert_eq!(linux_res["verdict"], "pass");
+        assert_eq!(linux_res["checks"]["process_checks"]["ok"], true);
     }
 
     #[test]
