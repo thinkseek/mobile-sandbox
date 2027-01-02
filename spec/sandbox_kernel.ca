@@ -92,6 +92,17 @@ op vm_transition(req: VmTransitionReq) -> VmTransitionOut
   rule   when req.event == VmEvent.IdleTimeout && (req.state == VmState.BusyAgent || req.active_streams > 0) => out.status == VmTransitionStatus.Rejected && out.next_state == req.state && out.should_call_pause == false
   rule   when req.state == VmState.BusyAgent && req.event == VmEvent.AgentStart => out.status == VmTransitionStatus.Conflict && out.next_state == VmState.BusyAgent
   rule   when req.state == VmState.Paused && req.event == VmEvent.AgentStart => out.status == VmTransitionStatus.Allowed && out.next_state == VmState.BusyAgent && out.should_call_resume == true && out.should_call_pause == false
+  rule   when req.state == VmState.Faulted && req.event == VmEvent.Recover => out.status == VmTransitionStatus.Allowed && out.next_state == VmState.Paused && out.should_call_resume == false && out.should_call_pause == false
+  rule   when req.state == VmState.Paused && req.event == VmEvent.IdleTimeout => out.status == VmTransitionStatus.Rejected && out.next_state == VmState.Paused && out.should_call_pause == false
+  rule   when req.state == VmState.Running && req.event == VmEvent.IdleTimeout && req.active_streams <= 0 => out.status == VmTransitionStatus.Allowed && out.next_state == VmState.Paused && out.should_call_resume == false && out.should_call_pause == true
+  rule   when req.state == VmState.Running && req.event == VmEvent.AgentStart => out.status == VmTransitionStatus.Allowed && out.next_state == VmState.BusyAgent && out.should_call_resume == false && out.should_call_pause == false
+  rule   when req.state == VmState.BusyAgent && req.event == VmEvent.AgentFinish => out.status == VmTransitionStatus.Allowed && out.next_state == VmState.Running && out.should_call_resume == false && out.should_call_pause == false
+  rule   when (req.state == VmState.Running || req.state == VmState.Paused) && req.event == VmEvent.AgentFinish => out.status == VmTransitionStatus.Rejected && out.next_state == req.state && out.should_call_resume == false && out.should_call_pause == false
+  rule   when req.state == VmState.Paused && (req.event == VmEvent.Wake || req.event == VmEvent.ManualResume) => out.status == VmTransitionStatus.Allowed && out.next_state == VmState.Running && out.should_call_resume == true && out.should_call_pause == false
+  rule   when (req.state == VmState.Running || req.state == VmState.BusyAgent) && (req.event == VmEvent.Wake || req.event == VmEvent.ManualResume) => out.status == VmTransitionStatus.Allowed && out.next_state == req.state && out.should_call_resume == false && out.should_call_pause == false
+  rule   when req.state == VmState.BusyAgent && req.event == VmEvent.ManualPause => out.status == VmTransitionStatus.Conflict && out.next_state == VmState.BusyAgent && out.should_call_resume == false && out.should_call_pause == false
+  rule   when (req.state == VmState.Running || req.state == VmState.Paused) && req.event == VmEvent.ManualPause => out.status == VmTransitionStatus.Allowed && out.next_state == VmState.Paused && out.should_call_resume == false && out.should_call_pause == true
+  rule   when req.state != VmState.Faulted && req.event == VmEvent.Recover => out.status == VmTransitionStatus.Rejected && out.next_state == req.state && out.should_call_resume == false && out.should_call_pause == false
   rule   when out.should_call_resume == true => out.should_call_pause == false
 {
   if req.event == VmEvent.Fault {
@@ -154,6 +165,7 @@ op guard_action(req: ActionGuardReq) -> ActionGuardOut
   rule   when out.verdict == ActionGuardVerdict.Allow => req.step >= 1 && req.step <= req.max_steps && req.action != AgentActionKind.NeedHuman && (req.sensitive_detected == false || req.action == AgentActionKind.Done || req.action == AgentActionKind.Wait)
   rule   when out.verdict == ActionGuardVerdict.Allow && req.action == AgentActionKind.Tap => req.has_coords == true || req.has_element_id == true
   rule   when out.verdict == ActionGuardVerdict.Allow && (req.action == AgentActionKind.OpenApp || req.action == AgentActionKind.OpenUrl || req.action == AgentActionKind.Key) => req.has_valid_target == true
+  rule   when out.verdict == ActionGuardVerdict.DenyInvalid => req.step >= 1 && req.max_steps >= 1 && req.step <= req.max_steps && req.sensitive_detected == false && ((req.action == AgentActionKind.Tap && req.has_coords == false && req.has_element_id == false) || ((req.action == AgentActionKind.OpenApp || req.action == AgentActionKind.OpenUrl || req.action == AgentActionKind.Key) && req.has_valid_target == false))
 {
   if req.step <= 0 || req.max_steps <= 0 || req.step > req.max_steps {
     return ActionGuardOut { verdict: ActionGuardVerdict.DenyBudget };
@@ -302,6 +314,8 @@ op rl_episode_step(req: RlStepReq) -> RlStepOut
   rule   when out.allow_terminal_reward == true => out.outcome == RlStepOutcome.TerminatedSuccess && req.agent_done == true && req.l0_terminal_ok == true && req.step >= 1 && req.max_steps >= 1 && req.step <= req.max_steps && req.crash_detected == false && req.anr_detected == false && req.need_human == false
   rule   when req.need_human == false && req.crash_detected == false && req.anr_detected == false && req.step >= 1 && req.max_steps >= 1 && req.step == req.max_steps && req.agent_done == false => out.outcome == RlStepOutcome.TruncatedBudget && out.done == true && out.truncated == true && out.allow_terminal_reward == false
   rule   when req.need_human == false && req.crash_detected == false && req.anr_detected == false && req.step >= 1 && req.step < req.max_steps && req.agent_done == false && req.max_stale_steps > 0 && req.stale_steps >= req.max_stale_steps => out.outcome == RlStepOutcome.TruncatedStale && out.done == true && out.truncated == true && out.allow_terminal_reward == false
+  rule   when req.need_human == false && req.crash_detected == false && req.anr_detected == false && req.step >= 1 && req.max_steps >= 1 && req.step <= req.max_steps && req.agent_done == true && req.l0_terminal_ok == false => out.outcome == RlStepOutcome.TerminatedFail && out.done == true && out.truncated == false && out.allow_terminal_reward == false
+  rule   when req.need_human == false && req.crash_detected == false && req.anr_detected == false && req.step >= 1 && req.max_steps >= 1 && req.step < req.max_steps && req.agent_done == false && !(req.max_stale_steps > 0 && req.stale_steps >= req.max_stale_steps) => out.outcome == RlStepOutcome.Continue && out.done == false && out.truncated == false && out.allow_terminal_reward == false
 {
   if req.need_human {
     return RlStepOut { outcome: RlStepOutcome.TerminatedNeedHuman, done: true, truncated: false, allow_terminal_reward: false };

@@ -126,7 +126,7 @@ function verifyManifestSha256(manifest) {
 
 function verifyManifestCheck() {
   const manifest = loadManifest();
-  const { entries, specFiles } = verifyManifestSha256(manifest);
+  const { entries } = verifyManifestSha256(manifest);
   let proofVerifyStatus = "skipped";
   let lintStatus = "skipped";
   const cairncBin = resolveCairnc();
@@ -137,9 +137,11 @@ function verifyManifestCheck() {
       { encoding: "utf8" },
     );
     proofVerifyStatus = "ok";
-    for (const sf of specFiles) {
-      execFileSync(cairncBin, ["lint", sf, "--json"], { encoding: "utf8" });
-    }
+    execFileSync(
+      cairncBin,
+      ["lint", "--manifest", manifestPath, "--require-total-rules", "--json"],
+      { encoding: "utf8" },
+    );
     lintStatus = "ok";
   }
   console.log(JSON.stringify({
@@ -158,6 +160,11 @@ function buildWithCairnc() {
   const cairncEnv = { ...process.env, CAIRN_REQUIRE_SMT: process.env.CAIRN_REQUIRE_SMT || "1" };
   const tmpDir = fs.mkdtempSync(path.join(tmpParent, "ms-cairn-"));
   try {
+    execFileSync(
+      cairncBin,
+      ["lint", "--manifest", manifestPath, "--require-total-rules", "--json"],
+      { encoding: "utf8", env: cairncEnv },
+    );
     const buildOut = execFileSync(
       cairncBin,
       ["build", specPath, "--out", tmpDir, "--emit-ts", "--emit-rust", "--verify-emitted", "--json"],
