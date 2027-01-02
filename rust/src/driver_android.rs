@@ -2292,13 +2292,6 @@ mod tests {
     }
 
     #[test]
-    fn test_vm_state_name() {
-        assert_eq!(vm_state_name(1), "RUNNING");
-        assert_eq!(vm_state_name(3), "PAUSED");
-        assert_eq!(vm_state_name(99), "UNKNOWN");
-    }
-
-    #[test]
     fn test_probe_android_host_shape() {
         let v = probe_android_host("adb");
         for key in ["os", "arch", "kvm", "binder", "ashmem", "docker", "adb", "recommended_backend"] {

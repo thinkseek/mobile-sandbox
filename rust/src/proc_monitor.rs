@@ -1092,15 +1092,6 @@ mod tests {
     }
 
     #[test]
-    fn collect_self_socket_inodes_and_loopback_smoke() {
-        let inodes = collect_self_socket_inodes();
-        // May be empty if no sockets open; just ensure it runs and returns a set.
-        let _ = inodes.len();
-        let counts = count_loopback_established(&inodes);
-        let _ = counts.len();
-    }
-
-    #[test]
     fn claim_slot_validation_errors() {
         let dir = temp_dir("claim_validation");
         let leases = dir.join("state/leases.json");

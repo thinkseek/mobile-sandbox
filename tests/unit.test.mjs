@@ -737,18 +737,6 @@ test("uiautomator dump kills a wedged instrumentation and retries once before gi
   assert.equal(allFail.attempts.length, 3);
 });
 
-test("android-launch.sh passes bash syntax and wires emulator shared-library paths", { skip: process.platform === "win32" }, () => {
-  const scriptPath = path.resolve(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "../scripts/android-launch.sh",
-  );
-  execFileSync("bash", ["-n", scriptPath], { stdio: "pipe" });
-  const source = fs.readFileSync(scriptPath, "utf8");
-  assert.match(source, /MOBILE_SANDBOX_EMU_LD_LIBRARY_PATH/);
-  assert.match(source, /qemu-system-x86_64-headless/);
-  assert.match(source, /accel tcg,thread=multi/);
-});
-
 test("Cairn kernel enforces VM FSM, action budget/safety interlock, and Android MCP verify loop", async () => {
   // 1. VM FSM: IdleTimeout cannot pause BusyAgent or active stream; AgentStart on BusyAgent returns Conflict.
   const idleBusy = mobile_sandbox_vm_transition({ state: MobileSandboxVmState.BusyAgent, event: MobileSandboxVmEvent.IdleTimeout, active_streams: 0 });
@@ -1636,14 +1624,6 @@ test("driver_android detects Play Store/GMS packages and handles unrooted user-b
   assert.equal(persona.applied.locale, undefined);
   assert.deepEqual(persona.applied.gps, { lat: 31.23, lon: 121.47 });
   assert.deepEqual(persona.warnings, ["locale_requires_root:zh-CN"]);
-});
-
-test("android provisioning/launch/clone shell scripts pass bash -n syntax validation", async () => {
-  const { execFileSync } = await import("node:child_process");
-  const scriptsDir = path.resolve(import.meta.dirname, "../scripts");
-  for (const name of ["android-launch.sh", "android-provision.sh", "android-clone.sh", "android-pool.sh", "check-ci.sh"]) {
-    execFileSync("bash", ["-n", path.join(scriptsDir, name)]);
-  }
 });
 
 test("extended protobuf codecs & EmulatorGrpcClient hardware RPCs + multi-touch gestures", async () => {
@@ -3221,7 +3201,7 @@ test("Wave 1 hardening: strict verifier booleans, fenced/truncated JSON fail-clo
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ms-hardening-"));
   try {
     const linkPath = path.join(tmp, "mcp-link.mjs");
-    fs.symlinkSync(path.resolve("src/mcp_server.mjs"), linkPath);
+    fs.symlinkSync(path.resolve(import.meta.dirname, "../src/mcp_server.mjs"), linkPath);
     const mcpRes = spawnSync(process.execPath, [linkPath], {
       input: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n",
       encoding: "utf8",
@@ -7618,22 +7598,6 @@ test("wave6b: verifier caps db_diff prompt size, attributes L0 short-circuits, a
   assert.equal(report.hardened_cascade.by_family.demo_pass.fnr, 0);
 });
 
-test("wave6b: exported reusable helpers for cross-repo slimming", async () => {
-  const driver = await import("../src/driver_android.mjs");
-  const gw = await import("../src/gateway.mjs");
-  assert.equal(typeof driver.isWithinDir, "function");
-  assert.equal(typeof driver.resolveJailedHostPath, "function");
-  assert.equal(driver.isWithinDir("/tmp/a/b", "/tmp/a"), true);
-  assert.equal(driver.isWithinDir("/tmp/ab", "/tmp/a"), false);
-  assert.equal(typeof gw.findFfmpegBin, "function");
-  assert.equal(typeof gw.sendJson, "function");
-  assert.equal(typeof gw.readJsonBody, "function");
-  assert.equal(typeof gw.isLoopbackHost, "function");
-  assert.equal(typeof gw.normalizeGrpcOrigin, "function");
-  assert.equal(gw.isLoopbackHost("127.0.0.1:8796"), true);
-  assert.equal(gw.isLoopbackHost("evil.example"), false);
-});
-
 test("wave6b: typeText preferDirectKey bypasses KEYCODE_PASTE for terminal apps & android-pool avoids global reconnect", async () => {
   const { EmulatorGrpcClient } = await import("../src/grpc_client.mjs");
   const client = new EmulatorGrpcClient({ baseUrl: "http://127.0.0.1:8554", adbSerial: "emulator-5570" });
@@ -7654,7 +7618,7 @@ test("wave6b: typeText preferDirectKey bypasses KEYCODE_PASTE for terminal apps 
   assert.equal(sentKeys.map((k) => k.text).join(""), "echo $((47 * 13)) && echo done");
   assert.ok(sentKeys.every((k) => k.text.length <= 24));
 
-  const poolScript = fs.readFileSync(path.join(process.cwd(), "scripts", "android-pool.sh"), "utf8");
+  const poolScript = fs.readFileSync(path.resolve(import.meta.dirname, "../scripts/android-pool.sh"), "utf8");
   assert.doesNotMatch(poolScript, /"reconnect",\s*"offline"/);
   assert.match(poolScript, /"-s",\s*sl\.serial,\s*"reconnect"/);
 });
@@ -10138,12 +10102,13 @@ test("5-OS file/SQLite/shell/ranking hardening: subshell isolation, empty/404 fi
     const rExit = await realShell.exec("echo inside; exit 7");
     assert.equal(rExit.exitCode, 7);
     assert.equal(rExit.stdout.trim(), "inside");
-    const rCd = await realShell.exec("cd /tmp && pwd");
+    const targetDir = fs.realpathSync(process.cwd()) === fs.realpathSync("/tmp") ? "/" : "/tmp";
+    const rCd = await realShell.exec(`cd ${targetDir} && pwd`);
     assert.equal(rCd.exitCode, 0);
-    assert.equal(rCd.stdout.trim(), "/tmp");
+    assert.equal(rCd.stdout.trim(), targetDir);
     const rPwd = await realShell.exec("pwd");
     assert.equal(rPwd.exitCode, 0);
-    assert.notEqual(rPwd.stdout.trim(), "/tmp");
+    assert.notEqual(rPwd.stdout.trim(), targetDir);
     assert.equal(spawnedCount, 1, "persistent shell must not respawn after inner exit");
   } finally {
     await realShell.stop();

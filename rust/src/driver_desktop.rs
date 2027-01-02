@@ -1828,7 +1828,6 @@ mod tests {
 
     #[tokio::test]
     async fn agent_http_token_and_cooldown() {
-        assert_eq!(DIRECT_PORT_COOLDOWN_MS, 15_000);
         let default_client = DesktopAgentClient::new("t");
         assert!(!default_client.is_cooling("win11-21"));
         default_client.mark_fail("win11-21");

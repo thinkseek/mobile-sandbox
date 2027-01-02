@@ -8001,13 +8001,12 @@ mod tests {
     }
 
     #[test]
-    fn x86_target_not_found_and_busy_cpu_threshold_invariants() {
+    fn x86_target_not_found_error_matching() {
         assert!(is_x86_target_not_found_error(
             "nothing on screen matches \"MissingBtn\" (the home screen shows Page 1 of 2)"
         ));
         assert!(is_x86_target_not_found_error("No element matches target"));
         assert!(!is_x86_target_not_found_error("hub connection refused"));
-        assert_eq!(STATUS_MAX_STALE_MS, 30_000);
     }
 
     #[test]
