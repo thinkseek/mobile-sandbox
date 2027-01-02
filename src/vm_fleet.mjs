@@ -151,7 +151,7 @@ export function findElementByTarget(elements, target) {
   return null;
 }
 
-function findLocalFfmpeg() {
+export function findFfmpegBin() {
   for (const c of [process.env.MOBILE_SANDBOX_FFMPEG_BIN, process.env.PA_FFMPEG_BIN, "/opt/tiger/ss_bin/ffmpeg", "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"].filter(Boolean)) {
     try { if (fs.existsSync(c)) return c; } catch {}
   }
@@ -1350,7 +1350,7 @@ export function createVmFleetManager(opts = {}) {
       outPath = path.join(artifactsDir, `rec-${slot}-${Date.now()}.mp4`);
     }
     if (!outPath.endsWith(".mp4")) throw Object.assign(new Error("record output must end with .mp4"), { status: 400, code: "invalid_path" });
-    const ffmpegBin = opts.ffmpegBin || findLocalFfmpeg();
+    const ffmpegBin = opts.ffmpegBin || findFfmpegBin();
     if (!ffmpegBin) throw Object.assign(new Error("ffmpeg binary not found on host"), { status: 503, code: "ffmpeg_unavailable" });
     if (activeRecorders.has(slot)) await stopRecorder(slot);
     fs.mkdirSync(path.dirname(outPath), { recursive: true });

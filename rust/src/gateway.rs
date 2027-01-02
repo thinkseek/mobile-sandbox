@@ -13,7 +13,7 @@ use crate::fleet::{AndroidSlotSpec, VmFleetManager};
 use crate::types::{ApiError, FleetConfig, VERSION};
 use crate::verifier_rl::strip_and_encode_binary_rl;
 
-const UI_CONSOLE_HTML: &str = include_str!("ui_console.html");
+const UI_CONSOLE_HTML: &str = include_str!("../../src/ui_console.html");
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
@@ -846,6 +846,22 @@ async fn handle_legacy(state: &GatewayState, req: &Request, method: &str, path: 
         "/launch" | "/apps" | "/apps/action" | "/snapshot" | "/power" | "/verify" | "/device/status" |
         "/env/reset" | "/env/step" | "/env/observe" | "/env/batch" | "/env/trajectory" | "/env/stats");
     if !known_legacy {
+        let is_node_only_legacy = matches!(path,
+            "/sms/send" | "/sms/inbox" | "/persona" |
+            "/notifications" | "/notifications/clear" |
+            "/logcat" | "/logcat/clear" | "/logcat/crashes" |
+            "/agent/run" |
+            "/device/battery" | "/device/gps" | "/device/fingerprint" | "/device/phone" |
+            "/device/network" | "/device/orientation" | "/device/brightness" |
+            "/device/posture" | "/device/animations" | "/device/sensor" | "/device/physical");
+        if is_node_only_legacy {
+            return Response::json(501, &json!({
+                "ok": false,
+                "error": "node_gateway_only_route",
+                "route": path,
+                "message": format!("legacy Android route {path} is only implemented in the Node gateway (src/gateway.mjs); use /vms/* 5-platform routes or start the Node gateway"),
+            }));
+        }
         return Response::json(404, &json!({ "ok": false, "error": "not_found" }));
     }
 
@@ -1243,6 +1259,12 @@ mod tests {
         let (status, _, body) = raw_exchange(addr, "GET /nonexistent HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await;
         assert_eq!(status, 404);
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"], "not_found");
+
+        let (s501, _, b501) = raw_exchange(addr, "GET /sms/inbox HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await;
+        assert_eq!(s501, 501);
+        let v501 = serde_json::from_slice::<Value>(&b501).unwrap();
+        assert_eq!(v501["error"], "node_gateway_only_route");
+        assert_eq!(v501["route"], "/sms/inbox");
         handle.abort();
     }
 

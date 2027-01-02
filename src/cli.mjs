@@ -66,7 +66,7 @@ Fleet & Leases:
   vm status [--fresh] [--json]
   vm capabilities [slot]
   vm claim <slot> --by <who> [--purpose <desc>] [--ttl <min>] [--force]
-  vm release <slot> [--by <who>]
+  vm release <slot> [--by <who>] [--force]
 
 Observation & Capture:
   vm screenshot <slot> [--out <file>] [--format png|jpeg|rgb888] [--width W] [--height H] [--fresh] [--settle] [--som] [--source auto|vnc|qmp]
@@ -78,8 +78,8 @@ Observation & Capture:
   vm network <slot> [--lines N] [--filter STR]
 
 Semantic & Coordinate Input (all 5 platforms):
-  vm tap <slot> <target | X Y> [--after none|diff|full]
-  vm click <slot> <target | X Y> [--double] [--right] [--button left|right|middle]
+  vm tap <slot> <target | X Y> [--norm] [--after none|diff|full] [--observe none|diff|full] [--settle-ms MS]
+  vm click <slot> <target | X Y> [--norm] [--double] [--right] [--button left|right|middle] [--after none|diff|full] [--observe none|diff|full] [--settle-ms MS]
   vm double-click <slot> <target | X Y>      (alias: double_click)
   vm right-click <slot> <target | X Y>       (alias: right_click)
   vm drag <slot> <x1> <y1> <x2> <y2> [--steps N] [--button left|right|middle]

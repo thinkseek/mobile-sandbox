@@ -2,7 +2,7 @@
 
 面向 AI Agent、端到端自动化测试与多平台 RL 训练的 **5 平台（Android / iOS / macOS / Windows / Linux）常驻 VM 与模拟器执行验证底座**。
 
-**`v0.3.0` 交付 `5.0 MiB` 纯 Rust 单文件静态二进制运行时**（零 Node/V8 依赖：`1.01 ms` CLI 冷启动、`5.5–8.1 MiB` 网关常驻内存、`0.00%` 深空闲 CPU、`24,522 req/s` 32 并发吞吐），同时完整保留零 npm 依赖的 Node 22 ESM 库导出供 JS 生态直接引用。核心内置 **Cairn Z3 形式化内核**（`cairnc --emit-rust` + TS，`#![forbid(unsafe_code)]`，`75,744` 条证明用例）、统一 **norm1000 / SIMD Set-of-Marks / 单 RTT 动作观测信封**、语义 CLI（`mobile-sandbox init|doctor|vm ...`）、**`core` 3 工具默认 stdio MCP Server**、内置实时 Web 看板（`GET /ui`）、原子租约隔离、QMP 冻结快照与 **5 平台混合并行零 Base64 二进制 RL `VecEnv`**。
+**`v0.3.0` 交付 `5.0 MiB` 纯 Rust 单文件静态二进制运行时**（零 Node/V8 依赖：`1.01 ms` CLI 冷启动、`5.5–8.1 MiB` 网关常驻内存、`0.00%` 深空闲 CPU、`24,522 req/s` 32 并发吞吐），同时完整保留零 npm 依赖的 Node 22 ESM 库导出供 JS 生态直接引用。核心内置 **Cairn Z3 形式化内核**（`cairnc --emit-rust` + TS，`#![forbid(unsafe_code)]`，`81,226` 条证明用例）、统一 **norm1000 / SIMD Set-of-Marks / 单 RTT 动作观测信封**、语义 CLI（`mobile-sandbox init|doctor|vm ...`）、**`core` 3 工具默认 stdio MCP Server**、内置实时 Web 看板（`GET /ui`）、原子租约隔离、QMP 冻结快照与 **5 平台混合并行零 Base64 二进制 RL `VecEnv`**。
 
 > **快速上手**：下载单文件二进制或源码编译，3 条命令本机拉起，详见 [docs/quickstart.md](docs/quickstart.md)。完整压测与双轨评测明细见 [BENCHMARK.md](BENCHMARK.md)。
 
@@ -12,7 +12,7 @@ flowchart LR
   Agent -->|"mobile-sandbox vm ... (1–2.5ms CLI)"| CLI["mobile-sandbox (5.0 MiB Rust binary)"]
   CLI --> GW["Async Tokio HTTP/1.1 Gateway (127.0.0.1:8796 · /ui · 5.5–8.1 MiB RSS)"]
   MCP --> GW
-  Spec["spec/sandbox_kernel.ca"] -->|"cairnc Z3 --emit-rust · 75,744 cases"| Kernel["rust/src/cairn_verified.rs (#![forbid(unsafe_code)])"]
+  Spec["spec/sandbox_kernel.ca"] -->|"cairnc Z3 --emit-rust · 81,226 cases"| Kernel["rust/src/cairn_verified.rs (#![forbid(unsafe_code)])"]
   Kernel -->|"VM FSM · Action Guard · 5-OS Verifier · RL Step"| GW
   GW --> Fleet["rust/src/fleet.rs (Zero-Fork /proc · SIMD zlib-rs SoM · QMP Checkpoints)"]
   Fleet -->|"Native h2 gRPC + embedded MsUiDaemon (8–16ms)"| And["Android 16.1 / 15 KVM"]
@@ -240,7 +240,7 @@ mobile-sandbox vm exec macos-1 -- sw_vers -productVersion
 ### 2. Local CI、全量实机审计与 Cairn 内核同步
 
 ```bash
-npm run check:ci            # 5 段统一门禁（等价 GitHub Actions：语法 + 92 JS 单测 + Registry + Cairn Z3 + 74 Rust 单测）
+npm run check:ci            # 5 段统一门禁（等价 GitHub Actions：语法 + 97 JS 单测 + Registry + Cairn Z3 + 88 Rust 单测）
 npm run audit:5platforms    # 5 平台 79 项全量 Action × Observation × Stage 1–4 实机矩阵审计
 npm run e2e:5platforms      # 5 平台基础联调与 /vms/batch 验活
 npm run e2e:android         # Android 10 项 stdio MCP -> gRPC -> Cairn 闭环验活

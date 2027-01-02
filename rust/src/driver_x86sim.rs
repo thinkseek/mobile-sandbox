@@ -485,13 +485,13 @@ impl X86SimDriver {
         }
     }
 
-    pub async fn screenshot(&self, phone: &str, format: &str) -> Result<Vec<u8>, String> {
-        self.screenshot_scaled(phone, format, None).await
+    pub async fn screenshot(&self, phone: &str, format: &str, settle: bool) -> Result<Vec<u8>, String> {
+        self.screenshot_scaled(phone, format, None, settle).await
     }
 
-    pub async fn screenshot_scaled(&self, phone: &str, format: &str, scale: Option<u32>) -> Result<Vec<u8>, String> {
+    pub async fn screenshot_scaled(&self, phone: &str, format: &str, scale: Option<u32>, settle: bool) -> Result<Vec<u8>, String> {
         let fmt = if format == "jpeg" || format == "jpg" { "jpeg" } else { "png" };
-        let mut args = json!({ "phone": phone, "format": fmt, "settle": false });
+        let mut args = json!({ "phone": phone, "format": fmt, "settle": settle });
         if let Some(sc) = scale.filter(|&s| s >= 1) {
             args["scale"] = json!(sc.min(8));
         }
@@ -562,7 +562,7 @@ impl X86SimDriver {
 
         // Retail macOS fallback: scale=3 JPEG + dynamic coord_scale (logical 1280pt / actual width)
         // + frame-hash OCR cache so coordinates never drift and repeat snapshots avoid re-running Tesseract.
-        if let Ok(img) = self.screenshot_scaled(phone, "jpeg", Some(3)).await {
+        if let Ok(img) = self.screenshot_scaled(phone, "jpeg", Some(3), false).await {
             let coord_scale = macos_ocr_coord_scale(&img, MACOS_LOGICAL_WIDTH);
             let cache_key = format!("{}:{:.4}", compute_frame_hash(&img), coord_scale);
             let cached_els = {
@@ -767,6 +767,10 @@ mod tests {
                             let s = format!("event: message\ndata: {}\n\n", payload);
                             write_http(&mut stream, 200, &[("Content-Type", "text/event-stream")], s.as_bytes()).await;
                         } else if tool == "screenshot" {
+                            if v["params"]["arguments"]["settle"] != json!(true) {
+                                write_http(&mut stream, 400, &[], b"expected settle=true").await;
+                                return;
+                            }
                             let png = vec![0x89u8, b'P', b'N', b'G'];
                             let mut full = png.clone();
                             full.resize(64, 0xAB);
@@ -812,7 +816,7 @@ mod tests {
         assert_eq!(mcp_text(&r3), "json-ok");
         assert!(init_count.load(Ordering::SeqCst) >= 2);
 
-        let shot = driver.screenshot("ios-1", "png").await.unwrap();
+        let shot = driver.screenshot("ios-1", "png", true).await.unwrap();
         assert_eq!(shot.len(), 64);
         assert_eq!(&shot[..4], &[0x89, b'P', b'N', b'G']);
         assert!(saw_auth.load(Ordering::SeqCst));

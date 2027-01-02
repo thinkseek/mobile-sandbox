@@ -107,6 +107,6 @@ Measured on 4 isolated `/dev/shm` CoW Android 15 KVM workers (`scripts/android-p
 | --- | --- | --- |
 | Frame & input transport | `adb screencap`, Appium/WDA, X11/noVNC (`1–3 s`/step) | Native `h2` HTTP/2 gRPC, RFB 3.8 incremental VNC, Streamable MCP, Session-1/AT-SPI2 HTTP agents (`27–76 ms` fresh across 5 OSes) |
 | Runtime footprint | Python/Java/Node stacks (`150–600 MiB` RSS, `>100 ms` CLI) | **`5.0 MiB` single Rust binary** (`7.3 MiB` idle RSS, `0.00%` idle CPU, `1.01 ms` CLI) + optional zero-dep Node 22 ESM library |
-| Formal verification & safety | Heuristic prompts, ad-hoc regex | Single-source Cairn Z3 kernel (`spec/sandbox_kernel.ca`, `75,744` verified cases, `#![forbid(unsafe_code)]` Rust + TS) governing VM FSM, action guard, 5-OS verifier, and RL anti-reward-hacking |
+| Formal verification & safety | Heuristic prompts, ad-hoc regex | Single-source Cairn Z3 kernel (`spec/sandbox_kernel.ca`, `81,226` verified cases, `#![forbid(unsafe_code)]` Rust + TS) governing VM FSM, action guard, 5-OS verifier, and RL anti-reward-hacking |
 | Multi-agent isolation | Manual port tracking | Atomic `0600` lease store, host path jails, protected host VM guards, QMP-frozen CoW checkpoints, live `/ui` Web Console |
 | Compliance boundary | Often blurs anti-bot bypass / licensing | Never bypasses CAPTCHA/auth (`need_human` handoff); Apple runtime adapters remain optional user-supplied components |

@@ -2118,7 +2118,7 @@ impl FleetInner {
                 };
                 let xfmt = if fmt == "jpeg" { "jpeg" } else { "png" };
                 let buf = driver
-                    .screenshot(phone, xfmt)
+                    .screenshot(phone, xfmt, settle)
                     .await
                     .map_err(|e| ApiError::new(502, "screenshot_failed", e))?;
                 let transport = if driver.has_hub() { "x86sim-hub-mcp" } else { "x86sim-cli" };
