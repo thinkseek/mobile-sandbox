@@ -1199,13 +1199,16 @@ const EMBEDDED_UI_DAEMON_JAR: &[u8] = include_bytes!("../../android/ms-ui-daemon
     }
 
     /// Dumps the current UI hierarchy: persistent `MsUiDaemon` first, then bounded
-    /// `uiautomator dump` fallbacks. Returns `(elements, xml)`.
-    pub async fn dump_ui_hierarchy(&self, max_elements: usize) -> Result<(Vec<UiElement>, String), String> {
+    /// `uiautomator dump` fallbacks. Returns `(elements, xml, transport)`.
+    pub async fn dump_ui_hierarchy_with_transport(
+        &self,
+        max_elements: usize,
+    ) -> Result<(Vec<UiElement>, String, &'static str), String> {
         let mut daemon_err = String::new();
         if fast_hierarchy_enabled() && !self.serial.trim().is_empty() {
             match self.dump_via_daemon(2500).await {
                 Ok(xml) if xml.contains("<hierarchy") || xml.contains("<?xml") => {
-                    return Ok((parse_android_ui_xml(&xml, max_elements), xml));
+                    return Ok((parse_android_ui_xml(&xml, max_elements), xml, "ms-ui-daemon"));
                 }
                 Ok(_) => {
                     daemon_err = "ui hierarchy daemon returned non-xml payload".into();
@@ -1215,10 +1218,19 @@ const EMBEDDED_UI_DAEMON_JAR: &[u8] = include_bytes!("../../android/ms-ui-daemon
             }
         }
         match self.dump_uiautomator_fallback().await {
-            Ok(xml) if !xml.is_empty() => Ok((parse_android_ui_xml(&xml, max_elements), xml)),
+            Ok(xml) if !xml.is_empty() => {
+                Ok((parse_android_ui_xml(&xml, max_elements), xml, "uiautomator-fallback"))
+            }
             Ok(_) => Err(join_dump_errors(&daemon_err, "uiautomator dump returned empty xml")),
             Err(e) => Err(join_dump_errors(&daemon_err, &e)),
         }
+    }
+
+    /// Dumps the current UI hierarchy: persistent `MsUiDaemon` first, then bounded
+    /// `uiautomator dump` fallbacks. Returns `(elements, xml)`.
+    pub async fn dump_ui_hierarchy(&self, max_elements: usize) -> Result<(Vec<UiElement>, String), String> {
+        let (elements, xml, _) = self.dump_ui_hierarchy_with_transport(max_elements).await?;
+        Ok((elements, xml))
     }
 
     async fn dump_uiautomator_fallback(&self) -> Result<String, String> {
