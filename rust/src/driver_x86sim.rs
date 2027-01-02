@@ -476,6 +476,17 @@ impl X86SimDriver {
         }
     }
 
+    fn annotate_list_transport(v: Value, transport: &str) -> Value {
+        match v {
+            Value::Object(mut obj) => {
+                obj.insert("transport".to_string(), json!(transport));
+                Value::Object(obj)
+            }
+            Value::Array(arr) => json!({ "phones": arr, "transport": transport }),
+            other => json!({ "raw": other, "transport": transport }),
+        }
+    }
+
     pub async fn list_devices(&self) -> Result<Value, String> {
         let auth = if self.token.is_empty() { String::new() } else { format!("Bearer {}", self.token) };
         for ep in ["/api/phones", "/api/devices"] {
@@ -484,7 +495,7 @@ impl X86SimDriver {
             if let Ok(resp) = self.http.request("GET", &url, &hdrs, None, 8_000).await {
                 if (200..300).contains(&resp.status) {
                     if let Ok(v) = resp.json() {
-                        return Ok(v);
+                        return Ok(Self::annotate_list_transport(v, "hub-http"));
                     }
                 }
             }
@@ -493,10 +504,10 @@ impl X86SimDriver {
             let txt = mcp_text(&r);
             if !txt.is_empty() {
                 if let Ok(v) = serde_json::from_str::<Value>(txt.trim()) {
-                    return Ok(v);
+                    return Ok(Self::annotate_list_transport(v, "hub-mcp"));
                 }
             }
-            return Ok(r);
+            return Ok(Self::annotate_list_transport(r, "hub-mcp"));
         }
         Err("list_devices failed via REST /api/phones, /api/devices, and MCP device_list".into())
     }
@@ -846,8 +857,60 @@ mod tests {
         assert_eq!(probe["reachable"], Value::Bool(true));
         assert!(saw_auth.load(Ordering::SeqCst));
 
+        let listed = driver.list_devices().await.unwrap();
+        assert_eq!(listed["transport"], json!("hub-http"));
+
         server.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_list_devices_mcp_fallback_sets_transport() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (meta, body, _) = read_request(&mut stream).await;
+                    if meta.starts_with("GET ") {
+                        write_http(&mut stream, 404, &[], b"not found").await;
+                        return;
+                    }
+                    let v: Value = serde_json::from_str(&body).unwrap_or(json!({}));
+                    let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                    if method == "initialize" {
+                        let b = br#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}"#;
+                        write_http(&mut stream, 200, &[("Content-Type", "application/json"), ("Mcp-Session-Id", "sess-mcp-1")], b).await;
+                    } else {
+                        let id = v.get("id").cloned().unwrap_or(json!(1));
+                        let payload = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{"type": "text", "text": "[{\"name\":\"ios-1\",\"state\":\"running\"}]"}],
+                                "isError": false
+                            }
+                        });
+                        write_http(&mut stream, 200, &[("Content-Type", "application/json")], payload.to_string().as_bytes()).await;
+                    }
+                });
+            }
+        });
+        let cfg = X86SimHostConfig {
+            ssh_port: 0,
+            hub_url: format!("http://{addr}"),
+            hub_token: String::new(),
+            hub_token_path: String::new(),
+            pool: "ios".into(),
+            env: HashMap::new(),
+            slots: vec![],
+        };
+        let driver = X86SimDriver::new(cfg, HttpPool::new(), std::env::temp_dir());
+        let listed = driver.list_devices().await.unwrap();
+        assert_eq!(listed["transport"], json!("hub-mcp"));
+        assert_eq!(listed["phones"][0]["name"], json!("ios-1"));
+        server.abort();
     }
 
     #[test]

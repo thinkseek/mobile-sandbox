@@ -9395,9 +9395,16 @@ test("Instantaneous CPU sampling avoids cumulative ps BUSY ghosts & guest agents
   // 500ms later, 5 jiffies across tree -> 10.0% real instantaneous CPU (not 1288% cumulative ps!)
   ticks = { 100: 1001, 200: 50004, 201: 10 };
   assert.equal(sampleInstantCpuPct("android-a2", pids, samples, 1500, { readTicks, clockTicksPerSec: 100 }), 10.0);
+  // Sub-window burst (<40ms) or out-of-order timestamp preserves last reading and baseline
+  ticks = { 100: 1002, 200: 50005, 201: 10 };
+  assert.equal(sampleInstantCpuPct("android-a2", pids, samples, 1520, { readTicks, clockTicksPerSec: 100 }), 10.0);
+  assert.equal(sampleInstantCpuPct("android-a2", pids, samples, 1490, { readTicks, clockTicksPerSec: 100 }), 10.0);
+  // Next full window from preserved 1500ms baseline: +10 jiffies over 500ms -> 20.0%
+  ticks = { 100: 1006, 200: 50009, 201: 10 };
+  assert.equal(sampleInstantCpuPct("android-a2", pids, samples, 2000, { readTicks, clockTicksPerSec: 100 }), 20.0);
   // Negative tick jump (process restarted with new PID ticks) safely returns null
   ticks = { 100: 5, 200: 5, 201: 0 };
-  assert.equal(sampleInstantCpuPct("android-a2", pids, samples, 2000, { readTicks, clockTicksPerSec: 100 }), null);
+  assert.equal(sampleInstantCpuPct("android-a2", pids, samples, 2500, { readTicks, clockTicksPerSec: 100 }), null);
 
   // Guest desktop agents support token-file loading, report auth boolean in /health, and macOS lists >=250 procs by RSS
   const linuxAgent = fs.readFileSync(new URL("../scripts/vm/linux-ui.py", import.meta.url), "utf8");
