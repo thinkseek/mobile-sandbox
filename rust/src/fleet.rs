@@ -41,9 +41,11 @@ use crate::verifier_rl::{
 };
 
 const STATUS_CACHE_TTL_MS: u64 = 2500;
+const STATUS_MAX_STALE_MS: u64 = 30_000;
 const STATUS_ACTIVE_WINDOW_MS: u64 = 15_000;
 const BACKGROUND_REFRESH_SECS: u64 = 4;
 const FRAME_CACHE_MS: u64 = 500;
+const BUSY_CPU_THRESHOLD_PCT: f64 = 120.0;
 const MAX_FILE_TRANSFER_BYTES: usize = 8 * 1024 * 1024;
 
 const SLOT_ID_RE_STR: &str = r"^[a-z0-9][a-z0-9_-]{1,40}$";
@@ -1197,7 +1199,7 @@ impl FleetInner {
             };
             let active_conns = estab.get(&grpc_p).copied().unwrap_or(0);
             let booting = !adb_online.contains(&format!("emulator-{adb_p}")) && state == "active";
-            let busy_cpu = is_online(&state) && cpu >= 120.0;
+            let busy_cpu = is_online(&state) && cpu >= BUSY_CPU_THRESHOLD_PCT;
             let usage = if active_conns > 0 {
                 format!("BUSY({active_conns} conn)")
             } else if busy_cpu {
@@ -1247,7 +1249,7 @@ impl FleetInner {
                 .unwrap_or("iPhone 17 Pro");
             let usage = if !extra.is_empty() {
                 extra
-            } else if is_online(&state) && cpu >= 120.0 {
+            } else if is_online(&state) && cpu >= BUSY_CPU_THRESHOLD_PCT {
                 format!("BUSY({}% CPU)", cpu.round() as i64)
             } else if is_online(&state) {
                 "IDLE".to_string()
@@ -1284,7 +1286,7 @@ impl FleetInner {
             let cpu = (cpu * 10.0).round() / 10.0;
             let ram = payload_f64(&dev, "memory_mb").unwrap_or(0.0).round() as u64;
             let dev_os = dev.get("os").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("macOS 27.3.1");
-            let usage = if is_online(&state) && cpu >= 120.0 {
+            let usage = if is_online(&state) && cpu >= BUSY_CPU_THRESHOLD_PCT {
                 format!("BUSY({}% CPU)", cpu.round() as i64)
             } else if is_online(&state) {
                 "IDLE".to_string()
@@ -1328,7 +1330,7 @@ impl FleetInner {
                 .iter()
                 .map(|p| estab.get(p).copied().unwrap_or(0))
                 .sum();
-            let busy_cpu = is_online(&state) && cpu >= 35.0;
+            let busy_cpu = is_online(&state) && cpu >= BUSY_CPU_THRESHOLD_PCT;
             let usage = if active_conns > 0 {
                 format!("ACTIVE({active_conns} conn)")
             } else if busy_cpu {
@@ -1373,7 +1375,7 @@ impl FleetInner {
                 .iter()
                 .map(|p| estab.get(p).copied().unwrap_or(0))
                 .sum();
-            let busy_cpu = is_online(&state) && cpu >= 35.0;
+            let busy_cpu = is_online(&state) && cpu >= BUSY_CPU_THRESHOLD_PCT;
             let usage = if active_conns > 0 {
                 format!("ACTIVE({active_conns} conn)")
             } else if !lv.role.is_empty() {
@@ -1457,23 +1459,26 @@ impl FleetInner {
         if !fresh {
             let cached = self.status_cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(c) = cached {
-                if now.saturating_sub(c.at_ms) > STATUS_CACHE_TTL_MS {
-                    if self
-                        .status_refresh_inflight
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                    {
-                        let inner = self.clone();
-                        tokio::spawn(async move {
-                            let _ = inner.compute_fleet_status().await;
-                            inner.status_refresh_inflight.store(false, Ordering::SeqCst);
-                        });
+                let age_ms = now.saturating_sub(c.at_ms);
+                if age_ms <= STATUS_MAX_STALE_MS {
+                    if age_ms > STATUS_CACHE_TTL_MS {
+                        if self
+                            .status_refresh_inflight
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            let inner = self.clone();
+                            tokio::spawn(async move {
+                                let _ = inner.compute_fleet_status().await;
+                                inner.status_refresh_inflight.store(false, Ordering::SeqCst);
+                            });
+                        }
                     }
+                    let mut report = c.report;
+                    overlay_leases(&mut report, Path::new(&self.config.leases_file));
+                    report.cached = true;
+                    return report;
                 }
-                let mut report = c.report;
-                overlay_leases(&mut report, Path::new(&self.config.leases_file));
-                report.cached = true;
-                return report;
             }
         }
         let _guard = self.status_compute_lock.lock().await;
@@ -4428,15 +4433,15 @@ impl FleetInner {
             "snapshot" => {
                 let max = (payload_f64(payload, "max").unwrap_or(60.0).trunc() as usize).clamp(5, 200);
                 let shell = self.get_android_shell(slot, serial);
-                match shell.dump_ui_hierarchy(max).await {
-                    Ok((elements, _xml)) => {
+                match shell.dump_ui_hierarchy_with_transport(max).await {
+                    Ok((elements, _xml, transport)) => {
                         let count = elements.len();
                         let table = format_element_table(&elements);
                         Ok(json!({
                             "ok": true, "platform": "android", "serial": serial,
                             "count": count,
                             "elements": serde_json::to_value(&elements).unwrap_or(json!([])),
-                            "snapshot": table, "transport": "persistent-adb"
+                            "snapshot": table, "transport": transport
                         }))
                     }
                     Err(e) => Err(ApiError::unavailable("ui_hierarchy_failed", e)),
@@ -6123,7 +6128,64 @@ fn is_read_only_action(action: &str, subaction: &str, mode: &str, payload: &Valu
     false
 }
 
+fn is_x86_target_not_found_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("nothing on screen matches")
+        || lower.contains("no element matches")
+        || lower.contains("target not found")
+}
+
 impl FleetInner {
+    fn build_target_not_found_error<'a>(
+        self: &'a Arc<Self>,
+        slot: &'a str,
+        t: &'a SlotTarget,
+        target_str: &'a str,
+        mut cur_els: Vec<UiElement>,
+        hint: Option<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ApiError> + Send + 'a>> {
+        Box::pin(async move {
+            if cur_els.is_empty() {
+                let _ = self.exec_slot_action_impl(slot, &json!({ "action": "snapshot", "max": 80 })).await;
+                cur_els = self
+                    .last_snapshot_elements
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(slot).cloned())
+                    .unwrap_or_default();
+            }
+            let platform = t.platform();
+            let candidates = rank_target_candidates(&cur_els, target_str, 5);
+            let fg_val = self
+                .exec_slot_action_core(slot, t, &json!({ "action": "foreground" }))
+                .await
+                .ok();
+            let mut extra = Map::new();
+            extra.insert("candidates".into(), json!(candidates));
+            extra.insert("element_count".into(), json!(cur_els.len()));
+            if let Some(h) = hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                extra.insert("hint".into(), json!(h));
+            }
+            if let Some(mut fg) = fg_val {
+                if fg.get("ok").and_then(Value::as_bool) != Some(false) {
+                    let last_vp = fg
+                        .get("viewport")
+                        .and_then(|v| serde_json::from_value::<Viewport>(v.clone()).ok())
+                        .or_else(|| self.current_viewport_opt(slot));
+                    let vp = resolve_slot_viewport(platform, last_vp.as_ref(), 0, 0);
+                    normalize_foreground_value(&mut fg, platform, vp);
+                    extra.insert("foreground".into(), json!({
+                        "app": fg.get("app").cloned().unwrap_or(json!("")),
+                        "title": fg.get("title").cloned().unwrap_or(json!("")),
+                        "bundle_id": fg.get("bundle_id").cloned().unwrap_or(json!(""))
+                    }));
+                }
+            }
+            ApiError::not_found("target_not_found", format!("target not found on {slot}: {target_str}"))
+                .with_extra(Value::Object(extra))
+        })
+    }
+
     async fn exec_slot_action_core(
         self: &Arc<Self>,
         slot: &str,
@@ -6226,40 +6288,23 @@ impl FleetInner {
                 None => {
                     if platform == "ios" && action == "click" {
                         if let SlotTarget::Ios { phone, .. } = t {
-                            return self.x86_tap(&self.ios_driver, phone, &target_str, payload_str(payload, "after")).await;
+                            let r = self
+                                .x86_tap(&self.ios_driver, phone, &target_str, payload_str(payload, "after"))
+                                .await?;
+                            let err_msg = r.get("error").and_then(Value::as_str).unwrap_or("");
+                            if r.get("ok").and_then(Value::as_bool) != Some(false)
+                                || !is_x86_target_not_found_error(err_msg)
+                            {
+                                return Ok(r);
+                            }
+                            return Err(self
+                                .build_target_not_found_error(slot, t, &target_str, els, Some(err_msg.to_string()))
+                                .await);
                         }
                     }
-                    let cur_els = els.clone();
-                    let candidates = rank_target_candidates(&cur_els, &target_str, 5);
-                    let fg_val = Box::pin(self.exec_slot_action_core(
-                        slot,
-                        t,
-                        &json!({ "action": "foreground" }),
-                    ))
-                    .await
-                    .ok();
-                    let mut extra = Map::new();
-                    extra.insert("candidates".into(), json!(candidates));
-                    extra.insert("element_count".into(), json!(cur_els.len()));
-                    if let Some(mut fg) = fg_val {
-                        if fg.get("ok").and_then(Value::as_bool) != Some(false) {
-                            let last_vp = fg
-                                .get("viewport")
-                                .and_then(|v| serde_json::from_value::<Viewport>(v.clone()).ok())
-                                .or_else(|| self.current_viewport_opt(slot));
-                            let vp = resolve_slot_viewport(platform, last_vp.as_ref(), 0, 0);
-                            normalize_foreground_value(&mut fg, platform, vp);
-                            extra.insert("foreground".into(), json!({
-                                "app": fg.get("app").cloned().unwrap_or(json!("")),
-                                "title": fg.get("title").cloned().unwrap_or(json!("")),
-                                "bundle_id": fg.get("bundle_id").cloned().unwrap_or(json!(""))
-                            }));
-                        }
-                    }
-                    return Err(
-                        ApiError::not_found("target_not_found", format!("target not found on {slot}: {target_str}"))
-                            .with_extra(Value::Object(extra)),
-                    );
+                    return Err(self
+                        .build_target_not_found_error(slot, t, &target_str, els, None)
+                        .await);
                 }
             }
         }
@@ -6281,6 +6326,24 @@ impl FleetInner {
                 return Err(remote_slot_err(s, host, endpoint))
             }
         };
+        if platform == "ios"
+            && action == "tap"
+            && !target_str.is_empty()
+            && res.get("ok").and_then(Value::as_bool) == Some(false)
+        {
+            let err_msg = res.get("error").and_then(Value::as_str).unwrap_or("");
+            if is_x86_target_not_found_error(err_msg) {
+                let cached_els = self
+                    .last_snapshot_elements
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(slot).cloned())
+                    .unwrap_or_default();
+                return Err(self
+                    .build_target_not_found_error(slot, t, &target_str, cached_els, Some(err_msg.to_string()))
+                    .await);
+            }
+        }
         if let Some(matched) = matched_target {
             if let Some(obj) = res.as_object_mut() {
                 obj.insert("matched".into(), matched);
@@ -7586,5 +7649,47 @@ mod tests {
             .unwrap_err();
         assert_eq!(err4.status, 400);
         assert_eq!(err4.code, "invalid_path");
+    }
+
+    #[test]
+    fn x86_target_not_found_and_busy_cpu_threshold_invariants() {
+        assert!(is_x86_target_not_found_error(
+            "nothing on screen matches \"MissingBtn\" (the home screen shows Page 1 of 2)"
+        ));
+        assert!(is_x86_target_not_found_error("No element matches target"));
+        assert!(!is_x86_target_not_found_error("hub connection refused"));
+        assert_eq!(BUSY_CPU_THRESHOLD_PCT, 120.0);
+        assert_eq!(STATUS_MAX_STALE_MS, 30_000);
+    }
+
+    #[tokio::test]
+    async fn status_cache_recomputes_when_older_than_max_stale() {
+        let cfg = test_config("stale-cache");
+        let mgr = VmFleetManager::new(cfg);
+        let stale_report = FleetStatusReport {
+            ok: true,
+            timestamp: "2020-01-01T00:00:00Z".into(),
+            leases_file: mgr.config().leases_file.clone(),
+            platforms: VM_PLATFORMS.iter().map(|s| s.to_string()).collect(),
+            summary: HashMap::new(),
+            total: 0,
+            slots: Vec::new(),
+            cached: false,
+            transports: json!({}),
+        };
+        {
+            let mut cache = mgr.inner.status_cache.lock().unwrap();
+            *cache = Some(CachedStatus {
+                report: stale_report.clone(),
+                at_ms: now_ms().saturating_sub(STATUS_MAX_STALE_MS + 5_000),
+            });
+        }
+        let fresh = mgr.get_fleet_status(false).await;
+        assert!(!fresh.cached, "cache older than STATUS_MAX_STALE_MS must refresh synchronously");
+        assert_ne!(fresh.timestamp, "2020-01-01T00:00:00Z");
+
+        // Within SWR window (<= STATUS_MAX_STALE_MS), cached report is still served immediately.
+        let cached = mgr.get_fleet_status(false).await;
+        assert!(cached.cached);
     }
 }

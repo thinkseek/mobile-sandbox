@@ -510,6 +510,9 @@ export function createVmFleetManager(opts = {}) {
   const fetchImpl = opts.fetchImpl || fetch;
   const useFastPools = opts.useFastPools !== undefined ? Boolean(opts.useFastPools) : !opts.execFileImpl;
   const statusCacheTtlMs = Math.max(0, Number(opts.statusCacheTtlMs || 0));
+  const statusMaxStaleMs = opts.statusMaxStaleMs !== undefined
+    ? Math.max(statusCacheTtlMs, Number(opts.statusMaxStaleMs || 0))
+    : Math.max(30_000, statusCacheTtlMs * 2);
   const frameCacheMs = Math.max(0, Number(opts.frameCacheMs || 0));
   const backgroundRefreshMs = Math.max(0, Number(opts.backgroundRefreshMs || 0));
   const jailHostPaths = opts.jailHostPaths !== false;
@@ -894,10 +897,13 @@ export function createVmFleetManager(opts = {}) {
     const now = Date.now();
     lastStatusReadAt = now;
     if (!fresh && statusCacheTtlMs > 0 && cachedStatus) {
-      if (now - cachedStatusAt > statusCacheTtlMs && !closed) {
-        refreshStatus().catch(() => {});
+      const ageMs = now - cachedStatusAt;
+      if (ageMs <= statusMaxStaleMs) {
+        if (ageMs > statusCacheTtlMs && !closed) {
+          refreshStatus().catch(() => {});
+        }
+        return sanitizeReport(overlayLeases(cachedStatus, cfg.leasesFile), true);
       }
-      return sanitizeReport(overlayLeases(cachedStatus, cfg.leasesFile), true);
     }
     return sanitizeReport(await refreshStatus(), false);
   };
@@ -1603,6 +1609,35 @@ export function createVmFleetManager(opts = {}) {
       return { ok: allOk, slot, platform: t.platform, count: stepResults.length, steps: stepResults };
     }
 
+    const isX86TargetNotFound = (errMsg) => {
+      const lower = String(errMsg || "").toLowerCase();
+      return lower.includes("nothing on screen matches")
+        || lower.includes("no element matches")
+        || lower.includes("target not found");
+    };
+    const throwTargetNotFound = async (curEls, hint = "") => {
+      let els = Array.isArray(curEls) ? curEls : [];
+      if (!els.length) {
+        const snap = await execSlotAction(slot, { action: "snapshot", max: 80 }).catch(() => null);
+        if (Array.isArray(snap?.elements)) {
+          lastSnapshotElements.set(slot, snap.elements);
+          els = snap.elements;
+        }
+      }
+      const candidates = rankTargetCandidates(els, target, 5);
+      const fg = await execSlotActionCore(slot, t, { action: "foreground" })
+        .then((f) => normalizeForegroundResult(f, t.platform, resolveSlotViewport(t.platform, { lastViewport: lastViewportBySlot.get(slot) })))
+        .catch(() => null);
+      throw Object.assign(new Error(`target not found on ${slot}: ${target}`), {
+        status: 404,
+        code: "target_not_found",
+        candidates,
+        element_count: els.length,
+        ...(hint ? { hint } : {}),
+        ...(fg?.ok ? { foreground: { app: fg.app, title: fg.title, bundle_id: fg.bundle_id } } : {}),
+      });
+    };
+
     // Unified cross-platform semantic target resolution (`@eN`, `@oN`, `@wN`, or text label) for tap/click/double_click/right_click
     if (
       ["tap", "click", "double_click", "right_click"].includes(action)
@@ -1618,20 +1653,11 @@ export function createVmFleetManager(opts = {}) {
       }
       if (!found) {
         if (t.platform === "ios" && action === "click") {
-          return await t.driver.tap(t.phone, target, { after });
+          const r = await t.driver.tap(t.phone, target, { after });
+          if (r?.ok !== false || !isX86TargetNotFound(r?.error)) return r;
+          await throwTargetNotFound(lastSnapshotElements.get(slot) || [], r.error);
         }
-        const curEls = lastSnapshotElements.get(slot) || [];
-        const candidates = rankTargetCandidates(curEls, target, 5);
-        const fg = await execSlotActionCore(slot, t, { action: "foreground" })
-          .then((f) => normalizeForegroundResult(f, t.platform, resolveSlotViewport(t.platform, { lastViewport: lastViewportBySlot.get(slot) })))
-          .catch(() => null);
-        throw Object.assign(new Error(`target not found on ${slot}: ${target}`), {
-          status: 404,
-          code: "target_not_found",
-          candidates,
-          element_count: curEls.length,
-          ...(fg?.ok ? { foreground: { app: fg.app, title: fg.title, bundle_id: fg.bundle_id } } : {}),
-        });
+        await throwTargetNotFound(lastSnapshotElements.get(slot) || []);
       }
       x = found.cx;
       y = found.cy;
@@ -1723,7 +1749,13 @@ export function createVmFleetManager(opts = {}) {
         return { ok: true, platform: "macos", phone: t.phone, apps, limitation: "foreground_window_inferred_from_processes_on_retail_macos", transport: procs.transport };
       }
       if (action === "tap") {
-        if (t.platform === "ios" && target) return await t.driver.tap(t.phone, target, { after });
+        if (t.platform === "ios" && target) {
+          const r = await t.driver.tap(t.phone, target, { after });
+          if (r?.ok === false && isX86TargetNotFound(r?.error)) {
+            await throwTargetNotFound(lastSnapshotElements.get(slot) || [], r.error);
+          }
+          return r;
+        }
         if (Number.isFinite(Number(x)) && Number.isFinite(Number(y))) {
           return withMatched(t.platform === "ios"
             ? await t.driver.tap(t.phone, `${Math.round(Number(x))},${Math.round(Number(y))}`, { after })

@@ -9509,3 +9509,85 @@ test("External readiness: loopback-only gateway, pure zero-auth /ui Web Console,
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("VmFleetManager bounds status cache staleness and maps iOS tap misses to 404 target_not_found", async () => {
+  const { createVmFleetManager } = await import("../src/vm_fleet.mjs");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ms-ios404-stale-"));
+  try {
+    let statusCalls = 0;
+    const fleet = createVmFleetManager({
+      vmToolsDir: tmpDir,
+      leasesFile: path.join(tmpDir, "leases.json"),
+      statusCacheTtlMs: 25,
+      statusMaxStaleMs: 60,
+      useFastPools: false,
+      iosDriver: {
+        hubFastPath: true,
+        async listDevices() {
+          statusCalls += 1;
+          return { ok: true, phones: [{ name: "ios-1", state: "running", cpu_pct: 5, memory_mb: 1024 }], transport: "hub-http" };
+        },
+        async poolStatus() { return { ok: true, members: [] }; },
+        async snapshot() {
+          return {
+            ok: true,
+            phone: "ios-1",
+            front_bundle_id: "com.apple.springboard",
+            viewport: { width: 402, height: 874, space: "points" },
+            elements: [
+              { ref: "@e1", role: "button", name: "Settings", cx: 100, cy: 200 },
+              { ref: "@e2", role: "button", name: "Safari", cx: 200, cy: 200 },
+            ],
+            snapshot: 'device ios-1 · 402x874 pt · front com.apple.springboard\n@e1 [button] "Settings"',
+            transport: "hub-mcp",
+          };
+        },
+        async tap(phone, target) {
+          return {
+            ok: false,
+            phone,
+            target,
+            error: `nothing on screen matches "${target}" (the home screen shows Page 1 of 2)`,
+            transport: "hub-mcp",
+          };
+        },
+        async processes() { return { ok: true, processes: [] }; },
+        close() {},
+      },
+      macosDriver: {
+        async listDevices() { return { ok: true, phones: [] }; },
+        close() {},
+      },
+      execFileImpl: async () => ({ stdout: "", stderr: "" }),
+    });
+    try {
+      const r1 = await fleet.getFleetStatus();
+      assert.equal(r1.cached, false);
+      assert.equal(statusCalls, 1);
+
+      const r2 = await fleet.getFleetStatus();
+      assert.equal(r2.cached, true);
+      assert.equal(statusCalls, 1);
+
+      await new Promise((r) => setTimeout(r, 80));
+      const r3 = await fleet.getFleetStatus();
+      assert.equal(r3.cached, false, "cache older than statusMaxStaleMs must refresh synchronously");
+      assert.equal(statusCalls, 2);
+
+      // iOS tap miss converts x86sim 'nothing on screen matches' to 404 target_not_found with candidates[]
+      await assert.rejects(
+        () => fleet.execSlotAction("ios-1", { action: "tap", target: "Settingz" }),
+        (err) => err?.status === 404
+          && err?.code === "target_not_found"
+          && Array.isArray(err?.candidates)
+          && err.candidates.length >= 1
+          && err.candidates[0].name === "Settings"
+          && err.foreground?.bundle_id === "com.apple.springboard",
+      );
+    } finally {
+      fleet.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
