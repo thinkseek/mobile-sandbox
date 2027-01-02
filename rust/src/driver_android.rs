@@ -912,6 +912,7 @@ impl ShellState {
     }
 }
 
+#[derive(Debug)]
 enum ShellExecError {
     Eof(String),
     Other(String),
@@ -1024,7 +1025,9 @@ impl PersistentAdbShell {
     async fn exec_locked(&self, state: &mut ShellState, shell_cmd: &str, timeout_ms: u64) -> Result<(i32, String), ShellExecError> {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let marker = format!("__MS_END_{}__:", &id[..16]);
-        let script = format!("{{ {shell_cmd}\n}}; __ms_rc=$?; printf '\\n{marker}%s\\n' \"$__ms_rc\"\n");
+        // Run inside a subshell `( ... )` so commands invoking `exit`, `cd`, `set -e`, or
+        // shell variables never terminate or pollute the persistent `adb shell -T` session.
+        let script = format!("( {shell_cmd}\n); __ms_rc=$?; printf '\\n{marker}%s\\n' \"$__ms_rc\"\n");
         {
             let stdin = state
                 .stdin
@@ -2430,5 +2433,51 @@ mod tests {
             !Path::new(&format!("/proc/{pid}")).exists(),
             "timed-out child pid {pid} must be reaped immediately with no zombie left"
         );
+    }
+
+    #[tokio::test]
+    async fn test_persistent_shell_subshell_isolates_exit_and_cwd() {
+        let shell = PersistentAdbShell::new("sh", "");
+        // Wire a live local `sh` directly into ShellState so we test real subshell isolation without needing adb.
+        let mut child = Command::new("sh")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sh");
+        let pid = child.id().expect("sh pid");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        {
+            let mut st = shell.state.lock().await;
+            st.child = Some(child);
+            st.stdin = Some(stdin);
+            st.stdout = Some(BufReader::new(stdout));
+        }
+
+        let (rc1, out1) = {
+            let mut st = shell.state.lock().await;
+            shell.exec_locked(&mut st, "echo before; exit 7", 5_000).await.expect("exit inside subshell")
+        };
+        assert_eq!(rc1, 7);
+        assert_eq!(out1.trim(), "before");
+
+        let (rc2, out2) = {
+            let mut st = shell.state.lock().await;
+            assert_eq!(st.child.as_ref().and_then(|c| c.id()), Some(pid), "persistent shell pid must survive inner exit");
+            shell.exec_locked(&mut st, "cd /tmp && pwd", 5_000).await.expect("cd inside subshell")
+        };
+        assert_eq!(rc2, 0);
+        assert_eq!(out2.trim(), "/tmp");
+
+        let (rc3, out3) = {
+            let mut st = shell.state.lock().await;
+            shell.exec_locked(&mut st, "pwd", 5_000).await.expect("pwd after subshell cd")
+        };
+        assert_eq!(rc3, 0);
+        assert_ne!(out3.trim(), "/tmp", "inner subshell cd must not leak cwd into persistent shell");
+
+        shell.stop().await;
     }
 }

@@ -395,7 +395,7 @@ export function rankTargetCandidates(elements, target, limit = 5) {
     const low = label.toLowerCase();
     let score = 0;
     if (low === q) score += 100;
-    else if (low.includes(q) || q.includes(low)) score += 60;
+    else if (q && (low.includes(q) || (low.length >= 3 && q.includes(low)))) score += 60;
     for (const tok of qTokens) {
       if (tok.length >= 2 && low.includes(tok)) score += 20;
     }

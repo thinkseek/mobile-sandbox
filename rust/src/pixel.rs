@@ -478,7 +478,7 @@ pub fn rank_target_candidates(elements: &[UiElement], query: &str, limit: usize)
         let mut score: i64 = 0;
         if low == q {
             score += 100;
-        } else if !q.is_empty() && (low.contains(&q) || q.contains(&low)) {
+        } else if !q.is_empty() && (low.contains(&q) || (low.chars().count() >= 3 && q.contains(&low))) {
             score += 60;
         }
         for tok in &q_tokens {
@@ -662,6 +662,16 @@ mod tests {
         assert_eq!(ranked[0]["ref"], "@e1");
         assert!(ranked[0]["score"].as_i64().unwrap() >= 100);
         assert!(ranked[0].get("cx").is_some() && ranked[0].get("cy").is_some());
+
+        // 1-2 char OCR noise labels must not score 60 via reverse-substring match on long queries.
+        let noisy = vec![
+            mk_el("@o1", "ocr", "a", 10, 10, None),
+            mk_el("@o2", "ocr", "ne", 20, 20, None),
+            mk_el("@e3", "button", "Settings", 30, 30, None),
+        ];
+        let ranked_noisy = rank_target_candidates(&noisy, "NonExistentButton_foo_bar", 3);
+        assert_eq!(ranked_noisy[0]["score"], 1);
+        assert_eq!(ranked_noisy[1]["score"], 1);
 
         let next = vec![
             mk_el("@e1", "button", "Submit Order", 100, 200, None),
