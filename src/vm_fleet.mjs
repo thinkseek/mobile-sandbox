@@ -58,6 +58,7 @@ import {
   computeFrameHash,
   computeUiDiff,
   getPlatformCapabilities,
+  normalizeAppsResult,
   normalizeForegroundResult,
   normalizeSnapshotElements,
   probeImageDimensions,
@@ -2323,6 +2324,8 @@ export function createVmFleetManager(opts = {}) {
       }
     } else if (action === "foreground" && res && typeof res === "object") {
       res = normalizeForegroundResult(res, t.platform, resolveSlotViewport(t.platform, { lastViewport: res.viewport || lastViewportBySlot.get(slot) }));
+    } else if (action === "apps" && res && typeof res === "object") {
+      res = normalizeAppsResult(res, t.platform);
     }
 
     if (observeMode && res && typeof res === "object" && res.ok !== false) {

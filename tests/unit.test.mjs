@@ -9607,7 +9607,7 @@ test("VmFleetManager bounds status cache staleness and maps iOS tap misses to 40
 
 test("5-OS perception normalization: off-screen filter, Windows idle desktop foreground, and iOS app_logs envelope unwrapping", async () => {
   const http = await import("node:http");
-  const { normalizeSnapshotElements, normalizeForegroundResult } = await import("../src/vm_contract.mjs");
+  const { normalizeSnapshotElements, normalizeForegroundResult, normalizeAppsResult } = await import("../src/vm_contract.mjs");
   const { createX86SimDriver } = await import("../src/driver_x86sim.mjs");
 
   const norm = normalizeSnapshotElements([
@@ -9621,6 +9621,37 @@ test("5-OS perception normalization: off-screen filter, Windows idle desktop for
   const fg = normalizeForegroundResult({ ok: true, hwnd: 0, pid: 0, process: "", title: "" }, "windows");
   assert.equal(fg.app, "explorer");
   assert.equal(fg.title, "Desktop");
+
+  const iosFg = normalizeForegroundResult({
+    ok: true,
+    phone: "ios-1",
+    app: "com.apple.springboard",
+    bundle_id: "com.apple.springboard",
+    header: "device ios-1 · 402x874 pt · front com.apple.springboard",
+  }, "ios");
+  assert.equal(iosFg.title, "com.apple.springboard");
+  assert.equal(iosFg.header, "device ios-1 · 402x874 pt · front com.apple.springboard");
+
+  const androidApps = normalizeAppsResult({ ok: true, platform: "android", count: 2, packages: ["com.a", "com.b"] }, "android");
+  assert.equal(androidApps.count, 2);
+  assert.equal(androidApps.apps.length, 2);
+  assert.equal(androidApps.apps[0].package, "com.a");
+  assert.equal(androidApps.packages.length, 2);
+
+  const iosApps = normalizeAppsResult({ ok: true, phone: "ios-1", count: 1, apps: [{ name: "Settings" }] }, "ios");
+  assert.equal(iosApps.platform, "ios");
+  assert.equal(iosApps.count, 1);
+
+  const winApps = normalizeAppsResult({ ok: true, gui: [{ name: "explorer", pid: 42 }], gui_count: 1, top: [{ name: "svchost", pid: 1 }] }, "windows");
+  assert.equal(winApps.platform, "windows");
+  assert.equal(winApps.count, 1);
+  assert.equal(winApps.apps[0].name, "explorer");
+  assert.equal(winApps.gui_count, 1);
+
+  const linuxApps = normalizeAppsResult({ ok: true, top: [{ name: "xfdesktop", pid: 735 }, { name: "Xorg", pid: 601 }] }, "linux");
+  assert.equal(linuxApps.platform, "linux");
+  assert.equal(linuxApps.count, 2);
+  assert.equal(linuxApps.apps[0].name, "xfdesktop");
 
   const server = http.createServer((req, res) => {
     let raw = "";
