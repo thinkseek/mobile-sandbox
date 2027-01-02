@@ -148,6 +148,9 @@ export function normalizeSnapshotElements(elements, platform = "") {
       const x1 = Math.round(Number(el.x)), y1 = Math.round(Number(el.y));
       bounds = [x1, y1, x1 + Math.round(Number(el.w)), y1 + Math.round(Number(el.h))];
     }
+    if (bounds && (bounds[2] <= 0 || bounds[3] <= 0 || bounds[2] <= bounds[0] || bounds[3] <= bounds[1])) {
+      return null;
+    }
     let cx = Number.isFinite(Number(el.cx)) ? Math.round(Number(el.cx)) : null;
     let cy = Number.isFinite(Number(el.cy)) ? Math.round(Number(el.cy)) : null;
     if ((cx === null || cy === null) && bounds) {
@@ -172,12 +175,17 @@ export function normalizeSnapshotElements(elements, platform = "") {
 
 export function normalizeForegroundResult(res, platform, viewport = null) {
   if (!res || typeof res !== "object") return res;
-  const app = String(res.app || res.process || res.bundle_id || res.package || res.wm_class || "").trim();
-  const title = String(res.title || res.activity || res.header || app || "").trim();
+  const plat = res.platform || platform;
+  let app = String(res.app || res.process || res.bundle_id || res.package || res.wm_class || "").trim();
+  let title = String(res.title || res.activity || res.header || app || "").trim();
+  if (plat === "windows" && !app && res.ok !== false && Number(res.hwnd) === 0) {
+    app = "explorer";
+    if (!title) title = "Desktop";
+  }
   const bundleId = String(res.bundle_id || res.package || "").trim();
   return {
     ...res,
-    platform: res.platform || platform,
+    platform: plat,
     ...(app ? { app } : {}),
     ...(title ? { title } : {}),
     ...(bundleId ? { bundle_id: bundleId } : {}),

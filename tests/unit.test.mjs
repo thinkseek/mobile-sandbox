@@ -9473,6 +9473,12 @@ test("External readiness: loopback-only gateway, pure zero-auth /ui Web Console,
       assert.ok(!html.includes("tokenInput") && !html.includes("API Token") && !html.includes("/auth/whoami") && !html.includes("Authorization"));
       assert.ok(renderUiConsoleHtml({ title: "Custom <Title>" }).includes("Custom &lt;Title&gt;"));
 
+      const uiHead = await fetch(`${base}/ui`, { method: "HEAD" });
+      assert.equal(uiHead.status, 200);
+      assert.ok(Number(uiHead.headers.get("content-length")) > 0);
+      assert.equal(await uiHead.text(), "");
+      assert.equal((await fetch(`${base}/health`, { method: "HEAD" })).status, 200);
+
       // Local /vms and claim/release work directly with zero token
       assert.equal((await fetch(`${base}/vms`)).status, 200);
       const clRes = await fetch(`${base}/vms/claim`, {
@@ -9589,5 +9595,63 @@ test("VmFleetManager bounds status cache staleness and maps iOS tap misses to 40
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("5-OS perception normalization: off-screen filter, Windows idle desktop foreground, and iOS app_logs envelope unwrapping", async () => {
+  const http = await import("node:http");
+  const { normalizeSnapshotElements, normalizeForegroundResult } = await import("../src/vm_contract.mjs");
+  const { createX86SimDriver } = await import("../src/driver_x86sim.mjs");
+
+  const norm = normalizeSnapshotElements([
+    { ref: "@e1", role: "window", name: "Desktop", x: 0, y: 0, w: 1920, h: 1080 },
+    { ref: "@e2", role: "window", name: "xfce4-panel", x: -9999, y: -9999, w: 306, h: 3 },
+    { ref: "@e3", role: "button", name: "zero", bounds: [10, 10, 10, 10] },
+  ], "linux");
+  assert.equal(norm.length, 1);
+  assert.equal(norm[0].name, "Desktop");
+
+  const fg = normalizeForegroundResult({ ok: true, hwnd: 0, pid: 0, process: "", title: "" }, "windows");
+  assert.equal(fg.app, "explorer");
+  assert.equal(fg.title, "Desktop");
+
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      const msg = JSON.parse(raw || "{}");
+      if (msg.method === "initialize") {
+        res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "sess-logs" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05" } }));
+        return;
+      }
+      if (msg.method === "tools/call" && msg.params?.name === "app_logs") {
+        const envelope = JSON.stringify({
+          log: "== com.apple.Preferences\n\nfirst line\nsecond line\nthird line",
+          phone: "ios-1",
+          schema: 1,
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: envelope }], isError: false } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const { port } = server.address();
+    const drv = createX86SimDriver({ hubUrl: `http://127.0.0.1:${port}`, hubToken: "tok" });
+    try {
+      const logs = await drv.logs("ios-1", { lines: 2 });
+      assert.equal(logs.ok, true);
+      assert.equal(logs.bundle_id, "com.apple.Preferences");
+      assert.deepEqual(logs.entries, ["second line", "third line"]);
+    } finally {
+      drv.close();
+    }
+  } finally {
+    server.close();
   }
 });

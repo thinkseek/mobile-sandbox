@@ -167,10 +167,7 @@ pub fn ppm_to_png(ppm: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn probe_image_dims(buf: &[u8]) -> Option<(u32, u32)> {
-    if buf.len() < 24 {
-        return None;
-    }
-    if buf[..8] == PNG_SIG {
+    if buf.len() >= 24 && buf[..8] == PNG_SIG {
         if &buf[12..16] == b"IHDR" {
             let w = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
             let h = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
@@ -178,7 +175,7 @@ pub fn probe_image_dims(buf: &[u8]) -> Option<(u32, u32)> {
         }
         return None;
     }
-    if buf[0] == 0xff && buf[1] == 0xd8 {
+    if buf.len() >= 11 && buf[0] == 0xff && buf[1] == 0xd8 {
         let mut i = 2usize;
         while i + 9 < buf.len() {
             if buf[i] != 0xff {

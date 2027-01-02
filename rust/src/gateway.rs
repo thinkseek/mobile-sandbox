@@ -156,7 +156,7 @@ async fn serve_connection(stream: TcpStream, state: Arc<GatewayState>) -> std::i
         if parts.len() != 3 || !parts[2].starts_with("HTTP/") {
             let mut r = Response::err(400, "bad_request");
             r.close = true;
-            write_response(&mut wr, &r, true).await?;
+            write_response(&mut wr, &r, false, false).await?;
             break;
         }
         let method = parts[0].to_ascii_uppercase();
@@ -194,7 +194,7 @@ async fn serve_connection(stream: TcpStream, state: Arc<GatewayState>) -> std::i
         if bad_header {
             let mut r = Response::err(400, "bad_request");
             r.close = true;
-            write_response(&mut wr, &r, true).await?;
+            write_response(&mut wr, &r, false, false).await?;
             break;
         }
 
@@ -259,7 +259,7 @@ async fn serve_connection(stream: TcpStream, state: Arc<GatewayState>) -> std::i
                     if reader.read_exact(&mut body).await.is_err() {
                         let mut r = Response::err(400, "incomplete_body");
                         r.close = true;
-                        write_response(&mut wr, &r, true).await?;
+                        write_response(&mut wr, &r, false, false).await?;
                         break;
                     }
                 }
@@ -269,15 +269,17 @@ async fn serve_connection(stream: TcpStream, state: Arc<GatewayState>) -> std::i
 
         if let Some(mut r) = body_err {
             r.close = true;
-            write_response(&mut wr, &r, true).await?;
+            write_response(&mut wr, &r, false, false).await?;
             break;
         }
 
         let (path, query) = parse_target(parts[1]);
-        let req = Request { method, path, query, headers, body, keep_alive };
+        let is_head = method == "HEAD";
+        let dispatch_method = if is_head { "GET".to_string() } else { method };
+        let req = Request { method: dispatch_method, path, query, headers, body, keep_alive };
         let mut resp = handle_request(&state, &req).await;
         resp.close = resp.close || !req.keep_alive;
-        write_response(&mut wr, &resp, !resp.close).await?;
+        write_response(&mut wr, &resp, !resp.close, is_head).await?;
         if resp.close {
             break;
         }
@@ -285,7 +287,7 @@ async fn serve_connection(stream: TcpStream, state: Arc<GatewayState>) -> std::i
     Ok(())
 }
 
-async fn write_response<W: tokio::io::AsyncWrite + Unpin>(wr: &mut W, resp: &Response, keep_alive: bool) -> std::io::Result<()> {
+async fn write_response<W: tokio::io::AsyncWrite + Unpin>(wr: &mut W, resp: &Response, keep_alive: bool, head_only: bool) -> std::io::Result<()> {
     let reason = match resp.status {
         200 => "OK",
         207 => "Multi-Status",
@@ -311,7 +313,9 @@ async fn write_response<W: tokio::io::AsyncWrite + Unpin>(wr: &mut W, resp: &Res
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    if resp.body.len() <= 131_072 {
+    if head_only {
+        wr.write_all(head.as_bytes()).await?;
+    } else if resp.body.len() <= 131_072 {
         let mut buf = Vec::with_capacity(head.len() + resp.body.len());
         buf.extend_from_slice(head.as_bytes());
         buf.extend_from_slice(&resp.body);
@@ -1257,6 +1261,37 @@ mod tests {
         let (status, _, body) = raw_exchange(addr, "GET /nonexistent HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await;
         assert_eq!(status, 404);
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"], "not_found");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_head_requests_return_headers_without_body() {
+        let (addr, handle) = spawn_test_server().await;
+        for path in ["/ui", "/health", "/vms/capabilities"] {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let req = format!("HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            reader.get_mut().write_all(req.as_bytes()).await.unwrap();
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).await.unwrap();
+            assert!(status_line.starts_with("HTTP/1.1 200 "), "HEAD {path} failed: {status_line:?}");
+            let mut cl = 0usize;
+            loop {
+                let mut l = String::new();
+                reader.read_line(&mut l).await.unwrap();
+                let t = l.trim_end_matches(['\r', '\n']);
+                if t.is_empty() { break; }
+                if let Some((k, v)) = t.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        cl = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            assert!(cl > 0, "HEAD {path} must report positive Content-Length");
+            let mut leftover = Vec::new();
+            reader.read_to_end(&mut leftover).await.unwrap();
+            assert!(leftover.is_empty(), "HEAD {path} must not send response body");
+        }
         handle.abort();
     }
 }

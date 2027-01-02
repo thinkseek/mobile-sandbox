@@ -14,6 +14,7 @@ import crypto from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { buildSshArgs } from "./driver_desktop.mjs";
+import { probeImageDimensions } from "./vm_contract.mjs";
 
 const execFileAsync = promisify(execFile);
 const SAFE_KEY_RE = /^(?:(?:cmd|ctrl|alt|shift)\+){0,3}(?:[A-Za-z0-9._:@/-]{1,32}|[!@#$%^&*()_+=[\]{}\\|;:'",.<>?`~-])$/;
@@ -522,7 +523,9 @@ export function createX86SimDriver({
           driver.screenshot(clean, { format: "jpeg", scale: 3, settle: false }),
           procPromise,
         ]);
-        const elements = await ocrImageBuffer(imgBuf, { maxElements, coordScale: 1.5 }).catch(() => []);
+        const imgDims = probeImageDimensions(imgBuf, "jpeg");
+        const coordScale = imgDims.width > 0 ? 1280 / imgDims.width : 1.5;
+        const elements = await ocrImageBuffer(imgBuf, { maxElements, coordScale }).catch(() => []);
         const snapLines = elements.map((e) => `${e.ref} [${e.role}] "${e.name}" (${e.cx},${e.cy})`);
         const apps = (procRes.processes || [])
           .filter((p) => /\.app\/|Finder|Dock|WindowServer|SystemUIServer|Safari|Terminal|TextEdit|oge-native/i.test(`${p.name || ""} ${p.path || ""}`))
@@ -892,19 +895,24 @@ export function createX86SimDriver({
 
     async logs(phone, { bundleId = "com.apple.Preferences", lines = 50, filter = "" } = {}) {
       const clean = validatePhoneName(phone);
+      const effectiveBundle = String(bundleId || "com.apple.Preferences");
+      const maxLines = Math.max(1, Math.min(200, Math.trunc(Number(lines) || 50)));
       if (hasMcp()) {
         const r = await mcpCall("app_logs", {
           phone: clean,
-          bundle_id: String(bundleId || "com.apple.Preferences"),
-          lines: Math.max(1, Math.min(200, Math.trunc(Number(lines) || 50))),
+          bundle_id: effectiveBundle,
+          lines: maxLines,
           ...(filter ? { filter: String(filter) } : {}),
         }, { timeoutMs: 10_000 });
         const out = extractText(r).trim();
-        if (r?.isError) return { ok: false, phone: clean, bundle_id: bundleId, error: out, transport: "hub-mcp" };
+        if (r?.isError) return { ok: false, phone: clean, bundle_id: effectiveBundle, error: out, transport: "hub-mcp" };
         const parsed = tryJson(out);
-        const body = typeof parsed?.answer === "string" ? parsed.answer : out;
-        const entries = body ? body.split(/\r?\n/).filter(Boolean) : [];
-        return { ok: true, phone: clean, bundle_id: bundleId, count: entries.length, entries, transport: "hub-mcp" };
+        const body = typeof parsed?.log === "string"
+          ? parsed.log
+          : (typeof parsed?.answer === "string" ? parsed.answer : out);
+        const allEntries = body ? body.split(/\r?\n/).filter((l) => l.trim().length > 0) : [];
+        const entries = allEntries.length > maxLines ? allEntries.slice(-maxLines) : allEntries;
+        return { ok: true, phone: clean, bundle_id: effectiveBundle, count: entries.length, entries, transport: "hub-mcp" };
       }
       throw new Error("logs requires x86Sim Hub MCP fast path");
     },

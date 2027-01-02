@@ -609,6 +609,11 @@ fn normalize_snapshot_elements(elements: &Value, platform: &str) -> (Vec<Value>,
             let h = value_to_i32(obj.get("h"));
             bounds = Some([x1, y1, x1 + w, y1 + h]);
         }
+        if let Some(b) = bounds {
+            if b[2] <= 0 || b[3] <= 0 || b[2] <= b[0] || b[3] <= b[1] {
+                continue;
+            }
+        }
         let mut cx = obj.get("cx").and_then(as_f64_value).map(|v| v.round() as i32);
         let mut cy = obj.get("cy").and_then(as_f64_value).map(|v| v.round() as i32);
         if (cx.is_none() || cy.is_none()) && bounds.is_some() {
@@ -686,8 +691,8 @@ fn normalize_foreground_value(res: &mut Value, platform: &str, vp: Viewport) {
         }
         String::new()
     };
-    let app = pick(obj, &["app", "process", "bundle_id", "package", "wm_class"]);
-    let title = {
+    let mut app = pick(obj, &["app", "process", "bundle_id", "package", "wm_class"]);
+    let mut title = {
         let t = pick(obj, &["title", "activity", "header"]);
         if t.is_empty() { app.clone() } else { t }
     };
@@ -698,6 +703,16 @@ fn normalize_foreground_value(res: &mut Value, platform: &str, vp: Viewport) {
         .filter(|s| !s.is_empty())
         .map(String::from)
         .unwrap_or_else(|| platform.to_string());
+    if plat == "windows"
+        && app.is_empty()
+        && obj.get("ok").and_then(Value::as_bool) != Some(false)
+        && obj.get("hwnd").and_then(Value::as_i64) == Some(0)
+    {
+        app = "explorer".into();
+        if title.is_empty() {
+            title = "Desktop".into();
+        }
+    }
     obj.insert("platform".into(), json!(plat));
     if !app.is_empty() {
         obj.insert("app".into(), json!(app));
@@ -709,6 +724,24 @@ fn normalize_foreground_value(res: &mut Value, platform: &str, vp: Viewport) {
         obj.insert("bundle_id".into(), json!(bundle_id));
     }
     obj.insert("viewport".into(), serde_json::to_value(vp).unwrap_or(json!({})));
+}
+
+fn parse_x86_logs_entries(out: &str, max_lines: usize) -> Vec<String> {
+    let parsed = try_json(out);
+    let body = parsed
+        .as_ref()
+        .and_then(|p| p.get("log").or_else(|| p.get("answer")).and_then(Value::as_str))
+        .unwrap_or(out);
+    let mut entries: Vec<String> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect();
+    if max_lines > 0 && entries.len() > max_lines {
+        let start = entries.len() - max_lines;
+        entries.drain(..start);
+    }
+    entries
 }
 
 fn slot_baseline_from_value(slot: &str, platform: &str, v: &Value) -> SlotBaseline {
@@ -2748,10 +2781,12 @@ impl FleetInner {
         lines: i64,
         filter: &str,
     ) -> Result<Value, ApiError> {
+        let effective_bundle = if bundle_id.is_empty() { "com.apple.Preferences" } else { bundle_id };
+        let max_lines = lines.clamp(1, 200);
         let mut a = Map::new();
         a.insert("phone".into(), json!(phone));
-        a.insert("bundle_id".into(), json!(if bundle_id.is_empty() { "com.apple.Preferences" } else { bundle_id }));
-        a.insert("lines".into(), json!(lines.clamp(1, 200)));
+        a.insert("bundle_id".into(), json!(effective_bundle));
+        a.insert("lines".into(), json!(max_lines));
         if !filter.trim().is_empty() {
             a.insert("filter".into(), json!(filter));
         }
@@ -2759,19 +2794,14 @@ impl FleetInner {
         let out = mcp_text(&r).trim().to_string();
         if mcp_is_error(&r) {
             return Ok(json!({
-                "ok": false, "phone": phone, "bundle_id": bundle_id,
+                "ok": false, "phone": phone, "bundle_id": effective_bundle,
                 "error": out, "transport": "hub-mcp"
             }));
         }
-        let parsed = try_json(&out);
-        let body = parsed
-            .as_ref()
-            .and_then(|p| p.get("answer").and_then(Value::as_str))
-            .unwrap_or(&out);
-        let entries: Vec<String> = body.lines().filter(|l| !l.is_empty()).map(String::from).collect();
+        let entries = parse_x86_logs_entries(&out, max_lines as usize);
         let count = entries.len();
         Ok(json!({
-            "ok": true, "phone": phone, "bundle_id": bundle_id,
+            "ok": true, "phone": phone, "bundle_id": effective_bundle,
             "count": count, "entries": entries, "transport": "hub-mcp"
         }))
     }
@@ -3242,30 +3272,34 @@ impl FleetInner {
                         tw.insert("ref".into(), json!(format!("@w{}", i + 1)));
                         tagged.push(Value::Object(tw));
                     }
-                    let ocr_els: Vec<Value> = snap
+                    let mut ocr_els: Vec<Value> = snap
                         .get("elements")
                         .and_then(Value::as_array)
                         .cloned()
                         .unwrap_or_default();
+                    let max_opt = payload_f64(payload, "max").map(|m| (m.trunc() as usize).clamp(5, 200));
+                    if let Some(mx) = max_opt {
+                        let ocr_budget = mx.saturating_sub(win_els.len().min(mx));
+                        ocr_els.truncate(ocr_budget);
+                    }
                     let mut combined: Vec<Value> = ocr_els;
                     combined.extend(win_els.iter().cloned());
+                    if let Some(mx) = max_opt {
+                        combined.truncate(mx);
+                    }
                     let combined_len = combined.len();
-                    let snap_text = snap.get("snapshot").and_then(Value::as_str).unwrap_or("").trim().to_string();
-                    let win_lines: Vec<String> = win_els
+                    let merged_snapshot: String = combined
                         .iter()
-                        .map(|w| {
+                        .map(|el| {
                             format!(
-                                "{} [window] \"{}\" ({},{})",
-                                w.get("ref").and_then(Value::as_str).unwrap_or(""),
-                                w.get("name").and_then(Value::as_str).unwrap_or(""),
-                                w.get("cx").and_then(as_f64_value).unwrap_or(0.0) as i64,
-                                w.get("cy").and_then(as_f64_value).unwrap_or(0.0) as i64
+                                "{} [{}] \"{}\" ({},{})",
+                                el.get("ref").and_then(Value::as_str).unwrap_or(""),
+                                el.get("role").and_then(Value::as_str).unwrap_or("element"),
+                                el.get("name").and_then(Value::as_str).unwrap_or(""),
+                                el.get("cx").and_then(as_f64_value).unwrap_or(0.0).round() as i64,
+                                el.get("cy").and_then(as_f64_value).unwrap_or(0.0).round() as i64
                             )
                         })
-                        .collect();
-                    let merged_snapshot: String = std::iter::once(snap_text)
-                        .chain(win_lines.into_iter())
-                        .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
                         .join("\n");
                     if let Some(obj) = snap.as_object_mut() {
@@ -3283,10 +3317,19 @@ impl FleetInner {
                     }
                     Ok(snap)
                 } else {
-                    let snap = driver
+                    let mut snap = driver
                         .snapshot(&phone, compact, ocr)
                         .await
                         .map_err(|e| ApiError::unavailable("snapshot_failed", e))?;
+                    if let Some(mx) = payload_f64(payload, "max").map(|m| (m.trunc() as usize).clamp(5, 200)) {
+                        if let Some(obj) = snap.as_object_mut() {
+                            if let Some(arr) = obj.get_mut("elements").and_then(Value::as_array_mut) {
+                                arr.truncate(mx);
+                                let c = arr.len();
+                                obj.insert("count".into(), json!(c));
+                            }
+                        }
+                    }
                     if let Some(vp_val) = snap.get("viewport").cloned() {
                         if let Ok(vp) = serde_json::from_value::<Viewport>(vp_val) {
                             if vp.width > 0 && vp.height > 0 {
@@ -7660,6 +7703,32 @@ mod tests {
         assert!(!is_x86_target_not_found_error("hub connection refused"));
         assert_eq!(BUSY_CPU_THRESHOLD_PCT, 120.0);
         assert_eq!(STATUS_MAX_STALE_MS, 30_000);
+    }
+
+    #[test]
+    fn parse_x86_logs_and_snapshot_foreground_normalization() {
+        let raw_envelope = r#"{"log":"== com.apple.Preferences\n\nline one\nline two\nline three","phone":"ios-1","schema":1}"#;
+        let entries = parse_x86_logs_entries(raw_envelope, 2);
+        assert_eq!(entries, vec!["line two".to_string(), "line three".to_string()]);
+
+        let raw_els = json!([
+            {"ref": "@e1", "role": "window", "name": "Desktop", "x": 0, "y": 0, "w": 1920, "h": 1080},
+            {"ref": "@e2", "role": "window", "name": "xfce4-panel", "x": -9999, "y": -9999, "w": 306, "h": 3},
+            {"ref": "@e3", "role": "window", "name": "zero", "bounds": [10, 10, 10, 10]}
+        ]);
+        let (norm, ui) = normalize_snapshot_elements(&raw_els, "linux");
+        assert_eq!(norm.len(), 1);
+        assert_eq!(ui.len(), 1);
+        assert_eq!(ui[0].name, "Desktop");
+
+        let mut win_idle = json!({"ok": true, "hwnd": 0, "pid": 0, "process": "", "title": ""});
+        normalize_foreground_value(
+            &mut win_idle,
+            "windows",
+            Viewport { width: 1920, height: 1080, unit: "px".into(), scale: 1.0 },
+        );
+        assert_eq!(win_idle["app"], "explorer");
+        assert_eq!(win_idle["title"], "Desktop");
     }
 
     #[tokio::test]

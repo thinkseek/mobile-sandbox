@@ -80,6 +80,7 @@ public static class VmDesktopWin32 {
     public const uint KEYEVENTF_UNICODE = 0x0004;
 
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -226,6 +227,9 @@ function Resolve-Vk([string]$name) {
 
 function Get-ForegroundInfo {
     $hwnd = [VmDesktopWin32]::GetForegroundWindow()
+    if ($hwnd -eq [IntPtr]::Zero) {
+        $hwnd = [VmDesktopWin32]::GetShellWindow()
+    }
     $title = [VmDesktopWin32]::GetTitle($hwnd)
     [uint32]$procId = 0
     [VmDesktopWin32]::GetWindowThreadProcessId($hwnd, [ref]$procId) | Out-Null
