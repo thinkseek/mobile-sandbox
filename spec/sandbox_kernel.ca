@@ -484,3 +484,88 @@ op decide_lease_access(
   }
   return LeaseAccessDecision.DenyClaimed;
 }
+
+type CpuSampleAction = InitBaseline | KeepPrevious | ResetRollback | UpdateSample
+
+type CpuSampleReq = {
+  has_prev: bool,
+  prev_ticks: i64,
+  prev_ts_ms: i64,
+  prev_pct_tenths: i32,
+  cur_ticks: i64,
+  cur_ts_ms: i64,
+  clk_tck: i64,
+  min_window_ms: i64
+}
+
+type CpuSampleOut = {
+  action: CpuSampleAction,
+  pct_tenths: i32
+}
+
+// 11. Unified Instantaneous CPU Sampling Policy (shared across Rust & Node ESM, 200ms default window)
+// Guarantees:
+// - Cold samples initialize baseline at 0 tenths.
+// - Out-of-order / duplicate timestamps and sub-window bursts preserve prior baseline and clamped pct_tenths.
+// - Process restarts (tick rollback) reset baseline at 0 tenths.
+// - Valid windows compute overflow-free half-up rounded tenths via i64_mul_div_floor, clamped to [0, 20_000_000].
+op sample_cpu_pct_tenths(req: CpuSampleReq) -> CpuSampleOut
+  budget mem <= 32B, steps <= 48
+  trace  forbid io
+  rule   when !req.has_prev => out.action == CpuSampleAction.InitBaseline && out.pct_tenths == 0
+  rule   when req.has_prev && (req.prev_ts_ms < 0i64 || req.cur_ts_ms < 0i64 || req.cur_ts_ms <= req.prev_ts_ms) => out.action == CpuSampleAction.KeepPrevious && out.pct_tenths >= 0 && out.pct_tenths <= 20_000_000
+  rule   when req.has_prev && req.prev_ts_ms >= 0i64 && req.cur_ts_ms > req.prev_ts_ms && (req.prev_ticks < 0i64 || req.cur_ticks < 0i64 || req.cur_ticks < req.prev_ticks) => out.action == CpuSampleAction.ResetRollback && out.pct_tenths == 0
+  rule   when req.has_prev && req.prev_ts_ms >= 0i64 && req.cur_ts_ms > req.prev_ts_ms && req.prev_ticks >= 0i64 && req.cur_ticks >= req.prev_ticks && req.min_window_ms > 0i64 && req.cur_ts_ms - req.prev_ts_ms < req.min_window_ms => out.action == CpuSampleAction.KeepPrevious
+  rule   when req.has_prev && req.prev_ts_ms >= 0i64 && req.cur_ts_ms > req.prev_ts_ms && req.prev_ticks >= 0i64 && req.cur_ticks >= req.prev_ticks && req.min_window_ms <= 0i64 && req.cur_ts_ms - req.prev_ts_ms < 200i64 => out.action == CpuSampleAction.KeepPrevious
+  rule   when req.has_prev && req.prev_ts_ms >= 0i64 && req.cur_ts_ms > req.prev_ts_ms && req.prev_ticks >= 0i64 && req.cur_ticks >= req.prev_ticks && req.min_window_ms > 0i64 && req.cur_ts_ms - req.prev_ts_ms >= req.min_window_ms => out.action == CpuSampleAction.UpdateSample && out.pct_tenths >= 0 && out.pct_tenths <= 20_000_000
+  rule   when req.has_prev && req.prev_ts_ms >= 0i64 && req.cur_ts_ms > req.prev_ts_ms && req.prev_ticks >= 0i64 && req.cur_ticks >= req.prev_ticks && req.min_window_ms <= 0i64 && req.cur_ts_ms - req.prev_ts_ms >= 200i64 => out.action == CpuSampleAction.UpdateSample && out.pct_tenths >= 0 && out.pct_tenths <= 20_000_000
+  rule   when req.has_prev && req.prev_ts_ms >= 0i64 && req.cur_ts_ms > req.prev_ts_ms && req.prev_ticks >= 0i64 && req.cur_ticks == req.prev_ticks && ((req.min_window_ms > 0i64 && req.cur_ts_ms - req.prev_ts_ms >= req.min_window_ms) || (req.min_window_ms <= 0i64 && req.cur_ts_ms - req.prev_ts_ms >= 200i64)) => out.action == CpuSampleAction.UpdateSample && out.pct_tenths == 0
+  rule   when true => out.pct_tenths >= 0 && out.pct_tenths <= 20_000_000
+{
+  if !req.has_prev {
+    return CpuSampleOut { action: CpuSampleAction.InitBaseline, pct_tenths: 0 };
+  }
+  let clamped_prev: i32 = req.prev_pct_tenths;
+  if clamped_prev < 0 {
+    clamped_prev = 0;
+  }
+  if req.prev_ts_ms < 0i64 || req.cur_ts_ms < 0i64 || req.cur_ts_ms <= req.prev_ts_ms {
+    if clamped_prev > 20_000_000 {
+      return CpuSampleOut { action: CpuSampleAction.KeepPrevious, pct_tenths: 20_000_000 };
+    }
+    return CpuSampleOut { action: CpuSampleAction.KeepPrevious, pct_tenths: clamped_prev };
+  }
+  if req.prev_ticks < 0i64 || req.cur_ticks < 0i64 || req.cur_ticks < req.prev_ticks {
+    return CpuSampleOut { action: CpuSampleAction.ResetRollback, pct_tenths: 0 };
+  }
+  let delta_ms: i64 = req.cur_ts_ms - req.prev_ts_ms;
+  let min_win: i64 = req.min_window_ms;
+  if min_win <= 0i64 {
+    min_win = 200i64;
+  }
+  if delta_ms < min_win {
+    if clamped_prev > 20_000_000 {
+      return CpuSampleOut { action: CpuSampleAction.KeepPrevious, pct_tenths: 20_000_000 };
+    }
+    return CpuSampleOut { action: CpuSampleAction.KeepPrevious, pct_tenths: clamped_prev };
+  }
+  let clk: i64 = req.clk_tck;
+  if clk <= 0i64 {
+    clk = 100i64;
+  }
+  let delta_ticks: i64 = req.cur_ticks - req.prev_ticks;
+  let max_ms_for_mul: i64 = 9_223_372_036_854_775_807i64 / clk;
+  let doubled: i64 = i64_mul_div_floor(delta_ticks, 2_000_000i64, delta_ms) / clk;
+  if delta_ms <= max_ms_for_mul {
+    let denom: i64 = clk * delta_ms;
+    doubled = i64_mul_div_floor(delta_ticks, 2_000_000i64, denom);
+  }
+  if doubled >= 40_000_000i64 {
+    return CpuSampleOut { action: CpuSampleAction.UpdateSample, pct_tenths: 20_000_000 };
+  }
+  if doubled < 0i64 {
+    return CpuSampleOut { action: CpuSampleAction.UpdateSample, pct_tenths: 0 };
+  }
+  let tenths: i64 = (doubled + 1i64) / 2i64;
+  return CpuSampleOut { action: CpuSampleAction.UpdateSample, pct_tenths: i32(tenths) };
+}

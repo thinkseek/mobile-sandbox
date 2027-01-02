@@ -7061,18 +7061,6 @@ fn merge_rl_cfg(base: Option<RlCfg>, opts: &Value) -> RlCfg {
     cfg
 }
 
-fn map_rl_outcome(raw: &str) -> String {
-    match raw {
-        "continue" | "running" => "running".to_string(),
-        "terminated_need_human" | "hand_off_human" => "hand_off_human".to_string(),
-        "terminated_crash" | "terminated_fail" => "terminated_fail".to_string(),
-        "truncated_stale" | "truncated_stall" => "truncated_stall".to_string(),
-        "terminated_success" => "terminated_success".to_string(),
-        "truncated_budget" => "truncated_budget".to_string(),
-        other => other.to_string(),
-    }
-}
-
 impl FleetInner {
     fn acquire_inflight(&self, slot: &str) -> Result<InFlightGuard<'_>, ApiError> {
         let mut set = self.rl_in_flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -7348,7 +7336,16 @@ impl FleetInner {
         }
         let rec = self
             .rl_store
-            .record_step(&s, opts, verify_res.as_ref(), json!({ "crash_detected": crash_detected }))
+            .record_step(
+                &s,
+                opts,
+                verify_res.as_ref(),
+                json!({
+                    "crash_detected": crash_detected,
+                    "stale_steps": stale_steps,
+                    "max_stale_steps": ep.cfg.max_stale_steps,
+                }),
+            )
             .map_err(|e| match e.code.as_str() {
                 "episode_not_reset" => ApiError::conflict(
                     "episode_not_started",
@@ -7365,16 +7362,13 @@ impl FleetInner {
             .and_then(Value::as_f64)
             .unwrap_or(0.0)
             > 0.5;
-        let mut done = rec.get("done").and_then(Value::as_bool).unwrap_or(false);
-        let mut truncated = rec.get("truncated").and_then(Value::as_bool).unwrap_or(false);
-        let mut outcome = map_rl_outcome(
-            rec.get("outcome").and_then(Value::as_str).unwrap_or("continue"),
-        );
-        if !done && !agent_done && !need_human && ep.cfg.max_stale_steps > 0 && stale_steps >= ep.cfg.max_stale_steps {
-            done = true;
-            truncated = true;
-            outcome = "truncated_stall".to_string();
-        }
+        let done = rec.get("done").and_then(Value::as_bool).unwrap_or(false);
+        let truncated = rec.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+        let outcome = rec
+            .get("outcome")
+            .and_then(Value::as_str)
+            .unwrap_or("continue")
+            .to_string();
         let terminal_reward = if allow_terminal && outcome == "terminated_success" {
             ep.cfg.terminal_reward
         } else {

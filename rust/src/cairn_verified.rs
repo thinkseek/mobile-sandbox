@@ -7,6 +7,26 @@ fn cairn_i32_div(a: i32, b: i32) -> i32 {
     if b == 0 { 0 } else { a.wrapping_div(b) }
 }
 
+#[inline]
+fn cairn_i64_div(a: i64, b: i64) -> i64 {
+    if b == 0 { 0 } else { a.wrapping_div(b) }
+}
+
+#[inline]
+fn cairn_i64_mul_div_floor(a: i64, b: i64, c: i64) -> i64 {
+    if c == 0 {
+        return 0;
+    }
+    let mut num = i128::from(a) * i128::from(b);
+    let mut den = i128::from(c);
+    if den < 0 {
+        num = -num;
+        den = -den;
+    }
+    let q = num.div_euclid(den).clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+    i64::try_from(q).unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum MobileSandboxVmState {
@@ -476,6 +496,49 @@ impl MobileSandboxLeaseAccessDecision {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum MobileSandboxCpuSampleAction {
+    InitBaseline = 0,
+    KeepPrevious = 1,
+    ResetRollback = 2,
+    UpdateSample = 3,
+}
+
+impl MobileSandboxCpuSampleAction {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
+        match v {
+            0 => ::core::option::Option::Some(Self::InitBaseline),
+            1 => ::core::option::Option::Some(Self::KeepPrevious),
+            2 => ::core::option::Option::Some(Self::ResetRollback),
+            3 => ::core::option::Option::Some(Self::UpdateSample),
+            _ => ::core::option::Option::None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MobileSandboxCpuSampleReq {
+    pub has_prev: bool,
+    pub prev_ticks: i64,
+    pub prev_ts_ms: i64,
+    pub prev_pct_tenths: i32,
+    pub cur_ticks: i64,
+    pub cur_ts_ms: i64,
+    pub clk_tck: i64,
+    pub min_window_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MobileSandboxCpuSampleOut {
+    pub action: MobileSandboxCpuSampleAction,
+    pub pct_tenths: i32,
+}
+
 pub fn mobile_sandbox_vm_transition(req: MobileSandboxVmTransitionReq) -> MobileSandboxVmTransitionOut {
     if req.event == MobileSandboxVmEvent::Fault {
         return MobileSandboxVmTransitionOut { status: MobileSandboxVmTransitionStatus::Allowed, next_state: MobileSandboxVmState::Faulted, should_call_resume: false, should_call_pause: false };
@@ -570,9 +633,9 @@ pub fn mobile_sandbox_decide_verification(v: MobileSandboxVerifyInput) -> Mobile
         score = 100i32;
     }
     if !v.judge_confident || !v.rollouts_agree {
-        return MobileSandboxVerifyOutcome { verdict: MobileSandboxVerifyVerdict::EscalateL2, score: score };
+        return MobileSandboxVerifyOutcome { verdict: MobileSandboxVerifyVerdict::EscalateL2, score };
     }
-    MobileSandboxVerifyOutcome { verdict: MobileSandboxVerifyVerdict::Pass, score: score }
+    MobileSandboxVerifyOutcome { verdict: MobileSandboxVerifyVerdict::Pass, score }
 }
 
 pub fn mobile_sandbox_loop_next(req: MobileSandboxLoopNextReq) -> MobileSandboxLoopNextOut {
@@ -693,4 +756,53 @@ pub fn mobile_sandbox_decide_lease_access(has_existing: bool, has_owner: bool, s
         return MobileSandboxLeaseAccessDecision::AllowAccess;
     }
     MobileSandboxLeaseAccessDecision::DenyClaimed
+}
+
+pub fn mobile_sandbox_sample_cpu_pct_tenths(req: MobileSandboxCpuSampleReq) -> MobileSandboxCpuSampleOut {
+    if !req.has_prev {
+        return MobileSandboxCpuSampleOut { action: MobileSandboxCpuSampleAction::InitBaseline, pct_tenths: 0i32 };
+    }
+    let mut clamped_prev: i32 = req.prev_pct_tenths;
+    if clamped_prev < 0i32 {
+        clamped_prev = 0i32;
+    }
+    if req.prev_ts_ms < 0i64 || req.cur_ts_ms < 0i64 || req.cur_ts_ms <= req.prev_ts_ms {
+        if clamped_prev > 20_000_000_i32 {
+            return MobileSandboxCpuSampleOut { action: MobileSandboxCpuSampleAction::KeepPrevious, pct_tenths: 20_000_000_i32 };
+        }
+        return MobileSandboxCpuSampleOut { action: MobileSandboxCpuSampleAction::KeepPrevious, pct_tenths: clamped_prev };
+    }
+    if req.prev_ticks < 0i64 || req.cur_ticks < 0i64 || req.cur_ticks < req.prev_ticks {
+        return MobileSandboxCpuSampleOut { action: MobileSandboxCpuSampleAction::ResetRollback, pct_tenths: 0i32 };
+    }
+    let delta_ms: i64 = req.cur_ts_ms.wrapping_sub(req.prev_ts_ms);
+    let mut min_win: i64 = req.min_window_ms;
+    if min_win <= 0i64 {
+        min_win = 200i64;
+    }
+    if delta_ms < min_win {
+        if clamped_prev > 20_000_000_i32 {
+            return MobileSandboxCpuSampleOut { action: MobileSandboxCpuSampleAction::KeepPrevious, pct_tenths: 20_000_000_i32 };
+        }
+        return MobileSandboxCpuSampleOut { action: MobileSandboxCpuSampleAction::KeepPrevious, pct_tenths: clamped_prev };
+    }
+    let mut clk: i64 = req.clk_tck;
+    if clk <= 0i64 {
+        clk = 100i64;
+    }
+    let delta_ticks: i64 = req.cur_ticks.wrapping_sub(req.prev_ticks);
+    let max_ms_for_mul: i64 = cairn_i64_div(9_223_372_036_854_775_807_i64, clk);
+    let mut doubled: i64 = cairn_i64_div(cairn_i64_mul_div_floor(delta_ticks, 2_000_000_i64, delta_ms), clk);
+    if delta_ms <= max_ms_for_mul {
+        let denom: i64 = clk.wrapping_mul(delta_ms);
+        doubled = cairn_i64_mul_div_floor(delta_ticks, 2_000_000_i64, denom);
+    }
+    if doubled >= 40_000_000_i64 {
+        return MobileSandboxCpuSampleOut { action: MobileSandboxCpuSampleAction::UpdateSample, pct_tenths: 20_000_000_i32 };
+    }
+    if doubled < 0i64 {
+        return MobileSandboxCpuSampleOut { action: MobileSandboxCpuSampleAction::UpdateSample, pct_tenths: 0i32 };
+    }
+    let tenths: i64 = cairn_i64_div(doubled.wrapping_add(1i64), 2i64);
+    MobileSandboxCpuSampleOut { action: MobileSandboxCpuSampleAction::UpdateSample, pct_tenths: { let _b = (tenths).to_le_bytes(); i32::from_le_bytes([_b[0], _b[1], _b[2], _b[3]]) } }
 }

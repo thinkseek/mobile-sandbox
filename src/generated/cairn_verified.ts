@@ -6,6 +6,27 @@ function cairnI32Div(a: number, b: number): number {
     return b === 0 ? 0 : (globalThis.Math.trunc(a / b) | 0);
 }
 
+function cairnI64Div(a: bigint, b: bigint): bigint {
+    if (b === 0n) return 0n;
+    if (a === -9223372036854775808n && b === -1n) return -9223372036854775808n;
+    return globalThis.BigInt.asIntN(64, a / b);
+}
+
+function cairnI64MulDivFloor(a: bigint, b: bigint, c: bigint): bigint {
+    if (c === 0n) return 0n;
+    let num = a * b;
+    let den = c;
+    if (den < 0n) {
+        num = -num;
+        den = -den;
+    }
+    let q = num / den;
+    if (num < 0n && num % den !== 0n) q -= 1n;
+    if (q < -9223372036854775808n) return -9223372036854775808n;
+    if (q > 9223372036854775807n) return 9223372036854775807n;
+    return q;
+}
+
 export const MobileSandboxVmState = {
     Paused: 0,
     Running: 1,
@@ -228,6 +249,31 @@ export const MobileSandboxLeaseAccessDecision = {
 } as const;
 export type MobileSandboxLeaseAccessDecision = (typeof MobileSandboxLeaseAccessDecision)[keyof typeof MobileSandboxLeaseAccessDecision];
 
+
+export const MobileSandboxCpuSampleAction = {
+    InitBaseline: 0,
+    KeepPrevious: 1,
+    ResetRollback: 2,
+    UpdateSample: 3,
+} as const;
+export type MobileSandboxCpuSampleAction = (typeof MobileSandboxCpuSampleAction)[keyof typeof MobileSandboxCpuSampleAction];
+
+
+export interface MobileSandboxCpuSampleReq {
+    readonly has_prev: boolean;
+    readonly prev_ticks: bigint;
+    readonly prev_ts_ms: bigint;
+    readonly prev_pct_tenths: number;
+    readonly cur_ticks: bigint;
+    readonly cur_ts_ms: bigint;
+    readonly clk_tck: bigint;
+    readonly min_window_ms: bigint;
+}
+
+export interface MobileSandboxCpuSampleOut {
+    readonly action: MobileSandboxCpuSampleAction;
+    readonly pct_tenths: number;
+}
 
 export function mobile_sandbox_vm_transition(req: MobileSandboxVmTransitionReq): MobileSandboxVmTransitionOut {
     req = { state: req.state, event: req.event, active_streams: req.active_streams | 0 };
@@ -472,5 +518,55 @@ export function mobile_sandbox_decide_lease_access(has_existing: boolean, has_ow
         return MobileSandboxLeaseAccessDecision.AllowAccess;
     }
     return MobileSandboxLeaseAccessDecision.DenyClaimed;
+}
+
+export function mobile_sandbox_sample_cpu_pct_tenths(req: MobileSandboxCpuSampleReq): MobileSandboxCpuSampleOut {
+    req = { has_prev: Boolean(req.has_prev), prev_ticks: globalThis.BigInt.asIntN(64, req.prev_ticks), prev_ts_ms: globalThis.BigInt.asIntN(64, req.prev_ts_ms), prev_pct_tenths: req.prev_pct_tenths | 0, cur_ticks: globalThis.BigInt.asIntN(64, req.cur_ticks), cur_ts_ms: globalThis.BigInt.asIntN(64, req.cur_ts_ms), clk_tck: globalThis.BigInt.asIntN(64, req.clk_tck), min_window_ms: globalThis.BigInt.asIntN(64, req.min_window_ms) };
+    if (!req.has_prev) {
+        return { action: MobileSandboxCpuSampleAction.InitBaseline, pct_tenths: 0 };
+    }
+    let clamped_prev: number = req.prev_pct_tenths;
+    if (clamped_prev < 0) {
+        clamped_prev = 0;
+    }
+    if (req.prev_ts_ms < 0n || req.cur_ts_ms < 0n || req.cur_ts_ms <= req.prev_ts_ms) {
+        if (clamped_prev > 20000000) {
+            return { action: MobileSandboxCpuSampleAction.KeepPrevious, pct_tenths: 20000000 };
+        }
+        return { action: MobileSandboxCpuSampleAction.KeepPrevious, pct_tenths: clamped_prev };
+    }
+    if (req.prev_ticks < 0n || req.cur_ticks < 0n || req.cur_ticks < req.prev_ticks) {
+        return { action: MobileSandboxCpuSampleAction.ResetRollback, pct_tenths: 0 };
+    }
+    let delta_ms: bigint = globalThis.BigInt.asIntN(64, (req.cur_ts_ms) - (req.prev_ts_ms));
+    let min_win: bigint = req.min_window_ms;
+    if (min_win <= 0n) {
+        min_win = 200n;
+    }
+    if (delta_ms < min_win) {
+        if (clamped_prev > 20000000) {
+            return { action: MobileSandboxCpuSampleAction.KeepPrevious, pct_tenths: 20000000 };
+        }
+        return { action: MobileSandboxCpuSampleAction.KeepPrevious, pct_tenths: clamped_prev };
+    }
+    let clk: bigint = req.clk_tck;
+    if (clk <= 0n) {
+        clk = 100n;
+    }
+    let delta_ticks: bigint = globalThis.BigInt.asIntN(64, (req.cur_ticks) - (req.prev_ticks));
+    let max_ms_for_mul: bigint = cairnI64Div(9223372036854775807n, clk);
+    let doubled: bigint = cairnI64Div(cairnI64MulDivFloor(delta_ticks, 2000000n, delta_ms), clk);
+    if (delta_ms <= max_ms_for_mul) {
+        let denom: bigint = globalThis.BigInt.asIntN(64, (clk) * (delta_ms));
+        doubled = cairnI64MulDivFloor(delta_ticks, 2000000n, denom);
+    }
+    if (doubled >= 40000000n) {
+        return { action: MobileSandboxCpuSampleAction.UpdateSample, pct_tenths: 20000000 };
+    }
+    if (doubled < 0n) {
+        return { action: MobileSandboxCpuSampleAction.UpdateSample, pct_tenths: 0 };
+    }
+    let tenths: bigint = cairnI64Div(globalThis.BigInt.asIntN(64, (doubled) + (1n)), 2n);
+    return { action: MobileSandboxCpuSampleAction.UpdateSample, pct_tenths: globalThis.Number(globalThis.BigInt.asIntN(32, tenths)) };
 }
 

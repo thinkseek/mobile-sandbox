@@ -580,9 +580,18 @@ impl RlEnvStore {
             .and_then(|v| v.get("verdict"))
             .and_then(Value::as_str)
             == Some("pass");
-        let crash_detected = !agent_done
-            && (obs_summary.get("delta_crashes").and_then(Value::as_i64).unwrap_or(0) > 0
-                || obs_summary.get("crash_detected").and_then(Value::as_bool).unwrap_or(false));
+        let crash_detected = obs_summary.get("delta_crashes").and_then(Value::as_i64).unwrap_or(0) > 0
+            || obs_summary.get("crash_detected").and_then(Value::as_bool).unwrap_or(false);
+        let stale_steps = obs_summary
+            .get("stale_steps")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .clamp(0, i32::MAX as i64) as i32;
+        let max_stale_steps = obs_summary
+            .get("max_stale_steps")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .clamp(0, i32::MAX as i64) as i32;
 
         ep.step_count += 1;
         let k = mobile_sandbox_rl_episode_step(MobileSandboxRlStepReq {
@@ -590,8 +599,8 @@ impl RlEnvStore {
             max_steps: ep.max_steps,
             crash_detected,
             anr_detected: false,
-            stale_steps: 0,
-            max_stale_steps: 0,
+            stale_steps,
+            max_stale_steps,
             agent_done,
             need_human,
             l0_terminal_ok,
@@ -941,5 +950,64 @@ mod tests {
         let stats = store.get_stats();
         assert_eq!(stats["resets"], 2);
         assert_eq!(stats["succeeded"], 1);
+    }
+
+    #[test]
+    fn rl_env_stale_truncation_need_human_and_crash_wired_through_cairn() {
+        let store = RlEnvStore::new();
+        store.reset_episode("linux-11", "linux", 10, "hybrid", None);
+
+        // Stale step below threshold continues
+        let s1 = store
+            .record_step(
+                "linux-11",
+                json!({ "action": "wait" }),
+                None,
+                json!({ "stale_steps": 2, "max_stale_steps": 3 }),
+            )
+            .unwrap();
+        assert_eq!(s1["done"], false);
+        assert_eq!(s1["truncated"], false);
+        assert_eq!(s1["outcome"], "continue");
+
+        // Reaching max_stale_steps truncates via Cairn kernel (not a desynced fleet override)
+        let s2 = store
+            .record_step(
+                "linux-11",
+                json!({ "action": "wait" }),
+                None,
+                json!({ "stale_steps": 3, "max_stale_steps": 3 }),
+            )
+            .unwrap();
+        assert_eq!(s2["done"], true);
+        assert_eq!(s2["truncated"], true);
+        assert_eq!(s2["outcome"], "truncated_stale");
+        assert_eq!(s2["reward"], 0.0);
+        // Subsequent step is rejected as episode_done because rl_store itself transitioned to done
+        assert_eq!(store.check_step_allowed("linux-11").unwrap_err().code, "episode_done");
+
+        // need_human terminates cleanly without reward
+        store.reset_episode("linux-11", "linux", 10, "hybrid", None);
+        let h = store
+            .record_step("linux-11", json!({ "action": "need_human" }), None, json!({}))
+            .unwrap();
+        assert_eq!(h["done"], true);
+        assert_eq!(h["truncated"], false);
+        assert_eq!(h["outcome"], "terminated_need_human");
+        assert_eq!(h["reward"], 0.0);
+
+        // Crash on terminal done blocks reward and reports terminated_crash
+        store.reset_episode("linux-11", "linux", 10, "hybrid", None);
+        let c = store
+            .record_step(
+                "linux-11",
+                json!({ "action": "done" }),
+                Some(&json!({ "ok": true, "verdict": "pass" })),
+                json!({ "crash_detected": true }),
+            )
+            .unwrap();
+        assert_eq!(c["done"], true);
+        assert_eq!(c["outcome"], "terminated_crash");
+        assert_eq!(c["reward"], 0.0);
     }
 }

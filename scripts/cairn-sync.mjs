@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// Syncs and cryptographically verifies the Cairn formal kernel (`spec/sandbox_kernel.ca` ->
-// `src/generated/cairn_verified.ts` + `src/generated/cairn.proof.json`).
+// Syncs and cryptographically verifies the Cairn formal kernel via cairn.manifest.json
+// (`spec/sandbox_kernel.ca` -> `src/generated/cairn_verified.ts`, `rust/src/cairn_verified.rs`,
+// `src/generated/cairn.proof.json`).
 //
 // Usage:
-//   node scripts/cairn-sync.mjs --check   # Zero-dep SHA-256 verification (works without cairnc!)
-//   node scripts/cairn-sync.mjs --build   # Re-proves via Z3 + LLVM using cairnc & updates src/generated/
+//   node scripts/cairn-sync.mjs --check   # Zero-dep manifest SHA-256 verification (+ cairnc proof verify & lint)
+//   node scripts/cairn-sync.mjs --build   # Re-proves via Z3 + LLVM using cairnc & updates generated artifacts
 
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -14,12 +15,20 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const manifestPath = path.join(root, "cairn.manifest.json");
 const specPath = path.join(root, "spec", "sandbox_kernel.ca");
 const genDir = path.join(root, "src", "generated");
 const tsPath = path.join(genDir, "cairn_verified.ts");
 const rsPath = path.join(root, "rust", "src", "cairn_verified.rs");
 const proofPath = path.join(genDir, "cairn.proof.json");
 const tmpParent = fs.existsSync("/data01/tmp") ? "/data01/tmp" : os.tmpdir();
+
+const TARGET_HASH_KEYS = Object.freeze({
+  ts: "ts_sha256",
+  rust: "rust_sha256",
+  py: "py_sha256",
+  go: "go_sha256",
+});
 
 const sha256File = (p) => crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
 
@@ -35,45 +44,117 @@ function resolveCairnc() {
   return null;
 }
 
-function verifyProofHashOnly() {
-  if (!fs.existsSync(specPath) || !fs.existsSync(tsPath) || !fs.existsSync(rsPath) || !fs.existsSync(proofPath)) {
-    throw new Error("missing Cairn spec, generated TS/Rust, or proof file");
+function loadManifest() {
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`missing manifest: ${manifestPath}`);
   }
-  const proof = JSON.parse(fs.readFileSync(proofPath, "utf8"));
-  const specHash = sha256File(specPath);
-  const tsHash = sha256File(tsPath);
-  const rsHash = sha256File(rsPath);
-  const srcEntry = (proof.sources || []).find((s) => s.path === "sandbox_kernel.ca");
-  if (!srcEntry || srcEntry.sha256 !== specHash) {
-    throw new Error(`spec hash drift: proof=${srcEntry?.sha256 || "missing"} actual=${specHash}`);
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  if (manifest.schema !== "cairn.manifest.v1") {
+    throw new Error(`unsupported manifest schema: ${manifest.schema}`);
   }
-  if (proof.ts_sha256 !== tsHash) {
-    throw new Error(`generated TS hash drift: proof=${proof.ts_sha256} actual=${tsHash}`);
+  if (!Array.isArray(manifest.entries) || manifest.entries.length === 0) {
+    throw new Error("manifest missing non-empty `entries` array");
   }
-  if (!proof.rust_sha256 || proof.rust_sha256 !== rsHash) {
-    throw new Error(`generated Rust hash drift: proof=${proof.rust_sha256 || "missing"} actual=${rsHash}`);
+  return manifest;
+}
+
+function verifyManifestSha256(manifest) {
+  const entries = [];
+  const specFiles = [];
+  for (const entry of manifest.entries) {
+    const name = entry.name || "<unnamed>";
+    if (!entry.proof) throw new Error(`manifest entry ${name} missing proof`);
+    const entryProofPath = path.join(root, entry.proof);
+    const sourceRoot = path.join(root, entry.source_root || ".");
+    if (!fs.existsSync(entryProofPath)) {
+      throw new Error(`missing proof file: ${entryProofPath}`);
+    }
+    const proof = JSON.parse(fs.readFileSync(entryProofPath, "utf8"));
+    if (!Array.isArray(proof.sources) || proof.sources.length === 0) {
+      throw new Error(`proof ${entry.proof} missing sources`);
+    }
+    const sources = {};
+    for (const src of proof.sources) {
+      const srcFile = path.join(sourceRoot, src.path);
+      if (!fs.existsSync(srcFile)) {
+        throw new Error(`missing spec source: ${srcFile}`);
+      }
+      const actualSha = sha256File(srcFile);
+      if (actualSha !== src.sha256) {
+        throw new Error(`spec hash drift for ${src.path}: proof=${src.sha256} actual=${actualSha}`);
+      }
+      sources[src.path] = actualSha.slice(0, 12);
+      if (!specFiles.includes(srcFile)) specFiles.push(srcFile);
+    }
+
+    const declaredTargets = Object.keys(TARGET_HASH_KEYS).filter((k) => Boolean(entry[k]));
+    if (declaredTargets.length === 0) {
+      throw new Error(`manifest entry ${name} declares no targets`);
+    }
+    const emittedTargets = Array.isArray(proof.emitted_targets) ? [...proof.emitted_targets].sort() : [];
+    const sortedDeclared = [...declaredTargets].sort();
+    if (JSON.stringify(sortedDeclared) !== JSON.stringify(emittedTargets)) {
+      throw new Error(`strict target mismatch for ${name}: manifest=${JSON.stringify(sortedDeclared)} proof=${JSON.stringify(emittedTargets)}`);
+    }
+
+    const targetHashes = {};
+    for (const targetKey of declaredTargets) {
+      const targetFile = path.join(root, entry[targetKey]);
+      if (!fs.existsSync(targetFile)) {
+        throw new Error(`missing target artifact: ${targetFile}`);
+      }
+      const actualSha = sha256File(targetFile);
+      const hashField = TARGET_HASH_KEYS[targetKey];
+      const expectedSha = proof[hashField];
+      if (!expectedSha || actualSha !== expectedSha) {
+        throw new Error(`${targetKey} hash drift: proof=${expectedSha || "missing"} actual=${actualSha}`);
+      }
+      targetHashes[`${targetKey}_sha256`] = actualSha.slice(0, 12);
+    }
+
+    entries.push({
+      name,
+      schema: proof.schema,
+      compiler: proof.compiler,
+      verified_cases: proof.verified_cases,
+      sources,
+      ...targetHashes,
+    });
   }
+  return { entries, specFiles };
+}
+
+function verifyManifestCheck() {
+  const manifest = loadManifest();
+  const { entries, specFiles } = verifyManifestSha256(manifest);
+  let proofVerifyStatus = "skipped";
   let lintStatus = "skipped";
   const cairncBin = resolveCairnc();
   if (cairncBin) {
-    execFileSync(cairncBin, ["lint", specPath, "--json"], { encoding: "utf8" });
+    execFileSync(
+      cairncBin,
+      ["proof", "verify", "--manifest", manifestPath, "--strict-targets", "--json"],
+      { encoding: "utf8" },
+    );
+    proofVerifyStatus = "ok";
+    for (const sf of specFiles) {
+      execFileSync(cairncBin, ["lint", sf, "--json"], { encoding: "utf8" });
+    }
     lintStatus = "ok";
   }
   console.log(JSON.stringify({
     ok: true,
-    mode: "sha256-verify",
-    schema: proof.schema,
-    compiler: proof.compiler,
-    verified_cases: proof.verified_cases,
-    spec_sha256: specHash.slice(0, 12),
-    ts_sha256: tsHash.slice(0, 12),
-    rust_sha256: rsHash.slice(0, 12),
+    mode: "manifest-verify",
+    manifest: path.basename(manifestPath),
+    entries,
+    cairnc_proof_verify: proofVerifyStatus,
     cairnc_lint: lintStatus,
   }, null, 2));
 }
 
 function buildWithCairnc() {
   const cairncBin = resolveCairnc() || "cairnc";
+  loadManifest();
   const cairncEnv = { ...process.env, CAIRN_REQUIRE_SMT: process.env.CAIRN_REQUIRE_SMT || "1" };
   const tmpDir = fs.mkdtempSync(path.join(tmpParent, "ms-cairn-"));
   try {
@@ -82,22 +163,22 @@ function buildWithCairnc() {
       ["build", specPath, "--out", tmpDir, "--emit-ts", "--emit-rust", "--verify-emitted", "--json"],
       { encoding: "utf8", env: cairncEnv },
     );
-    const verifyOut = execFileSync(
-      cairncBin,
-      ["proof", "verify", path.join(tmpDir, "cairn.proof.json"), "--out", tmpDir, "--source-root", path.join(root, "spec"), "--json"],
-      { encoding: "utf8", env: cairncEnv },
-    );
     fs.mkdirSync(genDir, { recursive: true });
     fs.copyFileSync(path.join(tmpDir, "cairn_verified.ts"), tsPath);
     fs.copyFileSync(path.join(tmpDir, "cairn_verified.rs"), rsPath);
     fs.copyFileSync(path.join(tmpDir, "cairn.proof.json"), proofPath);
+    const verifyOut = execFileSync(
+      cairncBin,
+      ["proof", "verify", "--manifest", manifestPath, "--strict-targets", "--json"],
+      { encoding: "utf8", env: cairncEnv },
+    );
     const buildJson = JSON.parse(buildOut);
     const verifyJson = JSON.parse(verifyOut);
     console.log(JSON.stringify({
       ok: Boolean(buildJson.ok && verifyJson.ok),
       mode: "cairnc-build",
       verified_cases: verifyJson.verified_cases,
-      ir_sha256: String(verifyJson.ir_sha256 || "").slice(0, 12),
+      ir_sha256: String(buildJson.ir_sha256 || "").slice(0, 12),
       ts_sha256: String(buildJson.ts_sha256 || "").slice(0, 12),
       rust_sha256: String(buildJson.rust_sha256 || "").slice(0, 12),
     }, null, 2));
@@ -109,7 +190,7 @@ function buildWithCairnc() {
 const mode = process.argv.includes("--build") ? "build" : "check";
 try {
   if (mode === "build") buildWithCairnc();
-  else verifyProofHashOnly();
+  else verifyManifestCheck();
 } catch (err) {
   console.error(`cairn-sync error: ${err?.message || err}`);
   process.exit(1);

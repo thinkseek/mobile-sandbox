@@ -9895,3 +9895,94 @@ test("Windows & Linux desktop agents route /apps and /network over HTTP with leg
     await fleet.close?.();
   }
 });
+
+test("Cairn unified 200ms CPU sampling and vm_rl_env RL_OUTCOME_NAMES enum wiring", async () => {
+  const { MultiOsRlEnvManager, RL_OUTCOME_NAMES } = await import("../src/vm_rl_env.mjs");
+  const { sampleInstantCpuPct } = await import("../src/vm_fleet.mjs");
+  const {
+    MobileSandboxCpuSampleAction,
+    MobileSandboxRlStepOutcome,
+    mobile_sandbox_sample_cpu_pct_tenths,
+  } = await import("../src/generated/cairn_verified.ts");
+
+  // 1. RL_OUTCOME_NAMES covers every generated Cairn enum variant with zero undefined keys
+  assert.equal("undefined" in RL_OUTCOME_NAMES, false);
+  assert.equal(RL_OUTCOME_NAMES[MobileSandboxRlStepOutcome.Continue], "continue");
+  assert.equal(RL_OUTCOME_NAMES[MobileSandboxRlStepOutcome.TerminatedSuccess], "terminated_success");
+  assert.equal(RL_OUTCOME_NAMES[MobileSandboxRlStepOutcome.TerminatedFail], "terminated_fail");
+  assert.equal(RL_OUTCOME_NAMES[MobileSandboxRlStepOutcome.TerminatedCrash], "terminated_crash");
+  assert.equal(RL_OUTCOME_NAMES[MobileSandboxRlStepOutcome.TerminatedNeedHuman], "terminated_need_human");
+  assert.equal(RL_OUTCOME_NAMES[MobileSandboxRlStepOutcome.TruncatedBudget], "truncated_budget");
+  assert.equal(RL_OUTCOME_NAMES[MobileSandboxRlStepOutcome.TruncatedStale], "truncated_stale");
+
+  // Exercise MultiOsRlEnvManager live outcomes: continue, truncated_stale, terminated_need_human, terminated_crash
+  let frameHash = "frame-fixed";
+  let deltaCrashes = 0;
+  const fakeFleet = {
+    resolveSlotTarget: (slot) => ({ slot, platform: "linux" }),
+    captureSlotFrame: async () => ({
+      format: "png",
+      width: 1,
+      height: 1,
+      frame_hash: frameHash,
+      buffer: TINY_PNG,
+    }),
+    execSlotAction: async (_slot, payload) => {
+      if (payload.action === "verify") {
+        return { ok: true, verdict: "pass", l0_ok: true, delta_crashes: deltaCrashes };
+      }
+      return { ok: true, elements: [] };
+    },
+  };
+  const env = new MultiOsRlEnvManager({ fleetMgr: fakeFleet });
+
+  await env.reset("linux-11", { max_steps: 10, max_stale_steps: 2, obs_mode: "vision" });
+  const s1 = await env.step("linux-11", { action: "wait" });
+  assert.equal(s1.done, false);
+  assert.equal(s1.outcome, "continue");
+  const s2 = await env.step("linux-11", { action: "wait" });
+  assert.equal(s2.done, true);
+  assert.equal(s2.truncated, true);
+  assert.equal(s2.outcome, "truncated_stale");
+
+  await env.reset("linux-11", { max_steps: 10, max_stale_steps: 5, obs_mode: "vision" });
+  const human = await env.step("linux-11", { action: "need_human" });
+  assert.equal(human.done, true);
+  assert.equal(human.truncated, false);
+  assert.equal(human.outcome, "terminated_need_human");
+
+  await env.reset("linux-11", { max_steps: 10, max_stale_steps: 5, obs_mode: "vision" });
+  deltaCrashes = 1;
+  const crashed = await env.step("linux-11", { action: "done", verify: { expected_foreground: "X" } });
+  assert.equal(crashed.done, true);
+  assert.equal(crashed.outcome, "terminated_crash");
+  assert.equal(crashed.info.reward_breakdown.terminal_reward, 0);
+
+  // 2. Unified 200ms CPU sampling via Cairn kernel (eliminates prior 40ms vs 200ms Node/Rust drift)
+  const samples = new Map();
+  let ticks = { 10: 100 };
+  const readTicks = (pid) => ticks[pid] ?? null;
+  const pids = new Set([10]);
+  assert.equal(sampleInstantCpuPct("s1", pids, samples, 1000, { readTicks, clockTicksPerSec: 100 }), null);
+  ticks = { 10: 115 };
+  assert.equal(sampleInstantCpuPct("s1", pids, samples, 1300, { readTicks, clockTicksPerSec: 100 }), 50.0);
+  // 150ms burst (<200ms unified window, would have spiked under legacy 40ms threshold!) keeps 50.0 & 1300ms baseline
+  ticks = { 10: 120 };
+  assert.equal(sampleInstantCpuPct("s1", pids, samples, 1450, { readTicks, clockTicksPerSec: 100 }), 50.0);
+  // 300ms from preserved 1300ms baseline with +5 ticks -> 16.666...% rounds to 16.7% (exact Rust parity)
+  assert.equal(sampleInstantCpuPct("s1", pids, samples, 1600, { readTicks, clockTicksPerSec: 100 }), 16.7);
+
+  // Direct Cairn kernel clamp and overflow-free bounds
+  const clamped = mobile_sandbox_sample_cpu_pct_tenths({
+    has_prev: true,
+    prev_ticks: 0n,
+    prev_ts_ms: 0n,
+    prev_pct_tenths: 0,
+    cur_ticks: 100_000_000_000n,
+    cur_ts_ms: 200n,
+    clk_tck: 100n,
+    min_window_ms: 200n,
+  });
+  assert.equal(clamped.action, MobileSandboxCpuSampleAction.UpdateSample);
+  assert.equal(clamped.pct_tenths, 20_000_000);
+});
