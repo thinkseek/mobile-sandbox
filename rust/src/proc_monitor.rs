@@ -2,7 +2,8 @@
 
 use crate::cairn_verified::{
     mobile_sandbox_decide_lease_access, mobile_sandbox_decide_lease_claim,
-    mobile_sandbox_decide_lease_release, MobileSandboxLeaseAccessDecision,
+    mobile_sandbox_decide_lease_release, mobile_sandbox_sample_cpu_pct_tenths,
+    MobileSandboxCpuSampleAction, MobileSandboxCpuSampleReq, MobileSandboxLeaseAccessDecision,
     MobileSandboxLeaseClaimStatus, MobileSandboxLeaseReleaseDecision,
 };
 use crate::types::{now_iso, now_ms, ApiError, FleetConfig, FleetStatusReport, Lease};
@@ -141,7 +142,7 @@ pub fn collect_tree_pids(snap: &ProcSnapshot, root_pid: u32) -> HashSet<u32> {
 
 #[derive(Debug, Default)]
 pub struct ProcCpuTracker {
-    samples: Mutex<HashMap<String, (u64, u64, f64)>>,
+    samples: Mutex<HashMap<String, (u64, u64, i32)>>,
 }
 
 impl ProcCpuTracker {
@@ -187,36 +188,31 @@ impl ProcCpuTracker {
             ((total_rss_pages as f64 * page_size as f64) / (1024.0 * 1024.0)).round() as u64;
 
         let mut map = self.samples.lock().unwrap_or_else(|e| e.into_inner());
-        let pct = match map.get(key).copied() {
-            None => {
-                map.insert(key.to_string(), (total_ticks, now_ms, 0.0));
-                0.0
-            }
-            Some((prev_ticks, prev_ts, last_pct)) => {
-                if now_ms <= prev_ts {
-                    last_pct
-                } else if total_ticks < prev_ticks {
-                    map.insert(key.to_string(), (total_ticks, now_ms, 0.0));
-                    0.0
-                } else {
-                    let delta_ms = now_ms - prev_ts;
-                    if delta_ms < MIN_CPU_SAMPLE_WINDOW_MS {
-                        last_pct
-                    } else {
-                        let delta_ticks = total_ticks - prev_ticks;
-                        let clk = if snap.clk_tck > 0 {
-                            snap.clk_tck
-                        } else {
-                            DEFAULT_CLK_TCK
-                        } as f64;
-                        let pct = ((delta_ticks as f64 / clk) / (delta_ms as f64 / 1000.0)) * 100.0;
-                        let rounded = (pct.max(0.0) * 10.0).round() / 10.0;
-                        map.insert(key.to_string(), (total_ticks, now_ms, rounded));
-                        rounded
-                    }
-                }
-            }
+        let prev = map.get(key).copied();
+        let clk_tck = if snap.clk_tck > 0 {
+            snap.clk_tck
+        } else {
+            DEFAULT_CLK_TCK
         };
+        let res = mobile_sandbox_sample_cpu_pct_tenths(MobileSandboxCpuSampleReq {
+            has_prev: prev.is_some(),
+            prev_ticks: prev.map_or(0, |(t, _, _)| t.min(i64::MAX as u64) as i64),
+            prev_ts_ms: prev.map_or(0, |(_, ts, _)| ts.min(i64::MAX as u64) as i64),
+            prev_pct_tenths: prev.map_or(0, |(_, _, p)| p),
+            cur_ticks: total_ticks.min(i64::MAX as u64) as i64,
+            cur_ts_ms: now_ms.min(i64::MAX as u64) as i64,
+            clk_tck: clk_tck.min(i64::MAX as u64) as i64,
+            min_window_ms: MIN_CPU_SAMPLE_WINDOW_MS as i64,
+        });
+        match res.action {
+            MobileSandboxCpuSampleAction::InitBaseline
+            | MobileSandboxCpuSampleAction::ResetRollback
+            | MobileSandboxCpuSampleAction::UpdateSample => {
+                map.insert(key.to_string(), (total_ticks, now_ms, res.pct_tenths));
+            }
+            MobileSandboxCpuSampleAction::KeepPrevious => {}
+        }
+        let pct = f64::from(res.pct_tenths) / 10.0;
         (pct, ram_mib)
     }
 }

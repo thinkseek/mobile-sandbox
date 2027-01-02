@@ -1,0 +1,12 @@
+{
+  "schema": "cairn.manifest.v1",
+  "entries": [
+    {
+      "name": "sandbox_kernel",
+      "proof": "src/generated/cairn.proof.json",
+      "source_root": "spec",
+      "ts": "src/generated/cairn_verified.ts",
+      "rust": "rust/src/cairn_verified.rs"
+    }
+  ]
+}

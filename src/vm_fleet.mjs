@@ -18,6 +18,7 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { EmulatorGrpcClient, findAdbBin } from "./grpc_client.mjs";
 import {
+  MobileSandboxCpuSampleAction,
   MobileSandboxLeaseAccessDecision,
   MobileSandboxLeaseClaimStatus,
   MobileSandboxLeaseReleaseDecision,
@@ -28,6 +29,7 @@ import {
   mobile_sandbox_decide_lease_claim,
   mobile_sandbox_decide_lease_release,
   mobile_sandbox_decide_status_cache,
+  mobile_sandbox_sample_cpu_pct_tenths,
 } from "./generated/cairn_verified.ts";
 import { PersistentAdbShell } from "./adb_shell.mjs";
 import { UiHierarchyDaemon, fastHierarchyEnabled, resolveHierarchyDumper } from "./fast_hierarchy.mjs";
@@ -271,7 +273,9 @@ export function readProcJiffies(pid) {
   }
 }
 
-export function sampleInstantCpuPct(key, pids, prevSamples, nowMs = Date.now(), { readTicks = readProcJiffies, clockTicksPerSec = 100 } = {}) {
+const MIN_CPU_SAMPLE_WINDOW_MS = 200;
+
+export function sampleInstantCpuPct(key, pids, prevSamples, nowMs = Date.now(), { readTicks = readProcJiffies, clockTicksPerSec = 100, minWindowMs = MIN_CPU_SAMPLE_WINDOW_MS } = {}) {
   if (!pids || pids.size === 0 || !prevSamples) return null;
   let totalTicks = 0;
   let foundAny = false;
@@ -284,21 +288,30 @@ export function sampleInstantCpuPct(key, pids, prevSamples, nowMs = Date.now(), 
   }
   if (!foundAny) return null;
   const prev = prevSamples.get(key);
-  if (!prev) {
-    prevSamples.set(key, { ticks: totalTicks, tsMs: nowMs, lastPct: null });
+  const curTicks = Math.trunc(totalTicks);
+  const curTsMs = Math.trunc(nowMs);
+  const res = mobile_sandbox_sample_cpu_pct_tenths({
+    has_prev: Boolean(prev),
+    prev_ticks: BigInt(prev ? Math.trunc(prev.ticks) : 0),
+    prev_ts_ms: BigInt(prev ? Math.trunc(prev.tsMs) : 0),
+    prev_pct_tenths: prev && prev.lastPct !== null ? Math.round(prev.lastPct * 10) : 0,
+    cur_ticks: BigInt(curTicks),
+    cur_ts_ms: BigInt(curTsMs),
+    clk_tck: BigInt(Math.trunc(clockTicksPerSec || 100)),
+    min_window_ms: BigInt(Math.trunc(minWindowMs || MIN_CPU_SAMPLE_WINDOW_MS)),
+  });
+  if (
+    res.action === MobileSandboxCpuSampleAction.InitBaseline ||
+    res.action === MobileSandboxCpuSampleAction.ResetRollback
+  ) {
+    prevSamples.set(key, { ticks: curTicks, tsMs: curTsMs, lastPct: null });
     return null;
   }
-  const deltaMs = nowMs - prev.tsMs;
-  if (deltaMs <= 0) return prev.lastPct ?? null;
-  const deltaTicks = totalTicks - prev.ticks;
-  if (deltaTicks < 0) {
-    prevSamples.set(key, { ticks: totalTicks, tsMs: nowMs, lastPct: null });
-    return null;
+  if (res.action === MobileSandboxCpuSampleAction.KeepPrevious) {
+    return prev?.lastPct ?? null;
   }
-  if (deltaMs < 40) return prev.lastPct ?? null;
-  const pct = ((deltaTicks / clockTicksPerSec) / (deltaMs / 1000)) * 100;
-  const rounded = Math.round(Math.max(0, pct) * 10) / 10;
-  prevSamples.set(key, { ticks: totalTicks, tsMs: nowMs, lastPct: rounded });
+  const rounded = res.pct_tenths / 10;
+  prevSamples.set(key, { ticks: curTicks, tsMs: curTsMs, lastPct: rounded });
   return rounded;
 }
 

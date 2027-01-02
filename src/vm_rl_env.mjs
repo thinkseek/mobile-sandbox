@@ -7,13 +7,14 @@ import {
   mobile_sandbox_rl_episode_step,
 } from "./generated/cairn_verified.ts";
 
-const RL_OUTCOME_NAMES = Object.freeze({
-  [MobileSandboxRlStepOutcome.Running]: "running",
+export const RL_OUTCOME_NAMES = Object.freeze({
+  [MobileSandboxRlStepOutcome.Continue]: "continue",
   [MobileSandboxRlStepOutcome.TerminatedSuccess]: "terminated_success",
   [MobileSandboxRlStepOutcome.TerminatedFail]: "terminated_fail",
+  [MobileSandboxRlStepOutcome.TerminatedCrash]: "terminated_crash",
+  [MobileSandboxRlStepOutcome.TerminatedNeedHuman]: "terminated_need_human",
   [MobileSandboxRlStepOutcome.TruncatedBudget]: "truncated_budget",
-  [MobileSandboxRlStepOutcome.TruncatedStall]: "truncated_stall",
-  [MobileSandboxRlStepOutcome.HandOffHuman]: "hand_off_human",
+  [MobileSandboxRlStepOutcome.TruncatedStale]: "truncated_stale",
 });
 
 export class MultiOsRlEnvManager {
@@ -195,7 +196,7 @@ export class MultiOsRlEnvManager {
       const stepPenalty = ep.cfg.step_penalty;
       const reward = Math.round((terminalReward + stepPenalty) * 10_000) / 10_000;
       ep.done = Boolean(k.done);
-      const outcome = RL_OUTCOME_NAMES[k.outcome] || "running";
+      const outcome = RL_OUTCOME_NAMES[k.outcome] || "continue";
       this.stats.steps += 1;
       if (ep.done) {
         this.stats.completed += 1;
