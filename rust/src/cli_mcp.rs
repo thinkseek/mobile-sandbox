@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::http_client::HttpPool;
 use crate::proc_monitor::format_fleet_table;
 use crate::types::{self, FleetStatusReport};
@@ -29,14 +27,14 @@ pub const VM_HELP: &str = r#"Usage: mobile-sandbox vm <subcommand> [args] [globa
 Global options (valid on any vm subcommand):
   --gateway <URL>         Gateway base URL (default: $MOBILE_SANDBOX_URL or http://127.0.0.1:8796; alias --url except on launch)
   --owner <WHO>           Lease owner identity sent as X-Sandbox-Owner (default: $MOBILE_SANDBOX_OWNER)
-  --direct                Bypass gateway and run directly via local VmFleetManager
+  --direct                Node CLI only (`node src/cli.mjs vm --direct ...`); Rust binary requires gateway
   --json                  Output raw JSON on status (or pass JSON payload on action/batch)
 
 Fleet & Leases:
   vm status [--fresh] [--json]
   vm capabilities [slot]
   vm claim <slot> --by <who> [--purpose <desc>] [--ttl <min>] [--force]
-  vm release <slot> [--by <who>]
+  vm release <slot> [--by <who>] [--force]
 
 Observation & Capture:
   vm screenshot <slot> [--out <file>] [--format png|jpeg|rgb888] [--width W] [--height H] [--fresh] [--settle] [--som] [--source auto|vnc|qmp]
@@ -48,8 +46,8 @@ Observation & Capture:
   vm network <slot> [--lines N] [--filter STR]
 
 Semantic & Coordinate Input (all 5 platforms):
-  vm tap <slot> <target | X Y> [--after none|diff|full]
-  vm click <slot> <target | X Y> [--double] [--right] [--button left|right|middle]
+  vm tap <slot> <target | X Y> [--norm] [--after none|diff|full] [--observe none|diff|full] [--settle-ms MS]
+  vm click <slot> <target | X Y> [--norm] [--double] [--right] [--button left|right|middle] [--after none|diff|full] [--observe none|diff|full] [--settle-ms MS]
   vm double-click <slot> <target | X Y>      (alias: double_click)
   vm right-click <slot> <target | X Y>       (alias: right_click)
   vm drag <slot> <x1> <y1> <x2> <y2> [--steps N] [--button left|right|middle]
@@ -748,6 +746,10 @@ async fn run_vm_cli(raw_args: &[String]) -> i32 {
         println!("{VM_HELP}");
         return 0;
     }
+    if parsed.transport.direct {
+        eprintln!("mobile-sandbox error: --direct is only supported by the Node CLI (`node src/cli.mjs vm --direct ...`); the Rust binary routes via the HTTP gateway (`mobile-sandbox serve` / --gateway URL)");
+        return 2;
+    }
 
     let http = HttpPool::new();
     let base = &parsed.transport.url;
@@ -1324,8 +1326,8 @@ fn mcp_android_profile_ext_tools() -> Vec<Value> {
         json!({ "name": "mobile_sms_send", "description": "Inject a simulated SMS (e.g. OTP) into an authorized Android test emulator.", "inputSchema": { "type": "object", "required": ["sender", "message"], "properties": { "sender": { "type": "string" }, "message": { "type": "string" }, "phone": { "type": "string" }, "owner": { "type": "string" } } } }),
         json!({ "name": "mobile_sms_inbox", "description": "Read recent SMS messages from the Android emulator inbox.", "inputSchema": { "type": "object", "properties": { "limit": { "type": "number" }, "phone": { "type": "string" }, "owner": { "type": "string" } } } }),
         json!({ "name": "mobile_persona", "description": "Set Android emulator timezone, locale, or GPS coordinates.", "inputSchema": { "type": "object", "properties": { "timezone": { "type": "string" }, "locale": { "type": "string" }, "lat": { "type": "number" }, "lon": { "type": "number" }, "phone": { "type": "string" }, "owner": { "type": "string" } } } }),
-        json!({ "name": "mobile_snapshot", "description": "[Legacy Android] List, save, load, or delete a named emulator checkpoint.", "inputSchema": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["list", "save", "load", "delete"] }, "name": { "type": "string" }, "phone": { "type": "string" } } } }),
-        json!({ "name": "mobile_verify", "description": "[Legacy Android] Verify Android side effects and persistence with the Cairn decision kernel.", "inputSchema": { "type": "object", "properties": { "goal": { "type": "string" }, "nonce": { "type": "string" }, "expected_package": { "type": "string" }, "expected_activity": { "type": "string" }, "expected_timezone": { "type": "string" }, "expected_clipboard": { "type": "string" }, "expected_ui_text": { "type": "array", "items": { "type": "string" } }, "forbidden_ui_text": { "type": "array", "items": { "type": "string" } }, "expected_notifications": { "type": "array", "items": { "type": "object" } }, "file_checks": { "type": "array", "items": { "type": "object" } }, "content_queries": { "type": "array", "items": { "type": "object" } }, "require_no_crash": { "type": "boolean" }, "require_no_anr": { "type": "boolean" }, "expected_sender": { "type": "string" }, "check_sms": { "type": "boolean" }, "min_sms_date_ms": { "type": "number" }, "settings_keys": { "type": "array", "items": { "type": "object" } }, "phone": { "type": "string" } } } }),
+        json!({ "name": "mobile_device", "description": "Inspect or control Android virtual hardware: status, battery, gps, fingerprint, phone, network, orientation, brightness, posture, animations, sensor, physical.", "inputSchema": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["status", "battery", "gps", "fingerprint", "phone", "network", "orientation", "brightness", "posture", "animations", "sensor", "physical"] }, "params": { "type": "object" }, "phone": { "type": "string" }, "owner": { "type": "string" } } } }),
+        json!({ "name": "mobile_notifications", "description": "List or clear Android system notifications.", "inputSchema": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["list", "clear"] }, "limit": { "type": "number" }, "phone": { "type": "string" }, "owner": { "type": "string" } } } }),
     ]
 }
 
@@ -1333,14 +1335,14 @@ pub fn mcp_all_tools() -> Vec<Value> {
     let mut tools = mcp_core_tools();
     tools.extend(mcp_android_profile_ext_tools());
     tools.extend(vec![
-        json!({ "name": "mobile_device", "description": "Inspect or control Android virtual hardware: status, battery, gps, fingerprint, phone, network, orientation, brightness, posture, animations, sensor, physical.", "inputSchema": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["status", "battery", "gps", "fingerprint", "phone", "network", "orientation", "brightness", "posture", "animations", "sensor", "physical"] }, "params": { "type": "object" }, "phone": { "type": "string" }, "owner": { "type": "string" } } } }),
-        json!({ "name": "mobile_notifications", "description": "List or clear Android system notifications.", "inputSchema": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["list", "clear"] }, "limit": { "type": "number" }, "phone": { "type": "string" }, "owner": { "type": "string" } } } }),
         json!({ "name": "mobile_screenshot", "description": "[Legacy Android] Capture current screen PNG (base64) + UI hierarchy summary.", "inputSchema": { "type": "object", "properties": { "phone": { "type": "string" }, "include_hierarchy": { "type": "boolean" }, "fresh": { "type": "boolean" } } } }),
         json!({ "name": "mobile_tap", "description": "[Legacy Android] Tap coordinates (x, y) on the sandbox screen.", "inputSchema": { "type": "object", "required": ["x", "y"], "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "phone": { "type": "string" } } } }),
         json!({ "name": "mobile_swipe", "description": "[Legacy Android] Swipe from (x, y) to (x2, y2).", "inputSchema": { "type": "object", "required": ["x", "y", "x2", "y2"], "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "x2": { "type": "number" }, "y2": { "type": "number" }, "steps": { "type": "number" }, "phone": { "type": "string" } } } }),
         json!({ "name": "mobile_type", "description": "[Legacy Android] Type text or press a key (GoBack/GoHome/Enter/Backspace).", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "key": { "type": "string" }, "phone": { "type": "string" } } } }),
         json!({ "name": "mobile_launch", "description": "[Legacy Android] Launch an Android package or open an http(s) URL.", "inputSchema": { "type": "object", "properties": { "package": { "type": "string" }, "url": { "type": "string" }, "phone": { "type": "string" } } } }),
+        json!({ "name": "mobile_snapshot", "description": "[Legacy Android] List, save, load, or delete a named emulator checkpoint.", "inputSchema": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["list", "save", "load", "delete"] }, "name": { "type": "string" }, "phone": { "type": "string" } } } }),
         json!({ "name": "mobile_run_task", "description": "[Legacy Android] Run the autonomous hybrid vision+UI-tree operator with need_human safety gate.", "inputSchema": { "type": "object", "required": ["goal"], "properties": { "goal": { "type": "string" }, "max_steps": { "type": "number" }, "max_attempts": { "type": "number", "minimum": 1, "maximum": 5 }, "max_no_progress": { "type": "number", "minimum": 1, "maximum": 5 }, "perception": { "type": "string", "enum": ["hybrid", "vision"] }, "verify": { "type": "object" }, "kv_cache": { "type": "boolean" }, "phone": { "type": "string" } } } }),
+        json!({ "name": "mobile_verify", "description": "[Legacy Android] Verify Android side effects and persistence with the Cairn decision kernel.", "inputSchema": { "type": "object", "properties": { "goal": { "type": "string" }, "nonce": { "type": "string" }, "expected_package": { "type": "string" }, "expected_activity": { "type": "string" }, "expected_timezone": { "type": "string" }, "expected_clipboard": { "type": "string" }, "expected_ui_text": { "type": "array", "items": { "type": "string" } }, "forbidden_ui_text": { "type": "array", "items": { "type": "string" } }, "expected_notifications": { "type": "array", "items": { "type": "object" } }, "file_checks": { "type": "array", "items": { "type": "object" } }, "content_queries": { "type": "array", "items": { "type": "object" } }, "require_no_crash": { "type": "boolean" }, "require_no_anr": { "type": "boolean" }, "expected_sender": { "type": "string" }, "check_sms": { "type": "boolean" }, "min_sms_date_ms": { "type": "number" }, "settings_keys": { "type": "array", "items": { "type": "object" } }, "phone": { "type": "string" } } } }),
         json!({ "name": "mobile_gesture", "description": "[Legacy Android] Execute multi-touch or advanced gestures: double_tap, long_press, drag, pinch.", "inputSchema": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["double_tap", "long_press", "drag", "pinch"] }, "x": { "type": "number" }, "y": { "type": "number" }, "x2": { "type": "number" }, "y2": { "type": "number" }, "cx": { "type": "number" }, "cy": { "type": "number" }, "start_dist": { "type": "number" }, "end_dist": { "type": "number" }, "ms": { "type": "number" }, "steps": { "type": "number" }, "phone": { "type": "string" } } } }),
         json!({ "name": "mobile_clipboard", "description": "[Legacy Android] Get or set emulator clipboard text over low-latency gRPC.", "inputSchema": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["get", "set"] }, "text": { "type": "string" }, "phone": { "type": "string" } } } }),
         json!({ "name": "mobile_app", "description": "[Legacy Android] Manage Android apps: list, launch, force_stop, clear_data, uninstall, grant_permissions, revoke_permissions, intent.", "inputSchema": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["list", "launch", "force_stop", "clear_data", "uninstall", "grant_permissions", "revoke_permissions", "intent"] }, "package": { "type": "string" }, "scope": { "type": "string", "enum": ["third-party", "system", "all"] }, "permissions": { "type": "array", "items": { "type": "string" } }, "intent_action": { "type": "string" }, "data_uri": { "type": "string" }, "component": { "type": "string" }, "extras": { "type": "object" }, "keep_data": { "type": "boolean" }, "phone": { "type": "string" } } } }),
@@ -1409,29 +1411,11 @@ fn phone_qs(args: &Value, extra: &str) -> String {
     if !extra.is_empty() {
         for pair in extra.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
-                q.push(format!("{k}={}", url_encode(&percent_decode(v))));
+                q.push(format!("{k}={}", url_encode(&types::percent_decode(v, true))));
             }
         }
     }
     if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) }
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub async fn handle_mcp_request(req: &Value, gateway_url: &str, profile: &str, http: &HttpPool) -> Option<Value> {
@@ -1442,7 +1426,7 @@ pub async fn handle_mcp_request(req: &Value, gateway_url: &str, profile: &str, h
         return Some(mcp_result(&id, json!({
             "protocolVersion": "2024-11-05",
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": "mobile-sandbox", "version": types::VERSION }
+            "serverInfo": { "name": "mobile-sandbox-mcp", "version": types::VERSION }
         })));
     }
     if method == "ping" {
@@ -1907,7 +1891,7 @@ mod tests {
         let http = HttpPool::new();
         let init = handle_mcp_request(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}), "http://127.0.0.1:1", "core", &http).await.unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
-        assert_eq!(init["result"]["serverInfo"]["name"], "mobile-sandbox");
+        assert_eq!(init["result"]["serverInfo"]["name"], "mobile-sandbox-mcp");
         assert_eq!(init["result"]["serverInfo"]["version"], json!(types::VERSION));
 
         let ping = handle_mcp_request(&json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}), "http://127.0.0.1:1", "core", &http).await.unwrap();
@@ -1946,7 +1930,11 @@ mod tests {
         let android = handle_mcp_request(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}), "http://127.0.0.1:1", "android", &http).await.unwrap();
         assert_eq!(android["result"]["tools"].as_array().unwrap().len(), 8);
         let names: Vec<&str> = android["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-        assert!(names.contains(&"mobile_verify") && names.contains(&"mobile_snapshot"));
+        assert!(names.contains(&"mobile_device") && names.contains(&"mobile_notifications"));
+        assert!(!names.contains(&"mobile_verify") && !names.contains(&"mobile_snapshot"));
+        let full = handle_mcp_request(&json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"}), "http://127.0.0.1:1", "full", &http).await.unwrap();
+        assert_eq!(full["result"]["tools"].as_array().unwrap().len(), 21);
+        assert_eq!(run_vm_cli(&["status".into(), "--direct".into()]).await, 2);
     }
 
     #[tokio::test]

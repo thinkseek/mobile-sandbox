@@ -1,16 +1,15 @@
-#![allow(dead_code)]
-
 //! Android sandbox driver: zero-protoc protobuf wire codec, native HTTP/2 gRPC client
 //! (`EmulatorController` + `SnapshotService`), persistent ADB shell, fast UI hierarchy parser
 //! and high-level helpers matching `src/grpc_client.mjs`, `src/adb_shell.mjs`,
 //! `src/fast_hierarchy.mjs`, `src/hybrid_perception.mjs` and `src/driver_android.mjs`.
 
-use crate::types::{ApiError, UiElement};
+use crate::pixel::probe_image_dims;
+use crate::types::{percent_decode, truncate_chars, ApiError, UiElement};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request};
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -108,6 +107,7 @@ pub fn encode_field_double(field: u32, value: f64, emit_zero: bool) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 pub fn decode_double(bytes: &[u8]) -> f64 {
     if bytes.len() >= 8 {
         f64::from_le_bytes(bytes[..8].try_into().unwrap())
@@ -204,6 +204,7 @@ pub fn encode_touch_event(touches: &[(i32, i32, i32, i32)], display: i32) -> Vec
 }
 
 /// Decodes a `TouchEvent` into `(id, x, y, pressure)` rows.
+#[cfg(test)]
 pub fn decode_touch_event(buf: &[u8]) -> Result<Vec<(i32, i32, i32, i32)>, String> {
     let mut out = Vec::new();
     for f in parse_proto_fields(buf)? {
@@ -322,6 +323,7 @@ pub fn encode_keyboard_key_or_text(event_type: i32, input: &str) -> Vec<u8> {
 }
 
 /// Decodes a `KeyboardEvent` into `(event_type, key, text)`.
+#[cfg(test)]
 pub fn decode_keyboard_event(buf: &[u8]) -> Result<(i32, String, String), String> {
     let mut event_type = 0i32;
     let mut key = String::new();
@@ -478,32 +480,6 @@ impl GrpcFrameDecoder {
     }
 }
 
-fn percent_decode(s: &str) -> String {
-    fn hex_val(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn read_grpc_meta(headers: &HeaderMap, grpc_status: &mut Option<i32>, grpc_msg: &mut String) {
     if let Some(v) = headers.get("grpc-status").and_then(|v| v.to_str().ok()) {
         if let Ok(n) = v.trim().parse::<i32>() {
@@ -511,7 +487,7 @@ fn read_grpc_meta(headers: &HeaderMap, grpc_status: &mut Option<i32>, grpc_msg: 
         }
     }
     if let Some(v) = headers.get("grpc-message").and_then(|v| v.to_str().ok()) {
-        *grpc_msg = percent_decode(v);
+        *grpc_msg = percent_decode(v, false);
     }
 }
 
@@ -561,28 +537,11 @@ impl EmulatorGrpcClient {
         }
     }
 
-    pub fn from_env() -> Self {
-        let url = env_pick(&["MOBILE_SANDBOX_GRPC_URL", "PA_PHONE_GRPC_URL"]);
-        let url = if url.is_empty() { "http://127.0.0.1:8554".to_string() } else { url };
-        Self::new(url)
-    }
-
     pub fn with_dimensions(mut self, width: u32, height: u32) -> Self {
         self.width = width;
         self.height = height;
         self.touch_width = width;
         self.touch_height = height;
-        self
-    }
-
-    pub fn with_touch_dimensions(mut self, width: u32, height: u32) -> Self {
-        self.touch_width = width;
-        self.touch_height = height;
-        self
-    }
-
-    pub fn with_token(mut self, token: impl Into<String>) -> Self {
-        self.token = token.into();
         self
     }
 
@@ -592,10 +551,6 @@ impl EmulatorGrpcClient {
             s.alive.store(false, Ordering::Relaxed);
             s.task.abort();
         }
-    }
-
-    pub async fn close(&self) {
-        self.reset_session().await;
     }
 
     async fn connect(&self) -> Result<GrpcSession, String> {
@@ -717,7 +672,7 @@ impl EmulatorGrpcClient {
             return Err("empty screenshot frame from emulator".into());
         }
         if format_code == 0 {
-            if let Some((w, h)) = png_dimensions(&image) {
+            if let Some((w, h)) = probe_image_dims(&image) {
                 return Ok((w, h, image));
             }
         }
@@ -867,20 +822,6 @@ fn parse_image_format(format: &str) -> Result<u32, String> {
     }
 }
 
-fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
-    const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-    if data.len() < 24 || data[..8] != SIG {
-        return None;
-    }
-    let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
-    let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
-    if w == 0 || h == 0 {
-        None
-    } else {
-        Some((w, h))
-    }
-}
-
 fn clamp_coord(v: f64, max: i32) -> i32 {
     if !v.is_finite() {
         return 0;
@@ -938,7 +879,6 @@ pub struct PersistentAdbShell {
     state: Mutex<ShellState>,
     daemon: Mutex<Option<UiDaemonProc>>,
     daemon_jar_checked: AtomicU8,
-    _counter: AtomicU64,
 }
 
 impl PersistentAdbShell {
@@ -950,21 +890,12 @@ impl PersistentAdbShell {
             state: Mutex::new(ShellState { child: None, stdin: None, stdout: None, buf: Vec::new() }),
             daemon: Mutex::new(None),
             daemon_jar_checked: AtomicU8::new(0),
-            _counter: AtomicU64::new(0),
         }
     }
 
     pub fn with_default_timeout(mut self, timeout_ms: u64) -> Self {
         self.default_timeout_ms = timeout_ms.max(200);
         self
-    }
-
-    pub fn serial(&self) -> &str {
-        &self.serial
-    }
-
-    pub fn adb_bin(&self) -> &str {
-        &self.adb_bin
     }
 
     async fn ensure_shell(&self, state: &mut ShellState) -> Result<(), String> {
@@ -1016,10 +947,6 @@ impl PersistentAdbShell {
             }
         }
         Err("persistent adb shell failed".into())
-    }
-
-    pub async fn exec_default(&self, shell_cmd: &str) -> Result<(i32, String), String> {
-        self.exec(shell_cmd, self.default_timeout_ms).await
     }
 
     async fn exec_locked(&self, state: &mut ShellState, shell_cmd: &str, timeout_ms: u64) -> Result<(i32, String), ShellExecError> {
@@ -1499,10 +1426,6 @@ pub async fn adb_exec(adb_bin: &str, serial: &str, args: &[&str], timeout_ms: u6
 }
 
 // ---------- Android UI hierarchy XML parser ----------
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
 
 pub fn decode_xml_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -2366,13 +2289,6 @@ mod tests {
         assert!((decode_double(lat.bytes) - 37.4220).abs() < 1e-9);
         assert!((decode_double(lon.bytes) - (-122.0841)).abs() < 1e-9);
         assert!(fields.iter().any(|f| f.field == 7 && f.varint == 4));
-    }
-
-    #[test]
-    fn test_vm_state_name() {
-        assert_eq!(vm_state_name(1), "RUNNING");
-        assert_eq!(vm_state_name(3), "PAUSED");
-        assert_eq!(vm_state_name(99), "UNKNOWN");
     }
 
     #[test]

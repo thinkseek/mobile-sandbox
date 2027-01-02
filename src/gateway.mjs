@@ -49,7 +49,8 @@ import { MultiOsRlEnvManager } from "./vm_rl_env.mjs";
 import { launchAndroidPackage, runVerifiedLoop, runVisionTask, validateHttpUrl, validatePackageName } from "./vision_agent.mjs";
 import { captureAndroidEvidence } from "./evidence_collector.mjs";
 import { normalizeVerifyConfig, verifyTask } from "./verifier.mjs";
-import { createVmFleetManager } from "./vm_fleet.mjs";
+import { createVmFleetManager, findFfmpegBin } from "./vm_fleet.mjs";
+export { findFfmpegBin };
 import {
   MobileSandboxVmState,
   MobileSandboxVmEvent,
@@ -64,13 +65,6 @@ const MAX_JSON_BODY = 262_144;
 const BOUNDARY = "msframe";
 const JPEG_SOI = Buffer.from([0xff, 0xd8]);
 const JPEG_EOI = Buffer.from([0xff, 0xd9]);
-
-export function findFfmpegBin() {
-  for (const c of [process.env.MOBILE_SANDBOX_FFMPEG_BIN, process.env.PA_FFMPEG_BIN, "/opt/tiger/ss_bin/ffmpeg", "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"].filter(Boolean)) {
-    try { if (fs.existsSync(c)) return c; } catch {}
-  }
-  return null;
-}
 
 class PersistentJpegEncoder {
   constructor({ ffmpegBin, width, height, qv = 8 }) {

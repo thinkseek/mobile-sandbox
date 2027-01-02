@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -266,28 +264,4 @@ impl HttpPool {
         let v = r.json().unwrap_or_else(|_| serde_json::json!({ "ok": r.status < 400, "raw": r.text() }));
         Ok((r.status, v))
     }
-}
-
-pub async fn http_request(
-    method: &str,
-    url: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout_ms: u64,
-) -> Result<HttpResponse, String> {
-    let (host, port, path) = parse_http_url(url)?;
-    let host_hdr = if port == 80 { host.clone() } else { format!("{host}:{port}") };
-    let dur = Duration::from_millis(timeout_ms.max(200));
-    let mut stream = tokio::time::timeout(dur, TcpStream::connect((host.as_str(), port)))
-        .await
-        .map_err(|_| format!("connect timeout {host}:{port}"))?
-        .map_err(|e| format!("connect {host}:{port}: {e}"))?;
-    let _ = stream.set_nodelay(true);
-    let (resp, _) = tokio::time::timeout(
-        dur,
-        write_and_read_once(&mut stream, method, &host_hdr, &path, headers, body, false),
-    )
-    .await
-    .map_err(|_| format!("request timeout {method} {url}"))??;
-    Ok(resp)
 }

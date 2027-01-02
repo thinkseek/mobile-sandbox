@@ -1,5 +1,3 @@
-#![allow(dead_code, unused_variables)]
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -37,11 +35,12 @@ use crate::proc_monitor::{
     ProcSnapshot,
 };
 use crate::types::{
-    now_iso, now_ms, platform_capabilities_json, read_agent_token, resolve_jailed_host_path, ApiError,
-    FleetConfig, FleetStatusReport, FrameResult, SlotStatus, UiElement, Viewport, VM_PLATFORMS,
+    b64_decode, bool_flag, is_valid_checkpoint_name, mcp_text, now_iso, now_ms,
+    platform_capabilities_json, read_agent_token, resolve_jailed_host_path, ApiError, FleetConfig,
+    FleetStatusReport, FrameResult, SlotStatus, UiElement, Viewport, VM_PLATFORMS,
 };
 use crate::verifier_rl::{
-    count_log_crashes, evaluate_verification, RlEnvStore, SlotBaseline, VerifySignals,
+    count_log_crashes, evaluate_verification, RlCfg, RlEnvStore, SlotBaseline, VerifySignals,
 };
 
 const STATUS_CACHE_TTL_MS: u64 = 2500;
@@ -49,7 +48,6 @@ const STATUS_MAX_STALE_MS: u64 = 30_000;
 const STATUS_ACTIVE_WINDOW_MS: u64 = 15_000;
 const BACKGROUND_REFRESH_SECS: u64 = 4;
 const FRAME_CACHE_MS: u64 = 500;
-const BUSY_CPU_THRESHOLD_PCT: f64 = 120.0;
 const MAX_FILE_TRANSFER_BYTES: usize = 8 * 1024 * 1024;
 
 const SLOT_ID_RE_STR: &str = r"^[a-z0-9][a-z0-9_-]{1,40}$";
@@ -85,11 +83,16 @@ pub struct AndroidSlotSpec {
     pub id: String,
     pub slot: String,
     pub avd: String,
-    pub adb_port: u16,
     pub grpc_port: u16,
     pub serial: String,
     pub width: u32,
     pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LinuxSlotRole {
+    Guest,
+    ProtectedHost(String),
 }
 
 #[derive(Debug, Clone)]
@@ -100,17 +103,14 @@ enum SlotTarget {
         grpc_port: u16,
     },
     Ios {
-        slot: String,
         phone: String,
     },
     MacOs {
-        slot: String,
         phone: String,
         agent_port: u16,
         host_ssh_port: u16,
     },
     Windows {
-        slot: String,
         vmid: u16,
         ssh_port: u16,
         vnc_port: u16,
@@ -118,13 +118,11 @@ enum SlotTarget {
         qmp_sock: PathBuf,
     },
     Linux {
-        slot: String,
         vmid: u16,
         ssh_port: u16,
         vnc_port: u16,
         ssh_user: String,
-        is_host_vm: bool,
-        role: String,
+        role: LinuxSlotRole,
         qmp_sock: PathBuf,
     },
     Remote {
@@ -147,13 +145,22 @@ impl SlotTarget {
     }
 
     fn is_host_vm(&self) -> bool {
-        matches!(self, SlotTarget::Linux { is_host_vm: true, .. })
+        matches!(
+            self,
+            SlotTarget::Linux {
+                role: LinuxSlotRole::ProtectedHost(_),
+                ..
+            }
+        )
     }
 
-    fn role(&self) -> String {
+    fn role(&self) -> &str {
         match self {
-            SlotTarget::Linux { role, .. } => role.clone(),
-            _ => String::new(),
+            SlotTarget::Linux {
+                role: LinuxSlotRole::ProtectedHost(role),
+                ..
+            } => role.as_str(),
+            _ => "",
         }
     }
 }
@@ -174,19 +181,17 @@ fn resolve_slot_target(config: &FleetConfig, slot: &str) -> Result<SlotTarget, A
         return Err(ApiError::bad_request("invalid_slot", format!("invalid slot: {slot}")));
     }
     if s.starts_with("ios-") {
-        return Ok(SlotTarget::Ios { slot: s.to_string(), phone: s.to_string() });
+        return Ok(SlotTarget::Ios { phone: s.to_string() });
     }
     if let Some(rest) = s.strip_prefix("macos-") {
         if let Ok(n) = rest.parse::<u16>() {
             return Ok(SlotTarget::MacOs {
-                slot: s.to_string(),
                 phone: s.to_string(),
                 agent_port: 17780u16.saturating_add(n),
                 host_ssh_port: config.macos_host.ssh_port,
             });
         }
         return Ok(SlotTarget::MacOs {
-            slot: s.to_string(),
             phone: s.to_string(),
             agent_port: 0,
             host_ssh_port: config.macos_host.ssh_port,
@@ -200,7 +205,6 @@ fn resolve_slot_target(config: &FleetConfig, slot: &str) -> Result<SlotTarget, A
                 config.win_ssh_user.clone()
             };
             return Ok(SlotTarget::Windows {
-                slot: s.to_string(),
                 vmid: id,
                 ssh_port: 22200u16.saturating_add(id),
                 vnc_port: 5900u16.saturating_add(id),
@@ -215,19 +219,20 @@ fn resolve_slot_target(config: &FleetConfig, slot: &str) -> Result<SlotTarget, A
     if let Some(rest) = s.strip_prefix("linux-") {
         if let Ok(id) = rest.parse::<u16>() {
             let lv = config.linux_vms.iter().find(|x| x.vmid == id);
-            let role = lv.map(|x| x.role.clone()).unwrap_or_default();
+            let role = match lv.map(|x| x.role.trim()).filter(|r| !r.is_empty()) {
+                Some(r) => LinuxSlotRole::ProtectedHost(r.to_string()),
+                None => LinuxSlotRole::Guest,
+            };
             let ssh_user = if config.ssh_user.trim().is_empty() {
                 "tiger".to_string()
             } else {
                 config.ssh_user.clone()
             };
             return Ok(SlotTarget::Linux {
-                slot: s.to_string(),
                 vmid: id,
                 ssh_port: 22200u16.saturating_add(id),
                 vnc_port: 5900u16.saturating_add(id),
                 ssh_user,
-                is_host_vm: !role.is_empty(),
                 role,
                 qmp_sock: Path::new(&config.vm_tools_dir)
                     .join("instances")
@@ -299,21 +304,8 @@ fn payload_f64(p: &Value, key: &str) -> Option<f64> {
     p.get(key).and_then(as_f64_value)
 }
 
-fn payload_u64(p: &Value, key: &str) -> Option<u64> {
-    payload_f64(p, key).map(|f| f.max(0.0) as u64)
-}
-
 fn payload_str<'a>(p: &'a Value, key: &str) -> &'a str {
     p.get(key).and_then(Value::as_str).unwrap_or("")
-}
-
-fn bool_flag(v: Option<&Value>) -> bool {
-    match v {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_i64() != Some(0),
-        Some(Value::String(s)) => matches!(s.trim(), "1" | "true" | "yes" | "on"),
-        _ => false,
-    }
 }
 
 fn shell_quote(s: &str) -> String {
@@ -322,27 +314,6 @@ fn shell_quote(s: &str) -> String {
 
 fn b64_encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
-}
-
-fn b64_decode(raw: &str) -> Option<Vec<u8>> {
-    let clean: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-    if clean.is_empty() {
-        return Some(Vec::new());
-    }
-    base64::engine::general_purpose::STANDARD
-        .decode(&clean)
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&clean))
-        .ok()
-}
-
-fn mcp_text(res: &Value) -> String {
-    res.get("content")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.iter().find(|c| c.get("type").and_then(Value::as_str) == Some("text")))
-        .and_then(|c| c.get("text"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
 }
 
 fn mcp_is_error(res: &Value) -> bool {
@@ -409,14 +380,6 @@ fn parse_sqlite_stdout(stdout: &str) -> (Value, i64) {
     }
 }
 
-fn fin_num(f: f64) -> Value {
-    if f.is_finite() {
-        json!(f)
-    } else {
-        Value::Null
-    }
-}
-
 fn find_ffmpeg() -> Option<String> {
     for var in ["MOBILE_SANDBOX_FFMPEG_BIN", "PA_FFMPEG_BIN"] {
         if let Ok(v) = std::env::var(var) {
@@ -432,16 +395,6 @@ fn find_ffmpeg() -> Option<String> {
         }
     }
     None
-}
-
-fn is_valid_checkpoint_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 48
-        && name != "."
-        && name != ".."
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn android_button_map() -> &'static HashMap<&'static str, &'static str> {
@@ -817,10 +770,6 @@ fn is_system_app_entry(platform: &str, v: &Value) -> Option<bool> {
     }
 }
 
-fn normalize_apps_value(res: &mut Value, platform: &str) {
-    normalize_apps_value_opts(res, platform, "", "", None);
-}
-
 fn normalize_apps_value_opts(
     res: &mut Value,
     platform: &str,
@@ -877,10 +826,6 @@ fn ensure_platform(obj: &mut Map<String, Value>, platform: &str) -> String {
     platform.to_string()
 }
 
-fn normalize_processes_value(res: &mut Value, platform: &str) {
-    normalize_processes_value_opts(res, platform, "", None);
-}
-
 fn normalize_processes_value_opts(res: &mut Value, platform: &str, filter: &str, limit: Option<usize>) {
     let Some(obj) = res.as_object_mut() else { return };
     ensure_platform(obj, platform);
@@ -930,10 +875,6 @@ fn normalize_processes_value_opts(res: &mut Value, platform: &str, filter: &str,
     let count = procs.len();
     obj.insert("processes".into(), Value::Array(procs));
     obj.insert("count".into(), json!(count));
-}
-
-fn normalize_logs_value(res: &mut Value, platform: &str) {
-    normalize_logs_value_opts(res, platform, "", None);
 }
 
 fn normalize_logs_value_opts(res: &mut Value, platform: &str, filter: &str, limit: Option<usize>) {
@@ -991,10 +932,6 @@ fn normalize_logs_value_opts(res: &mut Value, platform: &str, filter: &str, limi
             }
         }
     }
-}
-
-fn normalize_network_value(res: &mut Value, platform: &str) {
-    normalize_network_value_opts(res, platform, "", None);
 }
 
 fn normalize_network_value_opts(res: &mut Value, platform: &str, filter: &str, limit: Option<usize>) {
@@ -1204,50 +1141,13 @@ struct CachedFrame {
     epoch: u64,
 }
 
-#[derive(Clone)]
-struct RlCfg {
-    obs_mode: String,
-    format: String,
-    width: u32,
-    height: u32,
-    som: bool,
-    max_steps: i32,
-    max_stale_steps: i32,
-    step_penalty: f64,
-    terminal_reward: f64,
-    verify: Option<Value>,
-    max_elements: usize,
-}
-
-#[derive(Clone)]
-struct RlRuntime {
-    episode_id: String,
-    slot: String,
-    platform: String,
-    cfg: RlCfg,
-    step: i32,
-    done: bool,
-    stale_steps: i32,
-    last_frame_hash: String,
-    baseline: Option<SlotBaseline>,
-    trajectory: Vec<Value>,
-    max_trajectory_steps: usize,
-}
-
-struct RecorderSummary {
-    out_path: PathBuf,
-    frames: u64,
-    fps: u32,
-    started_ms: u64,
-}
-
 struct ActiveRecorder {
     out_path: PathBuf,
     fps: u32,
     started_ms: u64,
     frames: Arc<AtomicU64>,
     stop_tx: tokio::sync::watch::Sender<bool>,
-    join: tokio::sync::Mutex<Option<tokio::task::JoinHandle<RecorderSummary>>>,
+    join: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 struct InFlightGuard<'a> {
@@ -1289,8 +1189,6 @@ struct FleetInner {
     frame_epochs: Mutex<HashMap<String, u64>>,
     active_recorders: Mutex<HashMap<String, Arc<ActiveRecorder>>>,
     rl_in_flight: Mutex<HashSet<String>>,
-    rl_runtime: Mutex<HashMap<String, RlRuntime>>,
-    rl_batches: AtomicU64,
 }
 
 impl FleetInner {
@@ -1333,8 +1231,6 @@ impl FleetInner {
             frame_epochs: Mutex::new(HashMap::new()),
             active_recorders: Mutex::new(HashMap::new()),
             rl_in_flight: Mutex::new(HashSet::new()),
-            rl_runtime: Mutex::new(HashMap::new()),
-            rl_batches: AtomicU64::new(0),
         }
     }
 
@@ -1576,38 +1472,6 @@ impl FleetInner {
         };
         let is_online = |state: &str| matches!(state, "active" | "running" | "running*" | "ready");
 
-        struct SlotBuilder {
-            slot: String,
-            host: String,
-            platform: String,
-            os: String,
-            unit: String,
-            state: String,
-            cpu_pct: f64,
-            ram_mib: u64,
-            active_conns: u32,
-            usage: String,
-            endpoint: String,
-        }
-        impl SlotBuilder {
-            fn finish(self) -> SlotStatus {
-                SlotStatus {
-                    slot: self.slot,
-                    host: self.host,
-                    platform: self.platform,
-                    os: self.os,
-                    unit: self.unit,
-                    state: self.state,
-                    cpu_pct: self.cpu_pct,
-                    ram_mib: self.ram_mib,
-                    active_conns: self.active_conns,
-                    lease: None,
-                    usage: self.usage,
-                    endpoint: self.endpoint,
-                }
-            }
-        }
-
         let mut slots: Vec<SlotStatus> = Vec::new();
 
         for p in &cfg.android_prod {
@@ -1635,22 +1499,20 @@ impl FleetInner {
             } else {
                 format!("{tag}({vm_state})")
             };
-            slots.push(
-                SlotBuilder {
-                    slot: p.slot.clone(),
-                    host: host_label.clone(),
-                    platform: "android".into(),
-                    os: p.os.clone(),
-                    unit: p.unit.clone(),
-                    state,
-                    cpu_pct: cpu,
-                    ram_mib: ram,
-                    active_conns: 0,
-                    usage,
-                    endpoint: format!("adb:{} grpc:{}", p.adb_port, p.grpc_port),
-                }
-                .finish(),
-            );
+            slots.push(SlotStatus {
+                slot: p.slot.clone(),
+                host: host_label.clone(),
+                platform: "android".into(),
+                os: p.os.clone(),
+                unit: p.unit.clone(),
+                state,
+                cpu_pct: cpu,
+                ram_mib: ram,
+                active_conns: 0,
+                lease: None,
+                usage,
+                endpoint: format!("adb:{} grpc:{}", p.adb_port, p.grpc_port),
+            });
         }
 
         for idx in &cfg.android_pool_slots {
@@ -1681,22 +1543,20 @@ impl FleetInner {
                 | MobileSandboxSlotUsageClass::Idle
                 | MobileSandboxSlotUsageClass::Offline => "IDLE".to_string(),
             };
-            slots.push(
-                SlotBuilder {
-                    slot: slot_name,
-                    host: host_label.clone(),
-                    platform: "android".into(),
-                    os: "Android 16.1 (36.1)".into(),
-                    unit,
-                    state,
-                    cpu_pct: cpu,
-                    ram_mib: ram,
-                    active_conns,
-                    usage,
-                    endpoint: format!("adb:{adb_p} grpc:{grpc_p}"),
-                }
-                .finish(),
-            );
+            slots.push(SlotStatus {
+                slot: slot_name,
+                host: host_label.clone(),
+                platform: "android".into(),
+                os: "Android 16.1 (36.1)".into(),
+                unit,
+                state,
+                cpu_pct: cpu,
+                ram_mib: ram,
+                active_conns,
+                lease: None,
+                usage,
+                endpoint: format!("adb:{adb_p} grpc:{grpc_p}"),
+            });
         }
 
         for name in &cfg.ios_host.slots {
@@ -1734,22 +1594,20 @@ impl FleetInner {
                 | MobileSandboxSlotUsageClass::ActiveConn
                 | MobileSandboxSlotUsageClass::Offline => state.clone(),
             };
-            slots.push(
-                SlotBuilder {
-                    slot: name.clone(),
-                    host: format!("{host_label}(vm-13)"),
-                    platform: "ios".into(),
-                    os: format!("{dev_os} {dev_model}"),
-                    unit: "vm-13:x86sim-pool".into(),
-                    state,
-                    cpu_pct: cpu,
-                    ram_mib: ram,
-                    active_conns: 0,
-                    usage,
-                    endpoint: format!("hub:7380 phone={name}"),
-                }
-                .finish(),
-            );
+            slots.push(SlotStatus {
+                slot: name.clone(),
+                host: format!("{host_label}(vm-13)"),
+                platform: "ios".into(),
+                os: format!("{dev_os} {dev_model}"),
+                unit: "vm-13:x86sim-pool".into(),
+                state,
+                cpu_pct: cpu,
+                ram_mib: ram,
+                active_conns: 0,
+                lease: None,
+                usage,
+                endpoint: format!("hub:7380 phone={name}"),
+            });
         }
 
         for name in &cfg.macos_host.slots {
@@ -1773,22 +1631,20 @@ impl FleetInner {
                 | MobileSandboxSlotUsageClass::ExtraLabel
                 | MobileSandboxSlotUsageClass::Offline => state.clone(),
             };
-            slots.push(
-                SlotBuilder {
-                    slot: name.clone(),
-                    host: format!("{host_label}(vm-14)"),
-                    platform: "macos".into(),
-                    os: format!("{dev_os} M1"),
-                    unit: "vm-14:x86sim-macos".into(),
-                    state,
-                    cpu_pct: cpu,
-                    ram_mib: ram,
-                    active_conns: 0,
-                    usage,
-                    endpoint: format!("hub:7381 phone={name}"),
-                }
-                .finish(),
-            );
+            slots.push(SlotStatus {
+                slot: name.clone(),
+                host: format!("{host_label}(vm-14)"),
+                platform: "macos".into(),
+                os: format!("{dev_os} M1"),
+                unit: "vm-14:x86sim-macos".into(),
+                state,
+                cpu_pct: cpu,
+                ram_mib: ram,
+                active_conns: 0,
+                lease: None,
+                usage,
+                endpoint: format!("hub:7381 phone={name}"),
+            });
         }
 
         for vmid in &cfg.win11_vm_ids {
@@ -1825,22 +1681,20 @@ impl FleetInner {
                 | MobileSandboxSlotUsageClass::ExtraLabel
                 | MobileSandboxSlotUsageClass::Offline => state.to_uppercase(),
             };
-            slots.push(
-                SlotBuilder {
-                    slot: slot_name,
-                    host: host_label.clone(),
-                    platform: "windows".into(),
-                    os: "Win11 24H2 LTSC".into(),
-                    unit,
-                    state,
-                    cpu_pct: cpu,
-                    ram_mib: ram,
-                    active_conns,
-                    usage,
-                    endpoint: format!("ssh:{ssh_p} rdp:{rdp_p} vnc:{vnc_p}"),
-                }
-                .finish(),
-            );
+            slots.push(SlotStatus {
+                slot: slot_name,
+                host: host_label.clone(),
+                platform: "windows".into(),
+                os: "Win11 24H2 LTSC".into(),
+                unit,
+                state,
+                cpu_pct: cpu,
+                ram_mib: ram,
+                active_conns,
+                lease: None,
+                usage,
+                endpoint: format!("ssh:{ssh_p} rdp:{rdp_p} vnc:{vnc_p}"),
+            });
         }
 
         for lv in &cfg.linux_vms {
@@ -1874,41 +1728,37 @@ impl FleetInner {
                 MobileSandboxSlotUsageClass::Idle => "IDLE".to_string(),
                 MobileSandboxSlotUsageClass::Leased | MobileSandboxSlotUsageClass::Offline => state.to_uppercase(),
             };
-            slots.push(
-                SlotBuilder {
-                    slot: lv.slot.clone(),
-                    host: host_label.clone(),
-                    platform: "linux".into(),
-                    os: lv.os.clone(),
-                    unit,
-                    state,
-                    cpu_pct: cpu,
-                    ram_mib: ram,
-                    active_conns,
-                    usage,
-                    endpoint: format!("ssh:{ssh_p} rdp:{rdp_p} vnc:{vnc_p}"),
-                }
-                .finish(),
-            );
+            slots.push(SlotStatus {
+                slot: lv.slot.clone(),
+                host: host_label.clone(),
+                platform: "linux".into(),
+                os: lv.os.clone(),
+                unit,
+                state,
+                cpu_pct: cpu,
+                ram_mib: ram,
+                active_conns,
+                lease: None,
+                usage,
+                endpoint: format!("ssh:{ssh_p} rdp:{rdp_p} vnc:{vnc_p}"),
+            });
         }
 
         for arm in &cfg.arm64_remote {
-            slots.push(
-                SlotBuilder {
-                    slot: arm.slot.clone(),
-                    host: arm.host.clone(),
-                    platform: "linux".into(),
-                    os: "Debian 12 aarch64".into(),
-                    unit: arm.unit.clone(),
-                    state: "remote".into(),
-                    cpu_pct: 0.0,
-                    ram_mib: 0,
-                    active_conns: 0,
-                    usage: "REMOTE_MANAGED".into(),
-                    endpoint: arm.endpoint.clone(),
-                }
-                .finish(),
-            );
+            slots.push(SlotStatus {
+                slot: arm.slot.clone(),
+                host: arm.host.clone(),
+                platform: "linux".into(),
+                os: "Debian 12 aarch64".into(),
+                unit: arm.unit.clone(),
+                state: "remote".into(),
+                cpu_pct: 0.0,
+                ram_mib: 0,
+                active_conns: 0,
+                lease: None,
+                usage: "REMOTE_MANAGED".into(),
+                endpoint: arm.endpoint.clone(),
+            });
         }
 
         let mut summary: HashMap<String, usize> = HashMap::new();
@@ -2000,10 +1850,6 @@ impl VmFleetManager {
         Self { inner: Arc::new(FleetInner::new(config)) }
     }
 
-    pub fn config(&self) -> &FleetConfig {
-        &self.inner.config
-    }
-
     pub fn start_background_tasks(self: &Arc<Self>) {
         if self.inner.bg_started.swap(true, Ordering::SeqCst) {
             return;
@@ -2044,36 +1890,7 @@ impl VmFleetManager {
     }
 
     pub fn get_capabilities(&self, slot: Option<&str>) -> Value {
-        let caps = platform_capabilities_json();
-        let Some(raw) = slot.map(str::trim).filter(|s| !s.is_empty()) else {
-            return json!({ "ok": true, "platforms": caps });
-        };
-        match resolve_slot_target(&self.inner.config, raw) {
-            Ok(t) => {
-                if let Some(e) = remote_err_for_target(&t) {
-                    return api_err_with_status(&e);
-                }
-                let platform = t.platform();
-                let mut out = Map::new();
-                out.insert("ok".into(), json!(true));
-                out.insert("slot".into(), json!(raw));
-                if let Some(Value::Object(obj)) = caps.get(platform) {
-                    for (k, v) in obj {
-                        out.insert(k.clone(), v.clone());
-                    }
-                }
-                out.insert("platform".into(), json!(platform));
-                let vp = self.inner.current_viewport(raw, platform);
-                out.insert("viewport".into(), serde_json::to_value(vp).unwrap_or(json!({})));
-                out.insert("is_host_vm".into(), json!(t.is_host_vm()));
-                let role = t.role();
-                if !role.is_empty() {
-                    out.insert("role".into(), json!(role));
-                }
-                Value::Object(out)
-            }
-            Err(e) => api_err_with_status(&e),
-        }
+        build_capabilities(&self.inner, slot)
     }
 
     pub fn probe_host(&self) -> Value {
@@ -2158,58 +1975,32 @@ impl VmFleetManager {
         self.inner.exec_batch_impl(ops).await
     }
 
-    pub async fn rl_reset(&self, slot: &str, opts: &Value, binary_frame: bool) -> Result<Value, ApiError> {
-        self.inner.rl_reset_impl(slot, opts, binary_frame).await
+    pub async fn rl_reset(&self, slot: &str, opts: &Value) -> Result<Value, ApiError> {
+        self.inner.rl_reset_impl(slot, opts).await
     }
 
-    pub async fn rl_step(&self, slot: &str, opts: &Value, binary_frame: bool) -> Result<Value, ApiError> {
-        self.inner.rl_step_impl(slot, opts, binary_frame).await
+    pub async fn rl_step(&self, slot: &str, opts: &Value) -> Result<Value, ApiError> {
+        self.inner.rl_step_impl(slot, opts).await
     }
 
-    pub async fn rl_observe(&self, slot: &str, opts: &Value, binary_frame: bool) -> Result<Value, ApiError> {
-        self.inner.rl_observe_impl(slot, opts, binary_frame).await
+    pub async fn rl_observe(&self, slot: &str, opts: &Value) -> Result<Value, ApiError> {
+        self.inner.rl_observe_impl(slot, opts).await
     }
 
-    pub async fn rl_batch(&self, ops: &[Value], binary_frame: bool) -> Value {
-        self.inner.rl_batch_impl(ops, binary_frame).await
+    pub async fn rl_batch(&self, ops: &[Value]) -> Value {
+        self.inner.rl_batch_impl(ops).await
     }
 
     pub fn rl_trajectory(&self, slot: &str) -> Value {
-        let s = slot.trim();
-        let rt = self
-            .inner
-            .rl_runtime
-            .lock()
-            .ok()
-            .and_then(|m| m.get(s).cloned());
-        match rt {
-            Some(ep) => json!({
-                "ok": true,
-                "slot": s,
-                "platform": ep.platform,
-                "episode_id": ep.episode_id,
-                "done": ep.done,
-                "count": ep.trajectory.len(),
-                "trajectory": ep.trajectory,
-            }),
-            None => json!({ "ok": true, "slot": s, "episode_id": "", "count": 0, "trajectory": [] }),
-        }
+        self.inner.rl_store.get_trajectory(slot)
     }
 
     pub fn rl_stats(&self) -> Value {
-        let mut v = self.inner.rl_store.get_stats();
-        if let Some(obj) = v.as_object_mut() {
-            obj.insert("batches".into(), json!(self.inner.rl_batches.load(Ordering::Relaxed)));
-        }
-        v
+        self.inner.rl_store.get_stats()
     }
 
     pub fn clear_rl_slot(&self, slot: &str) {
-        let s = slot.trim();
-        if let Ok(mut m) = self.inner.rl_runtime.lock() {
-            m.remove(s);
-        }
-        self.inner.rl_store.clear_slot(s);
+        self.inner.rl_store.clear_slot(slot);
     }
 
     pub fn list_android_legacy_slots(&self) -> Vec<AndroidSlotSpec> {
@@ -2221,7 +2012,6 @@ impl VmFleetManager {
                 id: p.id.clone(),
                 slot: p.slot.clone(),
                 avd: p.id.clone(),
-                adb_port: p.adb_port,
                 grpc_port: p.grpc_port,
                 serial: format!("emulator-{}", p.adb_port),
                 width: 540,
@@ -2328,7 +2118,7 @@ impl FleetInner {
                 };
                 let xfmt = if fmt == "jpeg" { "jpeg" } else { "png" };
                 let buf = driver
-                    .screenshot(phone, xfmt)
+                    .screenshot(phone, xfmt, settle)
                     .await
                     .map_err(|e| ApiError::new(502, "screenshot_failed", e))?;
                 let transport = if driver.has_hub() { "x86sim-hub-mcp" } else { "x86sim-cli" };
@@ -2652,10 +2442,6 @@ impl FleetInner {
             }
         }
         Ok(frame)
-    }
-
-    fn invalidate(&self, slot: &str) {
-        self.invalidate_frame_cache(slot);
     }
 
     async fn fetch_som_elements(
@@ -3468,7 +3254,6 @@ impl FleetInner {
         &self,
         slot: &str,
         t: &SlotTarget,
-        method: &str,
         route: &str,
         body: Option<&Value>,
         timeout_ms: u64,
@@ -4449,7 +4234,7 @@ impl FleetInner {
             "exec" => {
                 let command = payload_str(payload, "command");
                 if let Some(r) = self
-                    .linux_desktop_call(slot, t, "POST", "/exec", Some(&json!({ "command": command })), 25_000)
+                    .linux_desktop_call(slot, t, "/exec", Some(&json!({ "command": command })), 25_000)
                     .await
                 {
                     return Ok(r);
@@ -4466,7 +4251,7 @@ impl FleetInner {
             "snapshot" => {
                 let mx = (payload_f64(payload, "max").unwrap_or(80.0).trunc() as i64).clamp(5, 200);
                 if let Some(snap) = self
-                    .linux_desktop_call(slot, t, "GET", &format!("/snapshot?max={mx}"), None, 12_000)
+                    .linux_desktop_call(slot, t, &format!("/snapshot?max={mx}"), None, 12_000)
                     .await
                 {
                     return Ok(snap);
@@ -4474,7 +4259,7 @@ impl FleetInner {
                 ui(vec!["snapshot".into(), "--max".into(), mx.to_string()]).await
             }
             "foreground" => {
-                if let Some(fg) = self.linux_desktop_call(slot, t, "GET", "/foreground", None, 12_000).await {
+                if let Some(fg) = self.linux_desktop_call(slot, t, "/foreground", None, 12_000).await {
                     return Ok(fg);
                 }
                 ui(vec!["foreground".into()]).await
@@ -4484,7 +4269,7 @@ impl FleetInner {
                 let requested = payload_limit_usize(payload, 100).unwrap_or(25) as i64;
                 let ln = (if filter.is_empty() { requested } else { 100 }).clamp(1, 100);
                 if let Some(r) = self
-                    .linux_desktop_call(slot, t, "GET", &format!("/logs?lines={ln}"), None, 12_000)
+                    .linux_desktop_call(slot, t, &format!("/logs?lines={ln}"), None, 12_000)
                     .await
                 {
                     return Ok(r);
@@ -4492,20 +4277,20 @@ impl FleetInner {
                 ui(vec!["logs".into(), "--lines".into(), ln.to_string()]).await
             }
             "apps" => {
-                if let Some(r) = self.linux_desktop_call(slot, t, "GET", "/apps", None, 12_000).await {
+                if let Some(r) = self.linux_desktop_call(slot, t, "/apps", None, 12_000).await {
                     if r.get("ok").and_then(Value::as_bool) == Some(true)
                         && r.get("apps").map(Value::is_array).unwrap_or(false)
                     {
                         return Ok(r);
                     }
                 }
-                if let Some(r) = self.linux_desktop_call(slot, t, "GET", "/processes", None, 12_000).await {
+                if let Some(r) = self.linux_desktop_call(slot, t, "/processes", None, 12_000).await {
                     return Ok(r);
                 }
                 ui(vec!["apps".into()]).await
             }
             "processes" => {
-                if let Some(r) = self.linux_desktop_call(slot, t, "GET", "/processes", None, 12_000).await {
+                if let Some(r) = self.linux_desktop_call(slot, t, "/processes", None, 12_000).await {
                     return Ok(r);
                 }
                 ui(vec!["processes".into()]).await
@@ -4515,7 +4300,7 @@ impl FleetInner {
                 let text = payload_str(payload, "text");
                 if c_act == "set" {
                     if let Some(r) = self
-                        .linux_desktop_call(slot, t, "POST", "/clipboard", Some(&json!({ "text": text })), 12_000)
+                        .linux_desktop_call(slot, t, "/clipboard", Some(&json!({ "text": text })), 12_000)
                         .await
                     {
                         return Ok(r);
@@ -4523,7 +4308,7 @@ impl FleetInner {
                     let b64 = b64_encode(text.as_bytes());
                     ui(vec!["clipboard-set".into(), "--text-b64".into(), b64]).await
                 } else {
-                    if let Some(r) = self.linux_desktop_call(slot, t, "GET", "/clipboard", None, 12_000).await {
+                    if let Some(r) = self.linux_desktop_call(slot, t, "/clipboard", None, 12_000).await {
                         return Ok(r);
                     }
                     ui(vec!["clipboard-get".into()]).await
@@ -4543,7 +4328,6 @@ impl FleetInner {
                     .linux_desktop_call(
                         slot,
                         t,
-                        "POST",
                         "/launch",
                         Some(&json!({ "app": app, "url": url, "args": args_arr })),
                         12_000,
@@ -4573,7 +4357,7 @@ impl FleetInner {
                 let xi = xv.round() as i64;
                 let yi = yv.round() as i64;
                 let body = json!({ "action": "click", "x": xi, "y": yi, "button": button, "count": 1 });
-                if let Some(direct) = self.linux_desktop_call(slot, t, "POST", "/input", Some(&body), 12_000).await {
+                if let Some(direct) = self.linux_desktop_call(slot, t, "/input", Some(&body), 12_000).await {
                     return Ok(direct);
                 }
                 match ui(vec![
@@ -4607,7 +4391,6 @@ impl FleetInner {
                     .linux_desktop_call(
                         slot,
                         t,
-                        "POST",
                         "/input",
                         Some(&json!({ "action": "double_click", "x": xi, "y": yi, "button": button, "count": 2 })),
                         12_000,
@@ -4636,7 +4419,6 @@ impl FleetInner {
                     .linux_desktop_call(
                         slot,
                         t,
-                        "POST",
                         "/input",
                         Some(&json!({ "action": "right_click", "x": xi, "y": yi, "button": "right", "count": 1 })),
                         12_000,
@@ -4668,7 +4450,6 @@ impl FleetInner {
                     .linux_desktop_call(
                         slot,
                         t,
-                        "POST",
                         "/input",
                         Some(&json!({ "action": "drag", "x": dx1, "y": dy1, "x2": dx2, "y2": dy2, "button": button, "steps": steps })),
                         12_000,
@@ -4705,7 +4486,6 @@ impl FleetInner {
                         .linux_desktop_call(
                             slot,
                             t,
-                            "POST",
                             "/input",
                             Some(&json!({ "action": "drag", "x": dx1, "y": dy1, "x2": dx2, "y2": dy2, "button": button, "steps": steps })),
                             12_000,
@@ -4735,7 +4515,7 @@ impl FleetInner {
             "type" => {
                 let text = payload_str(payload, "text");
                 if let Some(direct) = self
-                    .linux_desktop_call(slot, t, "POST", "/input", Some(&json!({ "action": "type", "text": text })), 12_000)
+                    .linux_desktop_call(slot, t, "/input", Some(&json!({ "action": "type", "text": text })), 12_000)
                     .await
                 {
                     return Ok(direct);
@@ -4746,7 +4526,7 @@ impl FleetInner {
             "key" => {
                 let key = payload_str(payload, "key");
                 if let Some(direct) = self
-                    .linux_desktop_call(slot, t, "POST", "/input", Some(&json!({ "action": "key", "key": key })), 12_000)
+                    .linux_desktop_call(slot, t, "/input", Some(&json!({ "action": "key", "key": key })), 12_000)
                     .await
                 {
                     return Ok(direct);
@@ -4767,7 +4547,6 @@ impl FleetInner {
                     .linux_desktop_call(
                         slot,
                         t,
-                        "POST",
                         "/input",
                         Some(&json!({ "action": "hotkey", "keys": combo })),
                         12_000,
@@ -4789,7 +4568,7 @@ impl FleetInner {
                 };
                 if b == "home" {
                     if let Some(direct) = self
-                        .linux_desktop_call(slot, t, "POST", "/input", Some(&json!({ "action": "hotkey", "keys": "ctrl+alt+d" })), 12_000)
+                        .linux_desktop_call(slot, t, "/input", Some(&json!({ "action": "hotkey", "keys": "ctrl+alt+d" })), 12_000)
                         .await
                     {
                         return Ok(direct);
@@ -4798,7 +4577,7 @@ impl FleetInner {
                 }
                 if b == "back" {
                     if let Some(direct) = self
-                        .linux_desktop_call(slot, t, "POST", "/input", Some(&json!({ "action": "hotkey", "keys": "alt+left" })), 12_000)
+                        .linux_desktop_call(slot, t, "/input", Some(&json!({ "action": "hotkey", "keys": "alt+left" })), 12_000)
                         .await
                     {
                         return Ok(direct);
@@ -4806,7 +4585,7 @@ impl FleetInner {
                     return ui(vec!["hotkey".into(), "--keys".into(), "alt+left".into()]).await;
                 }
                 if let Some(direct) = self
-                    .linux_desktop_call(slot, t, "POST", "/input", Some(&json!({ "action": "key", "key": "super" })), 12_000)
+                    .linux_desktop_call(slot, t, "/input", Some(&json!({ "action": "key", "key": "super" })), 12_000)
                     .await
                 {
                     return Ok(direct);
@@ -4814,7 +4593,7 @@ impl FleetInner {
                 ui(vec!["key".into(), "--key".into(), "super".into()]).await
             }
             "network" => {
-                if let Some(r) = self.linux_desktop_call(slot, t, "GET", "/network", None, 12_000).await {
+                if let Some(r) = self.linux_desktop_call(slot, t, "/network", None, 12_000).await {
                     if r.get("ok").and_then(Value::as_bool) == Some(true)
                         && r.get("connections").map(Value::is_array).unwrap_or(false)
                     {
@@ -4856,7 +4635,6 @@ impl FleetInner {
             .linux_desktop_call(
                 slot,
                 t,
-                "POST",
                 "/input",
                 Some(&json!({ "action": "scroll", "x": sx, "y": sy, "direction": sdir, "amount": samt })),
                 12_000,
@@ -5450,7 +5228,7 @@ impl FleetInner {
             }
             SlotTarget::Linux { ssh_port, ssh_user, .. } => {
                 if let Some(r) = self
-                    .linux_desktop_call(slot, t, "POST", "/exec", Some(&json!({ "command": command })), 25_000)
+                    .linux_desktop_call(slot, t, "/exec", Some(&json!({ "command": command })), 25_000)
                     .await
                 {
                     return Ok(r);
@@ -5762,7 +5540,6 @@ impl FleetInner {
                         .linux_desktop_call(
                             slot,
                             t,
-                            "POST",
                             "/file/push",
                             Some(&json!({ "remote_path": remote_path, "content_base64": b64 })),
                             25_000,
@@ -5888,7 +5665,6 @@ impl FleetInner {
                     .linux_desktop_call(
                         slot,
                         t,
-                        "POST",
                         "/file/pull",
                         Some(&json!({ "remote_path": remote_path })),
                         25_000,
@@ -6631,19 +6407,16 @@ impl FleetInner {
         let started_ms = now_ms();
         let inner = self.clone();
         let slot_c = slot.to_string();
-        let out_c = out_path.clone();
         let frames_c = frames.clone();
         let handle = tokio::spawn(run_recorder_task(
             inner,
             slot_c,
-            out_c,
             clean_fps,
             max_sec,
             first.buffer,
             frames_c,
             child,
             stop_rx,
-            started_ms,
         ));
         let rec = Arc::new(ActiveRecorder {
             out_path: out_path.clone(),
@@ -6704,15 +6477,13 @@ fn posix_dirname(p: &str) -> String {
 async fn run_recorder_task(
     inner: Arc<FleetInner>,
     slot: String,
-    out_path: PathBuf,
     fps: u32,
     max_secs: u64,
     first_frame: Vec<u8>,
     frames: Arc<AtomicU64>,
     mut child: tokio::process::Child,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
-    started_ms: u64,
-) -> RecorderSummary {
+) {
     let mut stdin = child.stdin.take();
     if let Some(si) = &mut stdin {
         if tokio::io::AsyncWriteExt::write_all(si, &first_frame).await.is_ok() {
@@ -6757,7 +6528,6 @@ async fn run_recorder_task(
             let _ = child.kill().await;
         }
     }
-    RecorderSummary { out_path, frames: frames.load(Ordering::Relaxed), fps, started_ms }
 }
 
 // ---------------------------------------------------------------------------
@@ -6886,8 +6656,6 @@ impl FleetInner {
         payload: &Value,
     ) -> Result<Value, ApiError> {
         let action = payload_str(payload, "action");
-        let subaction = payload_str(payload, "subaction");
-        let mode = payload_str(payload, "mode");
         let pkg_name = {
             let mut p = payload_str(payload, "package");
             if p.is_empty() { p = payload_str(payload, "bundle_id"); }
@@ -7292,9 +7060,7 @@ impl FleetInner {
                 }
             }
             if let Some(obj) = res.as_object_mut() {
-                let ev = Value::Object(effect);
-                obj.insert("effect".into(), ev.clone());
-                obj.insert("observation".into(), ev);
+                obj.insert("effect".into(), Value::Object(effect));
             }
         }
         Ok(res)
@@ -7403,24 +7169,8 @@ impl FleetInner {
 // Unified multi-OS RL VecEnv (backed by RlEnvStore / Cairn Z3)
 // ---------------------------------------------------------------------------
 
-fn default_rl_cfg() -> RlCfg {
-    RlCfg {
-        obs_mode: "hybrid".into(),
-        format: "png".into(),
-        width: 0,
-        height: 0,
-        som: false,
-        max_steps: 30,
-        max_stale_steps: 6,
-        step_penalty: -0.01,
-        terminal_reward: 1.0,
-        verify: None,
-        max_elements: 80,
-    }
-}
-
 fn merge_rl_cfg(base: Option<RlCfg>, opts: &Value) -> RlCfg {
-    let mut cfg = base.unwrap_or_else(default_rl_cfg);
+    let mut cfg = base.unwrap_or_default();
     if let Some(v) = opts.get("obs_mode").and_then(Value::as_str) {
         if !v.trim().is_empty() {
             cfg.obs_mode = v.trim().to_lowercase();
@@ -7490,7 +7240,6 @@ impl FleetInner {
         self: &Arc<Self>,
         slot: &str,
         cfg: &RlCfg,
-        _binary_frame: bool,
     ) -> Result<Value, ApiError> {
         let mode = cfg.obs_mode.to_lowercase();
         let need_frame = matches!(mode.as_str(), "hybrid" | "vision" | "rgb888");
@@ -7576,7 +7325,6 @@ impl FleetInner {
         self: &Arc<Self>,
         slot: &str,
         opts: &Value,
-        binary_frame: bool,
     ) -> Result<Value, ApiError> {
         let s = slot.trim().to_string();
         let t = resolve_slot_target(&self.config, &s)?;
@@ -7609,48 +7357,13 @@ impl FleetInner {
             .ok();
         }
         let cfg = merge_rl_cfg(None, opts);
-        let obs = self.observe_slot_inner(&s, &cfg, binary_frame).await?;
+        let obs = self.observe_slot_inner(&s, &cfg).await?;
         let baseline_captured = baseline_val
             .as_ref()
             .map(|b| b.get("ok").and_then(Value::as_bool) == Some(true))
             .unwrap_or(false);
-        let baseline_struct = if baseline_captured {
-            self.slot_baselines
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&s).cloned())
-        } else {
-            None
-        };
-        let episode_id = self.rl_store.reset_episode(
-            &s,
-            t.platform(),
-            cfg.max_steps,
-            &cfg.obs_mode,
-            baseline_struct.clone(),
-        );
-        let last_hash = obs
-            .get("frame_hash")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let rt = RlRuntime {
-            episode_id: episode_id.clone(),
-            slot: s.clone(),
-            platform: t.platform().to_string(),
-            cfg,
-            step: 0,
-            done: false,
-            stale_steps: 0,
-            last_frame_hash: last_hash,
-            baseline: baseline_struct,
-            trajectory: Vec::new(),
-            max_trajectory_steps: 200,
-        };
-        self.rl_runtime
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(s.clone(), rt);
+        let last_hash = obs.get("frame_hash").and_then(Value::as_str).unwrap_or("");
+        let episode_id = self.rl_store.reset_episode(&s, t.platform(), cfg, last_hash);
         let restored_checkpoint = if restored.is_some() { json!(checkpoint) } else { Value::Null };
         Ok(json!({
             "ok": true,
@@ -7669,40 +7382,11 @@ impl FleetInner {
         self: &Arc<Self>,
         slot: &str,
         opts: &Value,
-        binary_frame: bool,
     ) -> Result<Value, ApiError> {
         let s = slot.trim().to_string();
-        let ep = self
-            .rl_runtime
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&s).cloned())
-            .ok_or_else(|| {
-                ApiError::conflict(
-                    "episode_not_started",
-                    format!("episode not initialized for {s}; call reset first"),
-                )
-                .with_extra(json!({ "slot": s }))
-            })?;
-        if ep.done {
-            return Err(
-                ApiError::conflict("episode_done", format!("episode already done for {s}; call reset"))
-                    .with_extra(json!({ "slot": s })),
-            );
-        }
+        let _ = self.rl_store.begin_step(&s)?;
         let _guard = self.acquire_inflight(&s)?;
-        if let Err(e) = self.rl_store.check_step_allowed(&s) {
-            return Err(match e.code.as_str() {
-                "episode_done" => ApiError::conflict("episode_done", format!("episode already done for {s}; call reset"))
-                    .with_extra(json!({ "slot": s })),
-                "episode_not_reset" => ApiError::conflict(
-                    "episode_not_started",
-                    format!("episode not initialized for {s}; call reset first"),
-                )
-                .with_extra(json!({ "slot": s })),
-                _ => e,
-            });
-        }
+        let ctx = self.rl_store.begin_step(&s)?;
         let flat_opts = normalize_rl_step_payload(opts);
         let act_name = payload_str(&flat_opts, "action").trim().to_lowercase();
         if act_name.is_empty() {
@@ -7723,22 +7407,25 @@ impl FleetInner {
             }
             json!({ "ok": true, "action": act_name })
         };
-        let obs = self.observe_slot_inner(&s, &ep.cfg, binary_frame).await?;
-        let hash = obs.get("frame_hash").and_then(Value::as_str).unwrap_or("").to_string();
-        let mut stale_steps = ep.stale_steps;
-        if !hash.is_empty() && !ep.last_frame_hash.is_empty() && hash == ep.last_frame_hash && !agent_done && !need_human {
-            stale_steps += 1;
+        let obs = self.observe_slot_inner(&s, &ctx.cfg).await?;
+        let hash = obs.get("frame_hash").and_then(Value::as_str).unwrap_or("");
+        let stale_steps = if !hash.is_empty()
+            && !ctx.last_frame_hash.is_empty()
+            && hash == ctx.last_frame_hash
+            && !agent_done
+            && !need_human
+        {
+            ctx.stale_steps + 1
         } else {
-            stale_steps = 0;
-        }
-        let last_hash = if hash.is_empty() { ep.last_frame_hash.clone() } else { hash.clone() };
+            0
+        };
         let mut verify_res: Option<Value> = None;
         let mut crash_detected = false;
         let mut anr_detected = false;
         let verify_cfg = flat_opts
             .get("verify")
             .filter(|v| v.is_object())
-            .or_else(|| ep.cfg.verify.as_ref().filter(|v| v.is_object()));
+            .or_else(|| ctx.cfg.verify.as_ref().filter(|v| v.is_object()));
         if agent_done {
             if let Some(vcfg) = verify_cfg {
                 let mut vp = vcfg.as_object().cloned().unwrap_or_default();
@@ -7749,97 +7436,38 @@ impl FleetInner {
                 verify_res = Some(vres);
             }
         }
-        let rec = self
-            .rl_store
-            .record_step(
-                &s,
-                &flat_opts,
-                verify_res.as_ref(),
-                json!({
-                    "crash_detected": crash_detected,
-                    "anr_detected": anr_detected,
-                    "stale_steps": stale_steps,
-                    "max_stale_steps": ep.cfg.max_stale_steps,
-                }),
-            )
-            .map_err(|e| match e.code.as_str() {
-                "episode_not_reset" => ApiError::conflict(
-                    "episode_not_started",
-                    format!("episode not initialized for {s}; call reset first"),
-                )
-                .with_extra(json!({ "slot": s })),
-                "episode_done" => ApiError::conflict("episode_done", format!("episode already done for {s}; call reset"))
-                    .with_extra(json!({ "slot": s })),
-                _ => e,
-            })?;
-        let allow_terminal = rec
-            .get("reward_breakdown")
-            .and_then(|b| b.get("terminal_reward"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
-            > 0.5;
-        let done = rec.get("done").and_then(Value::as_bool).unwrap_or(false);
-        let truncated = rec.get("truncated").and_then(Value::as_bool).unwrap_or(false);
-        let outcome = rec
-            .get("outcome")
-            .and_then(Value::as_str)
-            .unwrap_or("continue")
-            .to_string();
-        let terminal_reward = if allow_terminal && outcome == "terminated_success" {
-            ep.cfg.terminal_reward
-        } else {
-            0.0
-        };
-        let step_penalty = ep.cfg.step_penalty;
-        let reward = ((terminal_reward + step_penalty) * 10_000.0).round() / 10_000.0;
-        let step_num = rec
-            .get("step")
-            .and_then(Value::as_i64)
-            .unwrap_or(ep.step as i64 + 1) as i32;
-        {
-            let mut map = self.rl_runtime.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cur) = map.get_mut(&s) {
-                cur.step = step_num;
-                cur.done = done;
-                cur.stale_steps = stale_steps;
-                cur.last_frame_hash = last_hash.clone();
-                if cur.trajectory.len() < cur.max_trajectory_steps {
-                    cur.trajectory.push(json!({
-                        "step": step_num,
-                        "action": act_name,
-                        "reward": reward,
-                        "done": done,
-                        "outcome": outcome,
-                        "frame_hash": hash
-                    }));
-                }
-            }
-        }
+        let rec = self.rl_store.record_step(
+            &s,
+            &flat_opts,
+            verify_res.as_ref(),
+            json!({
+                "crash_detected": crash_detected,
+                "anr_detected": anr_detected,
+                "stale_steps": stale_steps,
+                "max_stale_steps": ctx.cfg.max_stale_steps,
+                "frame_hash": hash,
+            }),
+        )?;
         let mut info = Map::new();
         info.insert("action_result".into(), action_res);
         info.insert("stale_steps".into(), json!(stale_steps));
         info.insert("cairn_verified".into(), json!(true));
-        info.insert(
-            "reward_breakdown".into(),
-            json!({ "step_penalty": step_penalty, "terminal_reward": terminal_reward }),
-        );
+        if let Some(rb) = rec.get("reward_breakdown") {
+            info.insert("reward_breakdown".into(), rb.clone());
+        }
         if let Some(v) = verify_res {
             info.insert("verify".into(), v);
         }
-        let episode_id = rec
-            .get("episode_id")
-            .cloned()
-            .unwrap_or_else(|| json!(ep.episode_id));
         Ok(json!({
             "ok": true,
-            "episode_id": episode_id,
+            "episode_id": rec.get("episode_id").cloned().unwrap_or_else(|| json!("")),
             "slot": s,
-            "platform": ep.platform,
-            "step": step_num,
-            "reward": reward,
-            "done": done,
-            "truncated": truncated,
-            "outcome": outcome,
+            "platform": rec.get("platform").cloned().unwrap_or_else(|| json!("")),
+            "step": rec.get("step").cloned().unwrap_or_else(|| json!(0)),
+            "reward": rec.get("reward").cloned().unwrap_or_else(|| json!(0.0)),
+            "done": rec.get("done").cloned().unwrap_or_else(|| json!(false)),
+            "truncated": rec.get("truncated").cloned().unwrap_or_else(|| json!(false)),
+            "outcome": rec.get("outcome").cloned().unwrap_or_else(|| json!("continue")),
             "obs": obs,
             "info": Value::Object(info)
         }))
@@ -7849,24 +7477,19 @@ impl FleetInner {
         self: &Arc<Self>,
         slot: &str,
         opts: &Value,
-        binary_frame: bool,
     ) -> Result<Value, ApiError> {
         let s = slot.trim().to_string();
         let t = resolve_slot_target(&self.config, &s)?;
         if let Some(e) = remote_err_for_target(&t) {
             return Err(e);
         }
-        let rt = self
-            .rl_runtime
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&s).cloned());
-        let (episode_id, step) = match &rt {
-            Some(ep) => (ep.episode_id.clone(), ep.step),
-            None => (String::new(), 0),
+        let meta = self.rl_store.episode_meta(&s);
+        let (episode_id, step, base_cfg) = match meta {
+            Some((id, st, cfg)) => (id, st, Some(cfg)),
+            None => (String::new(), 0, None),
         };
-        let cfg = merge_rl_cfg(rt.as_ref().map(|ep| ep.cfg.clone()), opts);
-        let obs = self.observe_slot_inner(&s, &cfg, binary_frame).await?;
+        let cfg = merge_rl_cfg(base_cfg, opts);
+        let obs = self.observe_slot_inner(&s, &cfg).await?;
         Ok(json!({
             "ok": true,
             "slot": s,
@@ -7880,7 +7503,6 @@ impl FleetInner {
     async fn rl_batch_impl(
         self: &Arc<Self>,
         ops: &[Value],
-        binary_frame: bool,
     ) -> Value {
         if ops.is_empty() || ops.len() > 32 {
             return json!({
@@ -7905,7 +7527,7 @@ impl FleetInner {
                 });
             }
         }
-        self.rl_batches.fetch_add(1, Ordering::Relaxed);
+        self.rl_store.record_batch();
         let n = ops.len();
         let mut set: tokio::task::JoinSet<(usize, Value)> = tokio::task::JoinSet::new();
         for (idx, item) in ops.iter().enumerate() {
@@ -7916,9 +7538,9 @@ impl FleetInner {
                 let op_raw = payload_str(&item, "op");
                 let op = if op_raw.is_empty() { "step".to_string() } else { op_raw.to_lowercase() };
                 let res = match op.as_str() {
-                    "reset" => inner.rl_reset_impl(&s, &item, binary_frame).await,
-                    "observe" => inner.rl_observe_impl(&s, &item, binary_frame).await,
-                    "step" => inner.rl_step_impl(&s, &item, binary_frame).await,
+                    "reset" => inner.rl_reset_impl(&s, &item).await,
+                    "observe" => inner.rl_observe_impl(&s, &item).await,
+                    "step" => inner.rl_step_impl(&s, &item).await,
                     other => Err(ApiError::bad_request(
                         "invalid_action",
                         format!("unsupported RL batch op: {other}"),
@@ -8105,19 +7727,23 @@ mod tests {
             }
             other => panic!("unexpected target: {other:?}"),
         }
-        match resolve_slot_target(&cfg, "linux-11").unwrap() {
-            SlotTarget::Linux { vmid, ssh_port, is_host_vm, role, .. } => {
-                assert_eq!(vmid, 11);
-                assert_eq!(ssh_port, 22211);
-                assert!(!is_host_vm);
-                assert!(role.is_empty());
+        let linux11 = resolve_slot_target(&cfg, "linux-11").unwrap();
+        match &linux11 {
+            SlotTarget::Linux { vmid, ssh_port, role, .. } => {
+                assert_eq!(*vmid, 11);
+                assert_eq!(*ssh_port, 22211);
+                assert!(!linux11.is_host_vm());
+                assert_eq!(*role, LinuxSlotRole::Guest);
+                assert!(linux11.role().is_empty());
             }
             other => panic!("unexpected target: {other:?}"),
         }
-        match resolve_slot_target(&cfg, "linux-13").unwrap() {
-            SlotTarget::Linux { is_host_vm, role, .. } => {
-                assert!(is_host_vm);
-                assert_eq!(role, "HOSTS_4x_IOS27");
+        let linux13 = resolve_slot_target(&cfg, "linux-13").unwrap();
+        match &linux13 {
+            SlotTarget::Linux { role, .. } => {
+                assert!(linux13.is_host_vm());
+                assert_eq!(*role, LinuxSlotRole::ProtectedHost("HOSTS_4x_IOS27".into()));
+                assert_eq!(linux13.role(), "HOSTS_4x_IOS27");
             }
             other => panic!("unexpected target: {other:?}"),
         }
@@ -8262,8 +7888,12 @@ mod tests {
             assert_eq!(v["som"], true);
             assert_eq!(v["cairn_verify"], true);
             let actions = v["actions"].as_array().expect("actions array");
+            assert!(actions.iter().any(|a| a == "capabilities"));
             assert!(actions.iter().any(|a| a == "screenshot"));
             assert!(actions.iter().any(|a| a == "snapshot"));
+            if platform == "macos" {
+                assert!(actions.iter().any(|a| a == "location"));
+            }
             assert!(v["viewport"]["width"].as_u64().unwrap_or(0) > 0);
         }
         let host = mgr.get_capabilities(Some("linux-13"));
@@ -8279,26 +7909,23 @@ mod tests {
         let mgr = VmFleetManager::new(cfg);
 
         let dup = mgr
-            .rl_batch(
-                &[
-                    json!({ "slot": "android-a1", "op": "reset" }),
-                    json!({ "slot": "android-a1", "op": "step", "action": "wait" }),
-                ],
-                false,
-            )
+            .rl_batch(&[
+                json!({ "slot": "android-a1", "op": "reset" }),
+                json!({ "slot": "android-a1", "op": "step", "action": "wait" }),
+            ])
             .await;
         assert_eq!(dup["ok"], false);
         assert_eq!(dup["status"], 400);
         assert_eq!(dup["error"], "duplicate_slot_in_batch");
         assert_eq!(dup["slot"], "android-a1");
 
-        let empty = mgr.rl_batch(&[], false).await;
+        let empty = mgr.rl_batch(&[]).await;
         assert_eq!(empty["ok"], false);
         assert_eq!(empty["status"], 400);
         assert_eq!(empty["error"], "invalid_batch");
 
         let missing = mgr
-            .rl_batch(&[json!({ "slot": " ", "op": "reset" })], false)
+            .rl_batch(&[json!({ "slot": " ", "op": "reset" })])
             .await;
         assert_eq!(missing["ok"], false);
         assert_eq!(missing["error"], "invalid_slot");
@@ -8306,7 +7933,7 @@ mod tests {
         let too_many: Vec<Value> = (0..33)
             .map(|i| json!({ "slot": format!("android-a{i}") }))
             .collect();
-        let many = mgr.rl_batch(&too_many, false).await;
+        let many = mgr.rl_batch(&too_many).await;
         assert_eq!(many["ok"], false);
         assert_eq!(many["error"], "invalid_batch");
 
@@ -8329,11 +7956,11 @@ mod tests {
         assert_eq!(unknown.code, "invalid_slot");
 
         let not_started = mgr
-            .rl_step("android-a1", &json!({ "action": "wait", "ms": 10 }), false)
+            .rl_step("android-a1", &json!({ "action": "wait", "ms": 10 }))
             .await
             .unwrap_err();
         assert_eq!(not_started.status, 409);
-        assert_eq!(not_started.code, "episode_not_started");
+        assert_eq!(not_started.code, "episode_not_reset");
     }
 
     #[tokio::test]
@@ -8374,14 +8001,12 @@ mod tests {
     }
 
     #[test]
-    fn x86_target_not_found_and_busy_cpu_threshold_invariants() {
+    fn x86_target_not_found_error_matching() {
         assert!(is_x86_target_not_found_error(
             "nothing on screen matches \"MissingBtn\" (the home screen shows Page 1 of 2)"
         ));
         assert!(is_x86_target_not_found_error("No element matches target"));
         assert!(!is_x86_target_not_found_error("hub connection refused"));
-        assert_eq!(BUSY_CPU_THRESHOLD_PCT, 120.0);
-        assert_eq!(STATUS_MAX_STALE_MS, 30_000);
     }
 
     #[test]
@@ -8427,25 +8052,25 @@ mod tests {
 
         // 5-OS apps contract: every platform exposes platform, apps[], and count without dropping native fields.
         let mut android_apps = json!({"ok": true, "platform": "android", "count": 2, "packages": ["com.a", "com.b"]});
-        normalize_apps_value(&mut android_apps, "android");
+        normalize_apps_value_opts(&mut android_apps, "android", "", "", None);
         assert_eq!(android_apps["count"], 2);
         assert_eq!(android_apps["packages"].as_array().unwrap().len(), 2);
         assert_eq!(android_apps["apps"][0]["package"], "com.a");
 
         let mut ios_apps = json!({"ok": true, "phone": "ios-1", "count": 1, "apps": [{"name": "Settings"}]});
-        normalize_apps_value(&mut ios_apps, "ios");
+        normalize_apps_value_opts(&mut ios_apps, "ios", "", "", None);
         assert_eq!(ios_apps["platform"], "ios");
         assert_eq!(ios_apps["count"], 1);
 
         let mut win_apps = json!({"ok": true, "gui": [{"name": "explorer", "pid": 42}], "gui_count": 1, "top": [{"name": "svchost", "pid": 1}]});
-        normalize_apps_value(&mut win_apps, "windows");
+        normalize_apps_value_opts(&mut win_apps, "windows", "", "", None);
         assert_eq!(win_apps["platform"], "windows");
         assert_eq!(win_apps["count"], 1);
         assert_eq!(win_apps["apps"][0]["name"], "explorer");
         assert_eq!(win_apps["gui_count"], 1);
 
         let mut linux_apps = json!({"ok": true, "top": [{"name": "xfdesktop", "pid": 735}, {"name": "Xorg", "pid": 601}]});
-        normalize_apps_value(&mut linux_apps, "linux");
+        normalize_apps_value_opts(&mut linux_apps, "linux", "", "", None);
         assert_eq!(linux_apps["platform"], "linux");
         assert_eq!(linux_apps["count"], 2);
         assert_eq!(linux_apps["apps"][0]["name"], "xfdesktop");
@@ -8457,7 +8082,7 @@ mod tests {
             "gui_count": 2,
             "top": [{"pid": 6520, "name": "explorer", "title": ""}, {"pid": 3416, "name": "svchost", "title": ""}]
         });
-        normalize_processes_value(&mut win_procs, "windows");
+        normalize_processes_value_opts(&mut win_procs, "windows", "", None);
         assert_eq!(win_procs["platform"], "windows");
         assert_eq!(win_procs["count"], 3);
         assert_eq!(win_procs["processes"][0]["name"], "notepad");
@@ -8469,7 +8094,7 @@ mod tests {
             "top": [{"pid": 601, "name": "Xorg"}],
             "windows": [{"pid": 601, "title": "Desktop"}, {"pid": 4242, "title": "Mousepad", "wm_class": "mousepad"}]
         });
-        normalize_processes_value(&mut linux_procs, "linux");
+        normalize_processes_value_opts(&mut linux_procs, "linux", "", None);
         assert_eq!(linux_procs["platform"], "linux");
         assert_eq!(linux_procs["count"], 2);
         assert_eq!(linux_procs["processes"][1]["wm_class"], "mousepad");
@@ -8481,7 +8106,7 @@ mod tests {
             "count": 2,
             "entries": ["info startup", "Exception Type: EXC_BAD_ACCESS (SIGSEGV)"]
         });
-        normalize_logs_value(&mut ios_logs, "ios");
+        normalize_logs_value_opts(&mut ios_logs, "ios", "", None);
         assert_eq!(ios_logs["platform"], "ios");
         assert_eq!(ios_logs["crashes"], 1);
         assert_eq!(ios_logs["count"], 2);
@@ -8492,31 +8117,31 @@ mod tests {
             "crashes": 0,
             "entries": ["2027-01-02T07:00:00Z ok", "2027-01-02T07:01:00Z done"]
         });
-        normalize_logs_value(&mut linux_stale_count_logs, "linux");
+        normalize_logs_value_opts(&mut linux_stale_count_logs, "linux", "", None);
         assert_eq!(linux_stale_count_logs["platform"], "linux");
         assert_eq!(linux_stale_count_logs["count"], 2);
 
         // 5-OS network contract: Windows parses PowerShell JSON string (array & single object), Linux splits lines, iOS empty notice -> [].
         let mut win_net = json!({"ok": true, "platform": "windows", "connections": "[{\"LocalPort\":49678,\"RemotePort\":443}]"});
-        normalize_network_value(&mut win_net, "windows");
+        normalize_network_value_opts(&mut win_net, "windows", "", None);
         assert_eq!(win_net["count"], 1);
         assert_eq!(win_net["connections"][0]["RemotePort"], 443);
 
         let mut win_net_single = json!({"ok": true, "connections": "{\"LocalPort\":1234,\"RemotePort\":80}"});
-        normalize_network_value(&mut win_net_single, "windows");
+        normalize_network_value_opts(&mut win_net_single, "windows", "", None);
         assert_eq!(win_net_single["platform"], "windows");
         assert_eq!(win_net_single["count"], 1);
         assert_eq!(win_net_single["connections"][0]["LocalPort"], 1234);
 
         let mut ios_net = json!({"ok": true, "phone": "ios-1", "output": "no requests (capture is off: net_capture)"});
-        normalize_network_value(&mut ios_net, "ios");
+        normalize_network_value_opts(&mut ios_net, "ios", "", None);
         assert_eq!(ios_net["platform"], "ios");
         assert_eq!(ios_net["count"], 0);
         assert_eq!(ios_net["connections"].as_array().unwrap().len(), 0);
         assert!(ios_net["output"].as_str().unwrap().starts_with("no requests"));
 
         let mut linux_net = json!({"ok": true, "connections": "0 0 10.0.2.15:17711 10.0.2.2:55794\n0 0 10.0.2.15:22 10.0.2.2:41000"});
-        normalize_network_value(&mut linux_net, "linux");
+        normalize_network_value_opts(&mut linux_net, "linux", "", None);
         assert_eq!(linux_net["platform"], "linux");
         assert_eq!(linux_net["count"], 2);
 
@@ -8534,7 +8159,7 @@ mod tests {
         let stale_report = FleetStatusReport {
             ok: true,
             timestamp: "2020-01-01T00:00:00Z".into(),
-            leases_file: mgr.config().leases_file.clone(),
+            leases_file: mgr.inner.config.leases_file.clone(),
             platforms: VM_PLATFORMS.iter().map(|s| s.to_string()).collect(),
             summary: HashMap::new(),
             total: 0,

@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! Desktop KVM driver primitives for Windows 11 and Linux VMs.
 //!
 //! Mirrors `src/driver_desktop.mjs` and the desktop checkpoint / agent helpers in
@@ -11,7 +9,7 @@
 //! - `ssh_exec` / `probe_desktop_host`: host helpers.
 
 use crate::http_client::HttpPool;
-use crate::types::{now_iso, now_ms, read_agent_token, ApiError};
+use crate::types::{is_valid_checkpoint_name, now_iso, now_ms, read_agent_token, ApiError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -120,10 +118,6 @@ impl PersistentQmpClient {
         }
     }
 
-    pub fn sock_path(&self) -> &Path {
-        &self.sock_path
-    }
-
     /// Execute a QMP command. Returns the command's `return` payload. An `error`
     /// reply is surfaced as `Err`. Reconnects once on transport failure.
     pub async fn execute(&self, cmd: &str, args: Option<Value>) -> Result<Value, String> {
@@ -165,10 +159,6 @@ impl PersistentQmpClient {
 
     pub async fn cont(&self) -> Result<Value, String> {
         self.execute("cont", None).await
-    }
-
-    pub async fn system_powerdown(&self) -> Result<Value, String> {
-        self.execute("system_powerdown", None).await
     }
 
     /// QMP `screendump` to a PPM file; reads the PPM bytes and removes the temp file.
@@ -706,10 +696,6 @@ impl DesktopAgentClient {
         }
     }
 
-    pub fn cooldown_ms(&self) -> u64 {
-        self.cooldown_ms
-    }
-
     pub fn is_cooling(&self, slot: &str) -> bool {
         let now = now_ms();
         match self.cooldown.lock() {
@@ -820,14 +806,6 @@ impl Drop for SlotLock<'_> {
     fn drop(&mut self) {
         self.mgr.release_slot(&self.slot);
     }
-}
-
-fn is_valid_checkpoint_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 64 || name == "." || name == ".." {
-        return false;
-    }
-    name.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn instance_dir(vm_tools_dir: &Path, vmid: u16) -> PathBuf {
@@ -1531,7 +1509,6 @@ mod tests {
 
         client.stop().await.unwrap();
         client.cont().await.unwrap();
-        client.system_powerdown().await.unwrap();
         let key = client.send_key("Enter").await.unwrap();
         assert_eq!(key["key"], "enter");
         assert!(client.send_key("bad key!").await.is_err());
@@ -1550,7 +1527,6 @@ mod tests {
                 "bogus",
                 "stop",
                 "cont",
-                "system_powerdown",
                 "send-key",
                 "screendump"
             ]
@@ -1852,9 +1828,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_http_token_and_cooldown() {
-        assert_eq!(DIRECT_PORT_COOLDOWN_MS, 15_000);
         let default_client = DesktopAgentClient::new("t");
-        assert_eq!(default_client.cooldown_ms(), 15_000);
         assert!(!default_client.is_cooling("win11-21"));
         default_client.mark_fail("win11-21");
         assert!(default_client.is_cooling("win11-21"));
@@ -1914,13 +1888,13 @@ mod tests {
     #[tokio::test]
     async fn checkpoint_name_validation_and_busy_lock() {
         let mgr = DesktopCheckpointManager::new();
-        for valid in ["a", "golden-1", "2026.12.31_v1", &"x".repeat(64)] {
+        for valid in ["a", "golden-1", "2026.12.31_v1", &"x".repeat(48)] {
             assert!(
                 DesktopCheckpointManager::validate_checkpoint_name(valid).is_ok(),
                 "should accept {valid}"
             );
         }
-        for invalid in ["", " ", "bad name", "a/b", "..", ".", "a!b", &"x".repeat(65), "a\nb"] {
+        for invalid in ["", " ", "bad name", "a/b", "..", ".", "a!b", &"x".repeat(49), "a\nb"] {
             let err = DesktopCheckpointManager::validate_checkpoint_name(invalid).unwrap_err();
             assert_eq!(err.status, 400, "for {invalid:?}");
             assert_eq!(err.code, "invalid_checkpoint_name");

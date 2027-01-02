@@ -1,12 +1,10 @@
-#![allow(dead_code)]
-
 use crate::cairn_verified::{
     mobile_sandbox_decide_lease_access, mobile_sandbox_decide_lease_claim,
     mobile_sandbox_decide_lease_release, mobile_sandbox_sample_cpu_pct_tenths,
     MobileSandboxCpuSampleAction, MobileSandboxCpuSampleReq, MobileSandboxLeaseAccessDecision,
     MobileSandboxLeaseClaimStatus, MobileSandboxLeaseReleaseDecision,
 };
-use crate::types::{now_iso, now_ms, ApiError, FleetConfig, FleetStatusReport, Lease};
+use crate::types::{now_iso, now_ms, truncate_chars, ApiError, FleetConfig, FleetStatusReport, Lease};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -276,6 +274,7 @@ fn accumulate_tcp_table(
 }
 
 /// Parse a `/proc/net/tcp` or `/proc/net/tcp6` table into per-local-port ESTABLISHED loopback counts.
+#[cfg(test)]
 pub fn parse_proc_net_tcp(
     content: &str,
     v6: bool,
@@ -678,10 +677,6 @@ pub fn overlay_leases(report: &mut FleetStatusReport, leases_file: &Path) {
 // ---------------------------------------------------------------------------
 // Fleet table formatter (matches formatFleetTable in src/vm_fleet.mjs)
 // ---------------------------------------------------------------------------
-
-fn truncate_chars(s: &str, max: usize) -> String {
-    s.chars().take(max).collect()
-}
 
 pub fn format_fleet_table(report: &FleetStatusReport) -> String {
     let mut lines = Vec::new();
@@ -1094,15 +1089,6 @@ mod tests {
         let counts = parse_proc_net_tcp(fixture, true, &HashSet::new());
         assert_eq!(counts.get(&8080).copied(), Some(2));
         assert_eq!(counts.len(), 1);
-    }
-
-    #[test]
-    fn collect_self_socket_inodes_and_loopback_smoke() {
-        let inodes = collect_self_socket_inodes();
-        // May be empty if no sockets open; just ensure it runs and returns a set.
-        let _ = inodes.len();
-        let counts = count_loopback_established(&inodes);
-        let _ = counts.len();
     }
 
     #[test]

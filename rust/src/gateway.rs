@@ -13,7 +13,7 @@ use crate::fleet::{AndroidSlotSpec, VmFleetManager};
 use crate::types::{ApiError, FleetConfig, VERSION};
 use crate::verifier_rl::strip_and_encode_binary_rl;
 
-const UI_CONSOLE_HTML: &str = include_str!("ui_console.html");
+const UI_CONSOLE_HTML: &str = include_str!("../../src/ui_console.html");
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
@@ -327,34 +327,19 @@ async fn write_response<W: tokio::io::AsyncWrite + Unpin>(wr: &mut W, resp: &Res
     wr.flush().await
 }
 
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn parse_target(target: &str) -> (String, HashMap<String, String>) {
     let (raw_path, raw_q) = target.split_once('?').unwrap_or((target, ""));
-    let path = percent_decode(raw_path.split('#').next().unwrap_or(raw_path));
+    let path = crate::types::percent_decode(raw_path.split('#').next().unwrap_or(raw_path), true);
     let mut query = HashMap::new();
     for pair in raw_q.split('&') {
         if pair.is_empty() {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        query.insert(percent_decode(k), percent_decode(v));
+        query.insert(
+            crate::types::percent_decode(k, true),
+            crate::types::percent_decode(v, true),
+        );
     }
     (path, query)
 }
@@ -627,9 +612,9 @@ async fn handle_request(state: &GatewayState, req: &Request) -> Response {
             }
             let binary_out = wants_binary_rl(req, &body);
             let res = match sub {
-                "reset" => fleet.rl_reset(slot, &body, binary_out).await,
-                "step" => fleet.rl_step(slot, &body, binary_out).await,
-                _ => fleet.rl_observe(slot, &body, binary_out).await,
+                "reset" => fleet.rl_reset(slot, &body).await,
+                "step" => fleet.rl_step(slot, &body).await,
+                _ => fleet.rl_observe(slot, &body).await,
             };
             return match res {
                 Ok(v) if binary_out => Response::binary_rl(200, v),
@@ -651,7 +636,7 @@ async fn handle_request(state: &GatewayState, req: &Request) -> Response {
                 }
             }
             let binary_out = wants_binary_rl(req, &body);
-            let out = fleet.rl_batch(ops, binary_out).await;
+            let out = fleet.rl_batch(ops).await;
             let status = if out.get("ok").and_then(Value::as_bool) == Some(true) { 200 } else { 207 };
             return if binary_out { Response::binary_rl(status, out) } else { Response::json(status, &out) };
         }
@@ -811,8 +796,6 @@ async fn handle_legacy(state: &GatewayState, req: &Request, method: &str, path: 
             let lease_owner = if val_str(&body, "by").is_some() { val_str(&body, "by").unwrap_or(uid) } else { uid };
             if !force {
                 if let Err(e) = fleet.check_lease_access(&target.slot, lease_owner) {
-                    // Bidirectional check: only deny if a different fleet owner holds it.
-                    if e.status != 409 { return Response::api_err(e); }
                     return Response::api_err(e);
                 }
             }
@@ -863,6 +846,22 @@ async fn handle_legacy(state: &GatewayState, req: &Request, method: &str, path: 
         "/launch" | "/apps" | "/apps/action" | "/snapshot" | "/power" | "/verify" | "/device/status" |
         "/env/reset" | "/env/step" | "/env/observe" | "/env/batch" | "/env/trajectory" | "/env/stats");
     if !known_legacy {
+        let is_node_only_legacy = matches!(path,
+            "/sms/send" | "/sms/inbox" | "/persona" |
+            "/notifications" | "/notifications/clear" |
+            "/logcat" | "/logcat/clear" | "/logcat/crashes" |
+            "/agent/run" |
+            "/device/battery" | "/device/gps" | "/device/fingerprint" | "/device/phone" |
+            "/device/network" | "/device/orientation" | "/device/brightness" |
+            "/device/posture" | "/device/animations" | "/device/sensor" | "/device/physical");
+        if is_node_only_legacy {
+            return Response::json(501, &json!({
+                "ok": false,
+                "error": "node_gateway_only_route",
+                "route": path,
+                "message": format!("legacy Android route {path} is only implemented in the Node gateway (src/gateway.mjs); use /vms/* 5-platform routes or start the Node gateway"),
+            }));
+        }
         return Response::json(404, &json!({ "ok": false, "error": "not_found" }));
     }
 
@@ -1091,9 +1090,9 @@ async fn handle_legacy(state: &GatewayState, req: &Request, method: &str, path: 
         ("POST", "/env/reset") | ("POST", "/env/step") | ("POST", "/env/observe") => {
             let binary_out = wants_binary_rl(req, &body);
             let res = match path {
-                "/env/reset" => fleet.rl_reset(slot, &body, binary_out).await,
-                "/env/step" => fleet.rl_step(slot, &body, binary_out).await,
-                _ => fleet.rl_observe(slot, &body, binary_out).await,
+                "/env/reset" => fleet.rl_reset(slot, &body).await,
+                "/env/step" => fleet.rl_step(slot, &body).await,
+                _ => fleet.rl_observe(slot, &body).await,
             };
             match res {
                 Ok(v) if binary_out => Response::binary_rl(200, v),
@@ -1124,12 +1123,11 @@ async fn handle_legacy(state: &GatewayState, req: &Request, method: &str, path: 
                 ops.push(Value::Object(m));
             }
             let binary_out = wants_binary_rl(req, &body);
-            let out = fleet.rl_batch(&ops, binary_out).await;
+            let out = fleet.rl_batch(&ops).await;
             let status = if out.get("ok").and_then(Value::as_bool) == Some(true) { 200 } else { 207 };
             if binary_out { Response::binary_rl(status, out) } else { Response::json(status, &out) }
         }
         ("GET", "/env/trajectory") => Response::json(200, &fleet.rl_trajectory(slot)),
-        ("GET", "/env/stats") => Response::json(200, &fleet.rl_stats()),
         _ => Response::json(404, &json!({ "ok": false, "error": "not_found" })),
     }
 }
@@ -1261,6 +1259,12 @@ mod tests {
         let (status, _, body) = raw_exchange(addr, "GET /nonexistent HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await;
         assert_eq!(status, 404);
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"], "not_found");
+
+        let (s501, _, b501) = raw_exchange(addr, "GET /sms/inbox HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await;
+        assert_eq!(s501, 501);
+        let v501 = serde_json::from_slice::<Value>(&b501).unwrap();
+        assert_eq!(v501["error"], "node_gateway_only_route");
+        assert_eq!(v501["route"], "/sms/inbox");
         handle.abort();
     }
 

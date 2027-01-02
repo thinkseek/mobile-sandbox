@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::types::{UiElement, Viewport};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;

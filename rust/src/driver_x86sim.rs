@@ -1,8 +1,6 @@
-#![allow(dead_code)]
-
 use crate::http_client::HttpPool;
 use crate::pixel::{compute_frame_hash, probe_image_dims};
-use crate::types::{UiElement, Viewport, X86SimHostConfig};
+use crate::types::{mcp_text, UiElement, Viewport, X86SimHostConfig};
 use base64::Engine;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -312,23 +310,7 @@ fn parse_sse_or_json(raw: &str) -> Result<Value, String> {
     serde_json::from_str(raw.trim()).map_err(|e| format!("parse MCP response failed: {e}"))
 }
 
-fn mcp_text(result: &Value) -> String {
-    result
-        .get("content")
-        .and_then(|c| c.as_array())
-        .and_then(|arr| arr.iter().find(|c| c.get("type").and_then(|t| t.as_str()) == Some("text")))
-        .and_then(|c| c.get("text"))
-        .and_then(|t| t.as_str())
-        .unwrap_or("")
-        .to_string()
-}
-
-fn parse_json_or_raw(s: &str) -> Value {
-    serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_string()))
-}
-
 pub struct X86SimDriver {
-    pub cfg: X86SimHostConfig,
     pub http: HttpPool,
     pub vm_tools_dir: PathBuf,
     hub_url: String,
@@ -353,7 +335,6 @@ impl X86SimDriver {
             }
         };
         Self {
-            cfg,
             http,
             vm_tools_dir: vm_tools_dir.into(),
             hub_url,
@@ -363,10 +344,6 @@ impl X86SimDriver {
             req_id: AtomicU64::new(1),
             ocr_cache: StdMutex::new(VecDeque::with_capacity(OCR_CACHE_MAX_ENTRIES)),
         }
-    }
-
-    pub fn token(&self) -> &str {
-        &self.token
     }
 
     pub fn has_hub(&self) -> bool {
@@ -462,31 +439,6 @@ impl X86SimDriver {
         Ok(r)
     }
 
-    pub async fn probe_hub(&self) -> Value {
-        if !self.has_hub() {
-            return json!({ "configured": false, "reachable": false, "status": 0, "fast_path": false });
-        }
-        let auth = if self.token.is_empty() { String::new() } else { format!("Bearer {}", self.token) };
-        let hdrs: Vec<(&str, &str)> = if auth.is_empty() { vec![] } else { vec![("Authorization", auth.as_str())] };
-        match self.http.request("GET", &self.hub_url, &hdrs, None, 3_000).await {
-            Ok(r) => json!({
-                "configured": true,
-                "url": self.hub_url,
-                "reachable": (200..400).contains(&r.status) || r.status == 401,
-                "status": r.status,
-                "fast_path": true,
-            }),
-            Err(e) => json!({
-                "configured": true,
-                "url": self.hub_url,
-                "reachable": false,
-                "status": 0,
-                "fast_path": true,
-                "error": e,
-            }),
-        }
-    }
-
     fn annotate_list_transport(v: Value, transport: &str) -> Value {
         match v {
             Value::Object(mut obj) => {
@@ -533,13 +485,13 @@ impl X86SimDriver {
         }
     }
 
-    pub async fn screenshot(&self, phone: &str, format: &str) -> Result<Vec<u8>, String> {
-        self.screenshot_scaled(phone, format, None).await
+    pub async fn screenshot(&self, phone: &str, format: &str, settle: bool) -> Result<Vec<u8>, String> {
+        self.screenshot_scaled(phone, format, None, settle).await
     }
 
-    pub async fn screenshot_scaled(&self, phone: &str, format: &str, scale: Option<u32>) -> Result<Vec<u8>, String> {
+    pub async fn screenshot_scaled(&self, phone: &str, format: &str, scale: Option<u32>, settle: bool) -> Result<Vec<u8>, String> {
         let fmt = if format == "jpeg" || format == "jpg" { "jpeg" } else { "png" };
-        let mut args = json!({ "phone": phone, "format": fmt, "settle": false });
+        let mut args = json!({ "phone": phone, "format": fmt, "settle": settle });
         if let Some(sc) = scale.filter(|&s| s >= 1) {
             args["scale"] = json!(sc.min(8));
         }
@@ -610,7 +562,7 @@ impl X86SimDriver {
 
         // Retail macOS fallback: scale=3 JPEG + dynamic coord_scale (logical 1280pt / actual width)
         // + frame-hash OCR cache so coordinates never drift and repeat snapshots avoid re-running Tesseract.
-        if let Ok(img) = self.screenshot_scaled(phone, "jpeg", Some(3)).await {
+        if let Ok(img) = self.screenshot_scaled(phone, "jpeg", Some(3), false).await {
             let coord_scale = macos_ocr_coord_scale(&img, MACOS_LOGICAL_WIDTH);
             let cache_key = format!("{}:{:.4}", compute_frame_hash(&img), coord_scale);
             let cached_els = {
@@ -815,6 +767,10 @@ mod tests {
                             let s = format!("event: message\ndata: {}\n\n", payload);
                             write_http(&mut stream, 200, &[("Content-Type", "text/event-stream")], s.as_bytes()).await;
                         } else if tool == "screenshot" {
+                            if v["params"]["arguments"]["settle"] != json!(true) {
+                                write_http(&mut stream, 400, &[], b"expected settle=true").await;
+                                return;
+                            }
                             let png = vec![0x89u8, b'P', b'N', b'G'];
                             let mut full = png.clone();
                             full.resize(64, 0xAB);
@@ -848,7 +804,7 @@ mod tests {
             slots: vec![],
         };
         let driver = X86SimDriver::new(cfg, HttpPool::new(), &tmp);
-        assert_eq!(driver.token(), "secret-tok-1234567890");
+        assert_eq!(driver.token, "secret-tok-1234567890");
 
         let r1 = driver.call_tool("tap", json!({"phone":"ios-1","target":"@e1"})).await.unwrap();
         assert_eq!(mcp_text(&r1), "json-ok");
@@ -860,12 +816,9 @@ mod tests {
         assert_eq!(mcp_text(&r3), "json-ok");
         assert!(init_count.load(Ordering::SeqCst) >= 2);
 
-        let shot = driver.screenshot("ios-1", "png").await.unwrap();
+        let shot = driver.screenshot("ios-1", "png", true).await.unwrap();
         assert_eq!(shot.len(), 64);
         assert_eq!(&shot[..4], &[0x89, b'P', b'N', b'G']);
-
-        let probe = driver.probe_hub().await;
-        assert_eq!(probe["reachable"], Value::Bool(true));
         assert!(saw_auth.load(Ordering::SeqCst));
 
         let listed = driver.list_devices().await.unwrap();

@@ -750,11 +750,6 @@ export async function qmpPowerdown(sockPath, opts) {
   return { ok: true, action: "powerdown" };
 }
 
-export async function qmpQuit(sockPath, opts) {
-  await qmpCall(sockPath, [{ execute: "quit" }], opts);
-  return { ok: true, action: "quit" };
-}
-
 export async function sshExec({ host = "127.0.0.1", port = 22, user = "tiger", keyPath = "", command = "", timeoutMs = 20_000, execFileImpl = execFileAsync } = {}) {
   if (!command || typeof command !== "string") throw new Error("sshExec requires command");
   const args = [...buildSshArgs({ host, port, user, keyPath }), command];
