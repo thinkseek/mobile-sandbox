@@ -1109,6 +1109,36 @@ impl PersistentAdbShell {
         self.stop_daemon().await;
     }
 
+    /// Non-blockingly reaps any exited persistent `adb shell` or `MsUiDaemon` child so
+    /// an ADB server restart or emulator disconnect never leaves `<defunct>` zombies.
+    pub fn reap_exited(&self) -> usize {
+        let mut reaped = 0;
+        if let Ok(mut state) = self.state.try_lock() {
+            let exited = match state.child.as_mut() {
+                Some(child) => !matches!(child.try_wait(), Ok(None)),
+                None => false,
+            };
+            if exited {
+                state.stdin.take();
+                state.stdout.take();
+                state.buf.clear();
+                state.child.take();
+                reaped += 1;
+            }
+        }
+        if let Ok(mut guard) = self.daemon.try_lock() {
+            let exited = match guard.as_mut() {
+                Some(proc) => !matches!(proc.child.try_wait(), Ok(None)),
+                None => false,
+            };
+            if exited {
+                guard.take();
+                reaped += 1;
+            }
+        }
+        reaped
+    }
+
     async fn stop_daemon(&self) {
         let mut guard = self.daemon.lock().await;
         if let Some(mut proc) = guard.take() {
@@ -1391,6 +1421,48 @@ fn extract_hierarchy_xml(stdout: &str) -> String {
     stdout[start..].to_string()
 }
 
+/// Waits for a spawned child's stdout/stderr/exit within `dur`. On timeout, explicitly
+/// sends SIGKILL and awaits child reaping so timed-out subprocesses never linger as zombies.
+pub async fn wait_child_output_timeout(
+    mut child: Child,
+    dur: Duration,
+    timeout_msg: &str,
+) -> Result<std::process::Output, String> {
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_fut = async {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout {
+            let _ = r.read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    let err_fut = async {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr {
+            let _ = r.read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    let combined = async {
+        let (out_buf, err_buf, status) = tokio::join!(out_fut, err_fut, child.wait());
+        status.map(|status| std::process::Output {
+            status,
+            stdout: out_buf,
+            stderr: err_buf,
+        })
+    };
+    match tokio::time::timeout(dur, combined).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => Err(format!("wait: {e}")),
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            Err(timeout_msg.to_string())
+        }
+    }
+}
+
 /// One-shot ADB invocation (`push`, `pull`, `devices`, `exec-out`, ...). Returns stdout on exit 0.
 pub async fn adb_exec(adb_bin: &str, serial: &str, args: &[&str], timeout_ms: u64) -> Result<String, String> {
     let mut cmd = Command::new(adb_bin);
@@ -1405,10 +1477,10 @@ pub async fn adb_exec(adb_bin: &str, serial: &str, args: &[&str], timeout_ms: u6
         .kill_on_drop(true);
     let child = cmd.spawn().map_err(|e| format!("spawn adb: {e}"))?;
     let dur = Duration::from_millis(timeout_ms.max(200));
-    let output = tokio::time::timeout(dur, child.wait_with_output())
+    let timeout_msg = format!("adb timeout after {timeout_ms}ms");
+    let output = wait_child_output_timeout(child, dur, &timeout_msg)
         .await
-        .map_err(|_| format!("adb timeout after {timeout_ms}ms"))?
-        .map_err(|e| format!("adb wait: {e}"))?;
+        .map_err(|e| if e == timeout_msg { e } else { format!("adb {e}") })?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
@@ -2308,5 +2380,55 @@ mod tests {
         }
         let backend = v.get("recommended_backend").and_then(|x| x.as_str()).unwrap_or("");
         assert!(["docker-kvm", "kvm-host", "redroid", "kvm-host-tcg"].contains(&backend));
+    }
+
+    #[tokio::test]
+    async fn test_persistent_shell_reap_exited_reaps_dead_child() {
+        let shell = PersistentAdbShell::new("sh", "");
+        let child = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sh");
+        let pid = child.id().expect("child pid");
+        {
+            let mut st = shell.state.lock().await;
+            st.child = Some(child);
+        }
+        // Give the short-lived child a moment to become an exited zombie before reaping.
+        let mut reaped = 0;
+        for _ in 0..40 {
+            reaped = shell.reap_exited();
+            if reaped > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(reaped, 1, "expected exited child {pid} to be reaped");
+        assert_eq!(shell.reap_exited(), 0);
+        assert!(shell.state.lock().await.child.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_wait_child_output_timeout_kills_and_reaps_child() {
+        let child = Command::new("sh")
+            .args(["-c", "sleep 10"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id().expect("sleep pid");
+        let err = wait_child_output_timeout(child, Duration::from_millis(80), "timed out")
+            .await
+            .expect_err("must time out");
+        assert_eq!(err, "timed out");
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "timed-out child pid {pid} must be reaped immediately with no zombie left"
+        );
     }
 }

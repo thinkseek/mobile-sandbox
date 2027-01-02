@@ -847,12 +847,23 @@ async fn run_systemctl(action: &str, unit: &str, timeout_ms: u64) -> Result<(), 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    match tokio::time::timeout(Duration::from_millis(timeout_ms.max(100)), cmd.output()).await {
-        Err(_) => Err(format!(
-            "systemctl --user {action} {unit} timeout after {timeout_ms}ms"
-        )),
-        Ok(Err(e)) => Err(format!("systemctl --user {action} {unit}: {e}")),
-        Ok(Ok(out)) => {
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("systemctl --user {action} {unit}: {e}"))?;
+    let timeout_msg = format!("systemctl --user {action} {unit} timeout after {timeout_ms}ms");
+    match crate::driver_android::wait_child_output_timeout(
+        child,
+        Duration::from_millis(timeout_ms.max(100)),
+        &timeout_msg,
+    )
+    .await
+    {
+        Err(e) => Err(if e == timeout_msg {
+            e
+        } else {
+            format!("systemctl --user {action} {unit}: {e}")
+        }),
+        Ok(out) => {
             if out.status.success() {
                 Ok(())
             } else {
@@ -1282,10 +1293,15 @@ pub async fn ssh_exec(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_millis(timeout_ms.max(100)), c.output())
-        .await
-        .map_err(|_| format!("ssh timeout after {timeout_ms}ms"))?
-        .map_err(|e| format!("ssh spawn failed: {e}"))?;
+    let child = c.spawn().map_err(|e| format!("ssh spawn failed: {e}"))?;
+    let timeout_msg = format!("ssh timeout after {timeout_ms}ms");
+    let out = crate::driver_android::wait_child_output_timeout(
+        child,
+        Duration::from_millis(timeout_ms.max(100)),
+        &timeout_msg,
+    )
+    .await
+    .map_err(|e| if e == timeout_msg { e } else { format!("ssh {e}") })?;
     let code = out.status.code().unwrap_or(-1);
     Ok((
         code,

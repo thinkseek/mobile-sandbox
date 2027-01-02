@@ -177,7 +177,7 @@ export function normalizeForegroundResult(res, platform, viewport = null) {
   if (!res || typeof res !== "object") return res;
   const plat = res.platform || platform;
   let app = String(res.app || res.process || res.bundle_id || res.package || res.wm_class || "").trim();
-  let title = String(res.title || res.activity || res.header || app || "").trim();
+  let title = String(res.title || res.activity || app || res.header || "").trim();
   if (plat === "windows" && !app && res.ok !== false && Number(res.hwnd) === 0) {
     app = "explorer";
     if (!title) title = "Desktop";
@@ -190,6 +190,34 @@ export function normalizeForegroundResult(res, platform, viewport = null) {
     ...(title ? { title } : {}),
     ...(bundleId ? { bundle_id: bundleId } : {}),
     ...(viewport ? { viewport } : {}),
+  };
+}
+
+export function normalizeAppsResult(res, platform) {
+  if (!res || typeof res !== "object") return res;
+  const plat = res.platform || platform;
+  let apps = Array.isArray(res.apps) ? res.apps : null;
+  if (!apps) {
+    if (Array.isArray(res.packages)) {
+      apps = res.packages
+        .filter((p) => typeof p === "string" && p.length > 0)
+        .map((p) => ({ name: p, package: p }));
+    } else if (Array.isArray(res.gui) && res.gui.length > 0) {
+      apps = res.gui;
+    } else if (Array.isArray(res.top)) {
+      apps = res.top;
+    } else {
+      apps = [];
+    }
+  }
+  const count = Array.isArray(res.apps) && Number.isFinite(Number(res.count))
+    ? Number(res.count)
+    : apps.length;
+  return {
+    ...res,
+    platform: plat,
+    apps,
+    count,
   };
 }
 

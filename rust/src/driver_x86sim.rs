@@ -244,11 +244,22 @@ pub async fn run_local_ocr(png_bytes: &[u8], vm_tools_dir: &Path, coord_scale: f
         let _ = stdin.shutdown().await;
         r
     });
-    let out = tokio::time::timeout(Duration::from_millis(12_000), child.wait_with_output())
-        .await
-        .map_err(|_| "tesseract timed out after 12000ms".to_string())?
-        .map_err(|e| format!("tesseract wait failed: {e}"))?;
-    let _ = writer.await;
+    let out = match crate::driver_android::wait_child_output_timeout(
+        child,
+        Duration::from_millis(12_000),
+        "tesseract timed out after 12000ms",
+    )
+    .await
+    {
+        Ok(o) => {
+            let _ = writer.await;
+            o
+        }
+        Err(e) => {
+            writer.abort();
+            return Err(if e.starts_with("tesseract") { e } else { format!("tesseract {e}") });
+        }
+    };
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("tesseract exited {}: {}", out.status, &err[..err.len().min(300)]));

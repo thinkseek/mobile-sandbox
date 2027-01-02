@@ -17,7 +17,7 @@ use crate::cairn_verified::{
 };
 use crate::driver_android::{
     adb_exec, parse_resumed_activity, probe_android_host, scan_crashes_and_anrs, validate_remote_path,
-    EmulatorGrpcClient, PersistentAdbShell,
+    wait_child_output_timeout, EmulatorGrpcClient, PersistentAdbShell,
 };
 use crate::driver_desktop::{
     probe_desktop_host, ssh_exec, DesktopAgentClient, DesktopCheckpointManager, PersistentQmpClient,
@@ -697,8 +697,14 @@ fn normalize_foreground_value(res: &mut Value, platform: &str, vp: Viewport) {
     };
     let mut app = pick(obj, &["app", "process", "bundle_id", "package", "wm_class"]);
     let mut title = {
-        let t = pick(obj, &["title", "activity", "header"]);
-        if t.is_empty() { app.clone() } else { t }
+        let t = pick(obj, &["title", "activity"]);
+        if !t.is_empty() {
+            t
+        } else if !app.is_empty() {
+            app.clone()
+        } else {
+            pick(obj, &["header"])
+        }
     };
     let bundle_id = pick(obj, &["bundle_id", "package"]);
     let plat = obj
@@ -728,6 +734,38 @@ fn normalize_foreground_value(res: &mut Value, platform: &str, vp: Viewport) {
         obj.insert("bundle_id".into(), json!(bundle_id));
     }
     obj.insert("viewport".into(), serde_json::to_value(vp).unwrap_or(json!({})));
+}
+
+fn normalize_apps_value(res: &mut Value, platform: &str) {
+    let Some(obj) = res.as_object_mut() else { return };
+    let need_platform = obj
+        .get("platform")
+        .and_then(Value::as_str)
+        .map(|s| s.is_empty())
+        .unwrap_or(true);
+    if need_platform {
+        obj.insert("platform".into(), json!(platform));
+    }
+    if !obj.get("apps").map(Value::is_array).unwrap_or(false) {
+        let apps: Vec<Value> = if let Some(pkgs) = obj.get("packages").and_then(Value::as_array) {
+            pkgs.iter()
+                .filter_map(Value::as_str)
+                .map(|p| json!({ "name": p, "package": p }))
+                .collect()
+        } else if let Some(gui) = obj.get("gui").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+            gui.clone()
+        } else if let Some(top) = obj.get("top").and_then(Value::as_array) {
+            top.clone()
+        } else {
+            Vec::new()
+        };
+        let count = apps.len();
+        obj.insert("apps".into(), Value::Array(apps));
+        obj.insert("count".into(), json!(count));
+    } else if !obj.get("count").map(Value::is_number).unwrap_or(false) {
+        let count = obj.get("apps").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+        obj.insert("count".into(), json!(count));
+    }
 }
 
 fn parse_x86_logs_entries(out: &str, max_lines: usize) -> Vec<String> {
@@ -990,6 +1028,18 @@ impl FleetInner {
     // ----- status collection -----
 
     async fn compute_fleet_status(self: &Arc<Self>) -> FleetStatusReport {
+        // Non-blockingly reap exited persistent adb shell / MsUiDaemon children on idle slots.
+        let shells: Vec<Arc<PersistentAdbShell>> = self
+            .android_shell_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for sh in shells {
+            sh.reap_exited();
+        }
+
         let cfg = &self.config;
         let mut units: Vec<String> = Vec::new();
         for p in &cfg.android_prod {
@@ -2098,26 +2148,28 @@ impl FleetInner {
                 if result.is_none() {
                     let adb_bin = self.config.adb_bin.clone();
                     let serial_c = serial.clone();
-                    let adb_bytes = tokio::time::timeout(Duration::from_secs(15), async move {
-                        let mut cmd = tokio::process::Command::new(&adb_bin);
-                        cmd.arg("-s")
-                            .arg(&serial_c)
-                            .arg("exec-out")
-                            .arg("screencap")
-                            .arg("-p")
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::piped())
-                            .stderr(Stdio::null())
-                            .kill_on_drop(true);
-                        let out = cmd.output().await.map_err(|e| e.to_string())?;
-                        if !out.status.success() || out.stdout.len() < 32 {
-                            return Err("empty Android screencap".to_string());
-                        }
-                        Ok(out.stdout)
-                    })
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok());
+                    let mut cmd = tokio::process::Command::new(&adb_bin);
+                    cmd.arg("-s")
+                        .arg(&serial_c)
+                        .arg("exec-out")
+                        .arg("screencap")
+                        .arg("-p")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true);
+                    let adb_bytes = match cmd.spawn() {
+                        Ok(child) => wait_child_output_timeout(
+                            child,
+                            Duration::from_secs(15),
+                            "adb screencap timeout",
+                        )
+                        .await
+                        .ok()
+                        .filter(|out| out.status.success() && out.stdout.len() >= 32)
+                        .map(|out| out.stdout),
+                        Err(_) => None,
+                    };
                     match adb_bytes {
                         Some(bytes) => {
                             result = Some((
@@ -5320,23 +5372,25 @@ impl FleetInner {
                         let serial_s = serial.clone();
                         let remote_c = remote_path.clone();
                         let local_c = resolved.to_string_lossy().into_owned();
-                        let out = tokio::time::timeout(
+                        let child = tokio::process::Command::new(&adb_bin)
+                            .arg("-s")
+                            .arg(&serial_s)
+                            .arg("push")
+                            .arg(&local_c)
+                            .arg(&remote_c)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped())
+                            .kill_on_drop(true)
+                            .spawn()
+                            .map_err(|e| ApiError::unavailable("adb_push_failed", e.to_string()))?;
+                        let out = wait_child_output_timeout(
+                            child,
                             Duration::from_secs(25),
-                            tokio::process::Command::new(&adb_bin)
-                                .arg("-s")
-                                .arg(&serial_s)
-                                .arg("push")
-                                .arg(&local_c)
-                                .arg(&remote_c)
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::piped())
-                                .stderr(Stdio::piped())
-                                .kill_on_drop(true)
-                                .output(),
+                            "adb push timeout",
                         )
                         .await
-                        .map_err(|_| ApiError::unavailable("adb_push_failed", "adb push timeout"))?
-                        .map_err(|e| ApiError::unavailable("adb_push_failed", e.to_string()))?;
+                        .map_err(|e| ApiError::unavailable("adb_push_failed", e))?;
                         if !out.status.success() {
                             return Err(ApiError::unavailable(
                                 "adb_push_failed",
@@ -6565,6 +6619,8 @@ impl FleetInner {
                 .or_else(|| self.current_viewport_opt(slot));
             let vp = resolve_slot_viewport(t.platform(), last.as_ref(), 0, 0);
             normalize_foreground_value(&mut res, t.platform(), vp);
+        } else if action == "apps" && res.is_object() {
+            normalize_apps_value(&mut res, t.platform());
         }
 
         if !observe_mode.is_empty() && res.get("ok").and_then(Value::as_bool) != Some(false) {
@@ -7774,6 +7830,47 @@ mod tests {
         );
         assert_eq!(win_idle["app"], "explorer");
         assert_eq!(win_idle["title"], "Desktop");
+
+        // iOS foreground must keep clean app title instead of raw snapshot banner header.
+        let mut ios_fg = json!({
+            "ok": true,
+            "phone": "ios-1",
+            "app": "com.apple.springboard",
+            "bundle_id": "com.apple.springboard",
+            "header": "device ios-1 · 402x874 pt · front com.apple.springboard"
+        });
+        normalize_foreground_value(
+            &mut ios_fg,
+            "ios",
+            Viewport { width: 402, height: 874, unit: "pt".into(), scale: 2.0 },
+        );
+        assert_eq!(ios_fg["title"], "com.apple.springboard");
+        assert_eq!(ios_fg["header"], "device ios-1 · 402x874 pt · front com.apple.springboard");
+
+        // 5-OS apps contract: every platform exposes platform, apps[], and count without dropping native fields.
+        let mut android_apps = json!({"ok": true, "platform": "android", "count": 2, "packages": ["com.a", "com.b"]});
+        normalize_apps_value(&mut android_apps, "android");
+        assert_eq!(android_apps["count"], 2);
+        assert_eq!(android_apps["packages"].as_array().unwrap().len(), 2);
+        assert_eq!(android_apps["apps"][0]["package"], "com.a");
+
+        let mut ios_apps = json!({"ok": true, "phone": "ios-1", "count": 1, "apps": [{"name": "Settings"}]});
+        normalize_apps_value(&mut ios_apps, "ios");
+        assert_eq!(ios_apps["platform"], "ios");
+        assert_eq!(ios_apps["count"], 1);
+
+        let mut win_apps = json!({"ok": true, "gui": [{"name": "explorer", "pid": 42}], "gui_count": 1, "top": [{"name": "svchost", "pid": 1}]});
+        normalize_apps_value(&mut win_apps, "windows");
+        assert_eq!(win_apps["platform"], "windows");
+        assert_eq!(win_apps["count"], 1);
+        assert_eq!(win_apps["apps"][0]["name"], "explorer");
+        assert_eq!(win_apps["gui_count"], 1);
+
+        let mut linux_apps = json!({"ok": true, "top": [{"name": "xfdesktop", "pid": 735}, {"name": "Xorg", "pid": 601}]});
+        normalize_apps_value(&mut linux_apps, "linux");
+        assert_eq!(linux_apps["platform"], "linux");
+        assert_eq!(linux_apps["count"], 2);
+        assert_eq!(linux_apps["apps"][0]["name"], "xfdesktop");
     }
 
     #[tokio::test]
