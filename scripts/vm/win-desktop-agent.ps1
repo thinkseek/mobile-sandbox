@@ -478,6 +478,74 @@ function Invoke-DesktopInput($body) {
     }
 }
 
+$script:AppsCache = $null
+$script:AppsCacheAt = [datetime]::MinValue
+
+function Get-InstalledApps {
+    $now = [datetime]::UtcNow
+    if ($null -ne $script:AppsCache -and ($now - $script:AppsCacheAt).TotalSeconds -lt 30) {
+        return $script:AppsCache
+    }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $list = New-Object System.Collections.ArrayList
+    $roots = @(
+        (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs"),
+        (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs")
+    )
+    foreach ($root in $roots) {
+        if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+        foreach ($lnk in (Get-ChildItem -LiteralPath $root -Recurse -Filter "*.lnk" -ErrorAction SilentlyContinue)) {
+            $name = $lnk.BaseName.Trim()
+            if (-not $name -or $name -match '^(Uninstall|Remove|Help|Readme|Documentation)\b') { continue }
+            if ($seen.Add($name)) {
+                $null = $list.Add([ordered]@{ name = $name; path = $lnk.FullName; source = "start_menu" })
+            }
+        }
+    }
+    foreach ($bin in @("notepad", "mspaint", "calc", "cmd", "powershell", "explorer", "msedge")) {
+        $cmdInfo = Get-Command $bin -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $cmdInfo -and $cmdInfo.Source -and $seen.Add($bin)) {
+            $null = $list.Add([ordered]@{ name = $bin; path = [string]$cmdInfo.Source; source = "system" })
+        }
+    }
+    $sorted = @($list | Sort-Object { $_.name.ToLowerInvariant() })
+    $script:AppsCache = [ordered]@{ ok = $true; platform = "windows"; count = $sorted.Count; apps = $sorted }
+    $script:AppsCacheAt = $now
+    return $script:AppsCache
+}
+
+function Get-NetworkConnections {
+    $conns = New-Object System.Collections.ArrayList
+    try {
+        $ip = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+        $estCount = 0
+        foreach ($c in $ip.GetActiveTcpConnections()) {
+            if ($estCount -ge 30) { break }
+            $estCount++
+            $null = $conns.Add([ordered]@{
+                state = [string]$c.State
+                local_address = [string]$c.LocalEndPoint.Address
+                local_port = [int]$c.LocalEndPoint.Port
+                remote_address = [string]$c.RemoteEndPoint.Address
+                remote_port = [int]$c.RemoteEndPoint.Port
+            })
+        }
+        $lisCount = 0
+        foreach ($l in $ip.GetActiveTcpListeners()) {
+            if ($lisCount -ge 30) { break }
+            $lisCount++
+            $null = $conns.Add([ordered]@{
+                state = "Listen"
+                local_address = [string]$l.Address
+                local_port = [int]$l.Port
+                remote_address = ""
+                remote_port = 0
+            })
+        }
+    } catch {}
+    return [ordered]@{ ok = $true; platform = "windows"; count = $conns.Count; connections = @($conns) }
+}
+
 function Send-JsonResp($resp, [int]$status, $obj) {
     $json = ($obj | ConvertTo-Json -Depth 6 -Compress)
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
@@ -579,6 +647,10 @@ try {
                     }
                 })
                 Send-JsonResp $resp 200 ([ordered]@{ ok = $true; count = $entries.Count; crashes = $crashes; entries = $entries })
+            } elseif ($method -eq "GET" -and $path -eq "/apps") {
+                Send-JsonResp $resp 200 (Get-InstalledApps)
+            } elseif ($method -eq "GET" -and $path -eq "/network") {
+                Send-JsonResp $resp 200 (Get-NetworkConnections)
             } elseif ($method -eq "GET" -and $path -eq "/processes") {
                 $rawProcs = [System.Diagnostics.Process]::GetProcesses()
                 $gui = New-Object System.Collections.ArrayList

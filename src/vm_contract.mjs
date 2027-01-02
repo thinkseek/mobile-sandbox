@@ -269,9 +269,7 @@ export function normalizeLogsResult(res, platform) {
     const raw = typeof res.logs === "string" ? res.logs : (typeof res.output === "string" ? res.output : "");
     entries = raw ? raw.split(/\r?\n/).filter((l) => l.trim().length > 0) : [];
   }
-  const count = Array.isArray(res.entries) && Number.isFinite(Number(res.count))
-    ? Number(res.count)
-    : entries.length;
+  const count = entries.length;
   const next = {
     ...res,
     platform: plat,

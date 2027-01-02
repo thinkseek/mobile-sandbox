@@ -1922,7 +1922,12 @@ export function createVmFleetManager(opts = {}) {
       }
       if (action === "foreground") return await winDesktopCall(slot, t, "GET", "/foreground");
       if (action === "logs") return await winDesktopCall(slot, t, "GET", `/logs?lines=${Math.max(1, Math.min(100, Math.trunc(Number(lines) || 20)))}`);
-      if (action === "processes" || action === "apps") return await winDesktopCall(slot, t, "GET", "/processes");
+      if (action === "apps") {
+        const direct = await winDesktopCall(slot, t, "GET", "/apps").catch(() => null);
+        if (direct?.ok && Array.isArray(direct.apps)) return direct;
+        return await winDesktopCall(slot, t, "GET", "/processes");
+      }
+      if (action === "processes") return await winDesktopCall(slot, t, "GET", "/processes");
       if (action === "clipboard") {
         const cAct = subaction || mode || payload?.operation || (text !== undefined ? "set" : "get");
         return cAct === "set"
@@ -1967,6 +1972,8 @@ export function createVmFleetManager(opts = {}) {
         return await winDesktopCall(slot, t, "POST", "/input", { action: "key", key: "win" });
       }
       if (action === "network") {
+        const direct = await winDesktopCall(slot, t, "GET", "/network").catch(() => null);
+        if (direct?.ok && Array.isArray(direct.connections)) return direct;
         const r = await execSlotAction(slot, { action: "exec", command: "(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Select-Object -First 25 LocalAddress,LocalPort,RemoteAddress,RemotePort) | ConvertTo-Json -Compress" });
         return { ok: true, platform: "windows", connections: r.stdout.trim(), transport: r.transport };
       }
@@ -1996,7 +2003,12 @@ export function createVmFleetManager(opts = {}) {
         const ln = Math.max(1, Math.min(100, Math.trunc(Number(lines) || 25)));
         return (await linuxDesktopCall(slot, t, "GET", `/logs?lines=${ln}`)) || (await linuxUiCall(slot, t, ["logs", "--lines", String(ln)]));
       }
-      if (action === "processes" || action === "apps") {
+      if (action === "apps") {
+        const direct = await linuxDesktopCall(slot, t, "GET", "/apps");
+        if (direct?.ok && Array.isArray(direct.apps)) return direct;
+        return (await linuxDesktopCall(slot, t, "GET", "/processes")) || (await linuxUiCall(slot, t, ["apps"]));
+      }
+      if (action === "processes") {
         return (await linuxDesktopCall(slot, t, "GET", "/processes")) || (await linuxUiCall(slot, t, ["processes"]));
       }
       if (action === "clipboard") {
@@ -2092,7 +2104,9 @@ export function createVmFleetManager(opts = {}) {
         return (await linuxDesktopCall(slot, t, "POST", "/input", { action: "key", key: "super" })) || (await linuxUiCall(slot, t, ["key", "--key", "super"]));
       }
       if (action === "network") {
-        const r = await execSlotAction(slot, { action: "exec", command: "ss -Htnp state established | head -n 25" });
+        const direct = await linuxDesktopCall(slot, t, "GET", "/network");
+        if (direct?.ok && Array.isArray(direct.connections)) return direct;
+        const r = await execSlotAction(slot, { action: "exec", command: "ss -Htan | head -n 40" });
         return { ok: true, platform: "linux", connections: r.stdout.trim(), transport: r.transport };
       }
       throw Object.assign(new Error(`unsupported linux VM action: ${action}`), { status: 400, code: "invalid_action" });
