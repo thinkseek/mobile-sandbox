@@ -1,17 +1,31 @@
 #![allow(dead_code)]
 
 use crate::http_client::HttpPool;
+use crate::pixel::{compute_frame_hash, probe_image_dims};
 use crate::types::{UiElement, Viewport, X86SimHostConfig};
 use base64::Engine;
 use regex::Regex;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
+
+const OCR_CACHE_MAX_ENTRIES: usize = 32;
+const MACOS_LOGICAL_WIDTH: f64 = 1280.0;
+
+pub fn macos_ocr_coord_scale(img_bytes: &[u8], logical_width: f64) -> f64 {
+    match probe_image_dims(img_bytes) {
+        Some((w, _)) if w > 0 && logical_width.is_finite() && logical_width > 0.0 => {
+            logical_width / (w as f64)
+        }
+        _ => 1.0,
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct IosAxSnapshot {
@@ -311,6 +325,7 @@ pub struct X86SimDriver {
     session_id: Mutex<String>,
     initialized: Mutex<bool>,
     req_id: AtomicU64,
+    ocr_cache: StdMutex<VecDeque<(String, Vec<UiElement>)>>,
 }
 
 impl X86SimDriver {
@@ -335,6 +350,7 @@ impl X86SimDriver {
             session_id: Mutex::new(String::new()),
             initialized: Mutex::new(false),
             req_id: AtomicU64::new(1),
+            ocr_cache: StdMutex::new(VecDeque::with_capacity(OCR_CACHE_MAX_ENTRIES)),
         }
     }
 
@@ -496,8 +512,16 @@ impl X86SimDriver {
     }
 
     pub async fn screenshot(&self, phone: &str, format: &str) -> Result<Vec<u8>, String> {
+        self.screenshot_scaled(phone, format, None).await
+    }
+
+    pub async fn screenshot_scaled(&self, phone: &str, format: &str, scale: Option<u32>) -> Result<Vec<u8>, String> {
         let fmt = if format == "jpeg" || format == "jpg" { "jpeg" } else { "png" };
-        if let Ok(r) = self.call_tool_checked("screenshot", json!({ "phone": phone, "format": fmt, "settle": false })).await {
+        let mut args = json!({ "phone": phone, "format": fmt, "settle": false });
+        if let Some(sc) = scale.filter(|&s| s >= 1) {
+            args["scale"] = json!(sc.min(8));
+        }
+        if let Ok(r) = self.call_tool_checked("screenshot", args).await {
             if let Some(img) = r.get("content").and_then(|c| c.as_array()).and_then(|arr| {
                 arr.iter().find(|c| c.get("type").and_then(|t| t.as_str()) == Some("image"))
             }) {
@@ -562,9 +586,32 @@ impl X86SimDriver {
             Err(e) => e,
         };
 
-        // Retail macOS fallback: local OCR over screenshot when native AX snapshot is unsupported.
-        if let Ok(img) = self.screenshot(phone, "jpeg").await {
-            if let Ok(elements) = run_local_ocr(&img, &self.vm_tools_dir, 1.5).await {
+        // Retail macOS fallback: scale=3 JPEG + dynamic coord_scale (logical 1280pt / actual width)
+        // + frame-hash OCR cache so coordinates never drift and repeat snapshots avoid re-running Tesseract.
+        if let Ok(img) = self.screenshot_scaled(phone, "jpeg", Some(3)).await {
+            let coord_scale = macos_ocr_coord_scale(&img, MACOS_LOGICAL_WIDTH);
+            let cache_key = format!("{}:{:.4}", compute_frame_hash(&img), coord_scale);
+            let cached_els = {
+                let cache = self.ocr_cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.iter().find(|(k, _)| k == &cache_key).map(|(_, v)| v.clone())
+            };
+            let ocr_res = match cached_els {
+                Some(els) => Ok(els),
+                None => match run_local_ocr(&img, &self.vm_tools_dir, coord_scale).await {
+                    Ok(els) => {
+                        if !els.is_empty() {
+                            let mut cache = self.ocr_cache.lock().unwrap_or_else(|e| e.into_inner());
+                            if cache.len() >= OCR_CACHE_MAX_ENTRIES {
+                                cache.pop_front();
+                            }
+                            cache.push_back((cache_key, els.clone()));
+                        }
+                        Ok(els)
+                    }
+                    Err(e) => Err(e),
+                },
+            };
+            if let Ok(elements) = ocr_res {
                 if !elements.is_empty() {
                     let snap_lines: Vec<String> = elements
                         .iter()
@@ -801,5 +848,28 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_macos_ocr_coord_scale_adapts_to_image_dimensions() {
+        let mk_jpeg = |w: u16, h: u16| -> Vec<u8> {
+            let mut jpg = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08];
+            jpg.extend_from_slice(&h.to_be_bytes());
+            jpg.extend_from_slice(&w.to_be_bytes());
+            jpg.extend_from_slice(&[0x03; 12]);
+            jpg
+        };
+        let s3 = macos_ocr_coord_scale(&mk_jpeg(853, 533), 1280.0);
+        assert!((s3 - (1280.0 / 853.0)).abs() < 1e-6);
+        assert!((macos_ocr_coord_scale(&mk_jpeg(1280, 800), 1280.0) - 1.0).abs() < 1e-6);
+        assert!((macos_ocr_coord_scale(&mk_jpeg(2560, 1600), 1280.0) - 0.5).abs() < 1e-6);
+        assert_eq!(macos_ocr_coord_scale(b"not-an-image", 1280.0), 1.0);
+
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   5\t1\t1\t1\t1\t1\t800\t10\t40\t20\t95\tClock\n";
+        let els_853 = parse_tesseract_tsv(tsv, s3);
+        assert!(els_853[0].cx <= 1280, "scaled cx must stay within 1280pt viewport: {}", els_853[0].cx);
+        let els_1280 = parse_tesseract_tsv(tsv, macos_ocr_coord_scale(&mk_jpeg(1280, 800), 1280.0));
+        assert_eq!(els_1280[0].cx, 820);
     }
 }

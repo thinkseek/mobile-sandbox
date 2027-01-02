@@ -953,7 +953,8 @@ export function createSandboxGateway({
       return sendJson(res, 400, { ok: false, error: "invalid_request_target" });
     }
     try {
-      const method = (req.method || "GET").toUpperCase();
+      const rawMethod = (req.method || "GET").toUpperCase();
+      const method = rawMethod === "HEAD" ? "GET" : rawMethod;
       const pathname = urlObj.pathname;
 
       if (!isLoopbackHost(req.headers.host)) return sendJson(res, 403, { ok: false, error: "forbidden_host" });

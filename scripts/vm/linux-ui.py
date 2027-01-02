@@ -338,6 +338,8 @@ def cmd_snapshot(args):
     elements = collect_atspi_elements(max_elements=args.max, active_pid=fg.get("pid", 0))
     if not elements and windows:
         for w in windows[: args.max]:
+            if w["w"] <= 0 or w["h"] <= 0 or (w["x"] + w["w"]) <= 0 or (w["y"] + w["h"]) <= 0:
+                continue
             elements.append({
                 "ref": f"@e{len(elements) + 1}",
                 "role": "window",
