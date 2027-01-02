@@ -43,9 +43,9 @@ Observation & Capture:
   vm snapshot <slot> [--max N] [--ocr] [--compact|--full] [--diff] [--table]
   vm foreground <slot>                       (alias: fg)
   vm logs <slot> [--lines N] [--filter STR] [--bundle ID]
-  vm processes <slot>                        (alias: ps)
-  vm apps <slot> [--scope all|third-party|system]
-  vm network <slot> [--lines N]
+  vm processes <slot> [--lines N] [--filter STR] (alias: ps)
+  vm apps <slot> [--scope all|third-party|system] [--filter STR] [--lines N]
+  vm network <slot> [--lines N] [--filter STR]
 
 Semantic & Coordinate Input (all 5 platforms):
   vm tap <slot> <target | X Y> [--after none|diff|full]
@@ -635,22 +635,31 @@ pub fn parse_vm_args_in(raw_args: &[String], cwd: &Path) -> Result<VmCommand, St
                 "logs" => {
                     let mut m = Map::new();
                     m.insert("action".into(), json!("logs"));
-                    if let Some(l) = flag_num(&tok.flags, "lines") { m.insert("lines".into(), json!(l)); }
+                    if let Some(l) = flag_num(&tok.flags, "lines").or_else(|| flag_num(&tok.flags, "limit")) { m.insert("lines".into(), json!(l)); }
                     if let Some(f) = flag_str(&tok.flags, "filter") { m.insert("filter".into(), json!(f)); }
                     if let Some(b) = flag_str(&tok.flags, "bundle") { m.insert("bundle_id".into(), json!(b)); }
                     (Value::Object(m), false)
                 }
-                "processes" | "ps" => (json!({"action": "processes"}), false),
+                "processes" | "ps" => {
+                    let mut m = Map::new();
+                    m.insert("action".into(), json!("processes"));
+                    if let Some(l) = flag_num(&tok.flags, "lines").or_else(|| flag_num(&tok.flags, "limit")) { m.insert("lines".into(), json!(l)); }
+                    if let Some(f) = flag_str(&tok.flags, "filter") { m.insert("filter".into(), json!(f)); }
+                    (Value::Object(m), false)
+                }
                 "apps" => {
                     let mut m = Map::new();
                     m.insert("action".into(), json!("apps"));
                     if let Some(s) = flag_str(&tok.flags, "scope") { m.insert("scope".into(), json!(s)); }
+                    if let Some(f) = flag_str(&tok.flags, "filter") { m.insert("filter".into(), json!(f)); }
+                    if let Some(l) = flag_num(&tok.flags, "lines").or_else(|| flag_num(&tok.flags, "limit")) { m.insert("lines".into(), json!(l)); }
                     (Value::Object(m), false)
                 }
                 "network" => {
                     let mut m = Map::new();
                     m.insert("action".into(), json!("network"));
-                    if let Some(l) = flag_num(&tok.flags, "lines") { m.insert("lines".into(), json!(l)); }
+                    if let Some(l) = flag_num(&tok.flags, "lines").or_else(|| flag_num(&tok.flags, "limit")) { m.insert("lines".into(), json!(l)); }
+                    if let Some(f) = flag_str(&tok.flags, "filter") { m.insert("filter".into(), json!(f)); }
                     (Value::Object(m), false)
                 }
                 "baseline" => (json!({"action": "baseline"}), false),
@@ -1235,7 +1244,9 @@ pub fn mcp_core_tools() -> Vec<Value> {
             "lat": { "type": "number" },
             "lon": { "type": "number" },
             "lines": { "type": "number" },
+            "limit": { "type": "number" },
             "filter": { "type": "string" },
+            "scope": { "type": "string", "enum": ["all", "third-party", "system"] },
             "max": { "type": "number" },
             "command": { "type": "string" },
             "button": { "type": "string", "enum": ["left", "right", "middle"] },
@@ -1908,6 +1919,29 @@ mod tests {
         let core = handle_mcp_request(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}), "http://127.0.0.1:1", "core", &http).await.unwrap();
         assert_eq!(core["result"]["tools"].as_array().unwrap().len(), 3);
         assert_eq!(core["result"]["tools"][0]["name"], "sandbox_vm_fleet");
+        let ctrl_props = &core["result"]["tools"][1]["inputSchema"]["properties"];
+        assert!(ctrl_props.get("scope").is_some() && ctrl_props.get("limit").is_some() && ctrl_props.get("filter").is_some());
+
+        let parsed_ps = parse_vm_args(&["processes", "linux-11", "--filter", "chromium", "--limit", "5"].into_iter().map(String::from).collect::<Vec<_>>()).unwrap();
+        match parsed_ps.kind {
+            VmKind::Action { slot, payload, .. } => {
+                assert_eq!(slot, "linux-11");
+                assert_eq!(payload["action"], "processes");
+                assert_eq!(payload["filter"], "chromium");
+                assert_eq!(payload["lines"], 5.0);
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
+        let parsed_apps = parse_vm_args(&["apps", "ios-1", "--scope", "third-party", "--filter", "demo", "--lines", "3"].into_iter().map(String::from).collect::<Vec<_>>()).unwrap();
+        match parsed_apps.kind {
+            VmKind::Action { slot, payload, .. } => {
+                assert_eq!(slot, "ios-1");
+                assert_eq!(payload["scope"], "third-party");
+                assert_eq!(payload["filter"], "demo");
+                assert_eq!(payload["lines"], 3.0);
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
 
         let android = handle_mcp_request(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}), "http://127.0.0.1:1", "android", &http).await.unwrap();
         assert_eq!(android["result"]["tools"].as_array().unwrap().len(), 8);

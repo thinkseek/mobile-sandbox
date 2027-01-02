@@ -194,38 +194,95 @@ export function normalizeForegroundResult(res, platform, viewport = null) {
   };
 }
 
-export function normalizeAppsResult(res, platform) {
+function itemMatchesFilter(item, needleLower) {
+  if (typeof item === "string") return item.toLowerCase().includes(needleLower);
+  try {
+    return JSON.stringify(item).toLowerCase().includes(needleLower);
+  } catch {
+    return String(item).toLowerCase().includes(needleLower);
+  }
+}
+
+function parsePositiveLimit(raw, max) {
+  if (raw === undefined || raw === null || raw === "") return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.max(1, Math.min(max, Math.trunc(n)));
+}
+
+function isSystemAppEntry(platform, item) {
+  if (!item || typeof item !== "object") return null;
+  if (platform === "ios") {
+    const kind = String(item.kind || "").toLowerCase();
+    const bid = String(item.bundle_id || "");
+    return kind === "system" || bid.startsWith("com.apple.");
+  }
+  if (platform === "macos") {
+    const p = String(item.path || "");
+    const bid = String(item.bundle_id || "");
+    return p.startsWith("/System/") || bid.startsWith("com.apple.");
+  }
+  if (platform === "windows") {
+    const src = String(item.source || "").toLowerCase();
+    const p = String(item.path || "").toLowerCase();
+    return src === "system" || p.includes("\\windows\\");
+  }
+  return null;
+}
+
+export function normalizeAppsResult(res, platform, opts = {}) {
   if (!res || typeof res !== "object") return res;
   const plat = res.platform || platform;
-  let apps = Array.isArray(res.apps) ? res.apps : null;
+  let apps = Array.isArray(res.apps) ? res.apps.slice() : null;
   if (!apps) {
     if (Array.isArray(res.packages)) {
       apps = res.packages
         .filter((p) => typeof p === "string" && p.length > 0)
         .map((p) => ({ name: p, package: p }));
     } else if (Array.isArray(res.gui) && res.gui.length > 0) {
-      apps = res.gui;
+      apps = res.gui.slice();
     } else if (Array.isArray(res.top)) {
-      apps = res.top;
+      apps = res.top.slice();
     } else {
       apps = [];
     }
   }
-  const count = Array.isArray(res.apps) && Number.isFinite(Number(res.count))
+  const extra = {};
+  const scope = String(opts?.scope || "").trim().toLowerCase();
+  if ((scope === "third-party" || scope === "system") && plat !== "android") {
+    const wantSys = scope === "system";
+    if (apps.some((item) => isSystemAppEntry(plat, item) !== null)) {
+      apps = apps.filter((item) => isSystemAppEntry(plat, item) === wantSys);
+      extra.scope = scope;
+    }
+  }
+  const filter = String(opts?.filter || "").trim();
+  if (filter) {
+    const needle = filter.toLowerCase();
+    apps = apps.filter((item) => itemMatchesFilter(item, needle));
+    extra.filter = filter;
+  }
+  const lim = parsePositiveLimit(opts?.lines ?? opts?.limit, 500);
+  if (lim !== null && apps.length > lim) {
+    extra.total = apps.length;
+    apps = apps.slice(0, lim);
+  }
+  const count = !Object.keys(extra).length && Array.isArray(res.apps) && Number.isFinite(Number(res.count))
     ? Number(res.count)
     : apps.length;
   return {
     ...res,
+    ...extra,
     platform: plat,
     apps,
     count,
   };
 }
 
-export function normalizeProcessesResult(res, platform) {
+export function normalizeProcessesResult(res, platform, opts = {}) {
   if (!res || typeof res !== "object") return res;
   const plat = res.platform || platform;
-  let processes = Array.isArray(res.processes) ? res.processes : null;
+  let processes = Array.isArray(res.processes) ? res.processes.slice() : null;
   if (!processes) {
     processes = [];
     const seenPids = new Set();
@@ -250,45 +307,72 @@ export function normalizeProcessesResult(res, platform) {
       }
     }
   }
-  const count = Array.isArray(res.processes) && Number.isFinite(Number(res.count))
+  const extra = {};
+  const filter = String(opts?.filter || "").trim();
+  if (filter) {
+    const needle = filter.toLowerCase();
+    processes = processes.filter((item) => itemMatchesFilter(item, needle));
+    extra.filter = filter;
+  }
+  const lim = parsePositiveLimit(opts?.lines ?? opts?.limit, 500);
+  if (lim !== null && processes.length > lim) {
+    extra.total = processes.length;
+    processes = processes.slice(0, lim);
+  }
+  const count = !Object.keys(extra).length && Array.isArray(res.processes) && Number.isFinite(Number(res.count))
     ? Number(res.count)
     : processes.length;
   return {
     ...res,
+    ...extra,
     platform: plat,
     processes,
     count,
   };
 }
 
-export function normalizeLogsResult(res, platform) {
+export function normalizeLogsResult(res, platform, opts = {}) {
   if (!res || typeof res !== "object") return res;
   const plat = res.platform || platform;
-  let entries = Array.isArray(res.entries) ? res.entries : null;
+  let entries = Array.isArray(res.entries) ? res.entries.slice() : null;
   if (!entries) {
     const raw = typeof res.logs === "string" ? res.logs : (typeof res.output === "string" ? res.output : "");
     entries = raw ? raw.split(/\r?\n/).filter((l) => l.trim().length > 0) : [];
   }
+  const extra = {};
+  const filter = String(opts?.filter || "").trim();
+  if (filter) {
+    const needle = filter.toLowerCase();
+    entries = entries.filter((item) => itemMatchesFilter(item, needle));
+    extra.filter = filter;
+  }
+  const lim = parsePositiveLimit(opts?.lines ?? opts?.limit, 200);
+  if (lim !== null && entries.length > lim) {
+    entries = entries.slice(-lim);
+  }
   const count = entries.length;
   const next = {
     ...res,
+    ...extra,
     platform: plat,
     entries,
     count,
   };
-  if (res.crashes === undefined || res.crashes === null || !Number.isFinite(Number(res.crashes))) {
+  if (filter) {
+    next.crashes = countLogCrashes({ ok: res.ok !== false, entries }, plat).crashes;
+  } else if (res.crashes === undefined || res.crashes === null || !Number.isFinite(Number(res.crashes))) {
     next.crashes = countLogCrashes(next, plat).crashes;
   }
   return next;
 }
 
-export function normalizeNetworkResult(res, platform) {
+export function normalizeNetworkResult(res, platform, opts = {}) {
   if (!res || typeof res !== "object") return res;
   const plat = res.platform || platform;
   let connections;
   let synthesized = false;
   if (Array.isArray(res.connections)) {
-    connections = res.connections;
+    connections = res.connections.slice();
   } else if (typeof res.connections === "string") {
     synthesized = true;
     const trimmed = res.connections.trim();
@@ -316,11 +400,24 @@ export function normalizeNetworkResult(res, platform) {
     synthesized = true;
     connections = [];
   }
-  const count = !synthesized && Number.isFinite(Number(res.count))
+  const extra = {};
+  const filter = String(opts?.filter || "").trim();
+  if (filter) {
+    const needle = filter.toLowerCase();
+    connections = connections.filter((item) => itemMatchesFilter(item, needle));
+    extra.filter = filter;
+  }
+  const lim = parsePositiveLimit(opts?.lines ?? opts?.limit, 500);
+  if (lim !== null && connections.length > lim) {
+    extra.total = connections.length;
+    connections = connections.slice(0, lim);
+  }
+  const count = !synthesized && !Object.keys(extra).length && Number.isFinite(Number(res.count))
     ? Number(res.count)
     : connections.length;
   return {
     ...res,
+    ...extra,
     platform: plat,
     connections,
     count,

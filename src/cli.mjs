@@ -73,9 +73,9 @@ Observation & Capture:
   vm snapshot <slot> [--max N] [--ocr] [--compact|--full] [--diff] [--table]
   vm foreground <slot>                       (alias: fg)
   vm logs <slot> [--lines N] [--filter STR] [--bundle ID]
-  vm processes <slot>                        (alias: ps)
-  vm apps <slot> [--scope all|third-party|system]
-  vm network <slot> [--lines N]
+  vm processes <slot> [--lines N] [--filter STR] (alias: ps)
+  vm apps <slot> [--scope all|third-party|system] [--filter STR] [--lines N]
+  vm network <slot> [--lines N] [--filter STR]
 
 Semantic & Coordinate Input (all 5 platforms):
   vm tap <slot> <target | X Y> [--after none|diff|full]
@@ -493,12 +493,13 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
     };
   }
   if (sub === "logs") {
+    const ln = flags.lines !== undefined ? Number(flags.lines) : (flags.limit !== undefined ? Number(flags.limit) : undefined);
     return {
       kind: "action",
       slot,
       payload: {
         action: "logs",
-        ...(flags.lines !== undefined ? { lines: Number(flags.lines) } : {}),
+        ...(ln !== undefined ? { lines: ln } : {}),
         ...(flags.filter ? { filter: String(flags.filter) } : {}),
         ...(flags.bundle ? { bundle_id: String(flags.bundle) } : {}),
       },
@@ -506,13 +507,44 @@ export function parseVmCliArgs(rawArgs, { cwd = process.cwd() } = {}) {
     };
   }
   if (sub === "processes" || sub === "ps") {
-    return { kind: "action", slot, payload: { action: "processes" }, transport };
+    const ln = flags.lines !== undefined ? Number(flags.lines) : (flags.limit !== undefined ? Number(flags.limit) : undefined);
+    return {
+      kind: "action",
+      slot,
+      payload: {
+        action: "processes",
+        ...(ln !== undefined ? { lines: ln } : {}),
+        ...(flags.filter ? { filter: String(flags.filter) } : {}),
+      },
+      transport,
+    };
   }
   if (sub === "apps") {
-    return { kind: "action", slot, payload: { action: "apps", ...(flags.scope ? { scope: String(flags.scope) } : {}) }, transport };
+    const ln = flags.lines !== undefined ? Number(flags.lines) : (flags.limit !== undefined ? Number(flags.limit) : undefined);
+    return {
+      kind: "action",
+      slot,
+      payload: {
+        action: "apps",
+        ...(flags.scope ? { scope: String(flags.scope) } : {}),
+        ...(flags.filter ? { filter: String(flags.filter) } : {}),
+        ...(ln !== undefined ? { lines: ln } : {}),
+      },
+      transport,
+    };
   }
   if (sub === "network") {
-    return { kind: "action", slot, payload: { action: "network", ...(flags.lines !== undefined ? { lines: Number(flags.lines) } : {}) }, transport };
+    const ln = flags.lines !== undefined ? Number(flags.lines) : (flags.limit !== undefined ? Number(flags.limit) : undefined);
+    return {
+      kind: "action",
+      slot,
+      payload: {
+        action: "network",
+        ...(ln !== undefined ? { lines: ln } : {}),
+        ...(flags.filter ? { filter: String(flags.filter) } : {}),
+      },
+      transport,
+    };
   }
   if (sub === "baseline") {
     return { kind: "action", slot, payload: { action: "baseline" }, transport };
