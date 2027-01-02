@@ -1908,9 +1908,12 @@ export function createVmFleetManager(opts = {}) {
       }
       if (action === "location") return await t.driver.location(t.phone, { action: subaction || "set", lat, lon });
       if (action === "logs") {
+        const reqLines = Math.max(1, Math.min(200, Math.trunc(Number(lines ?? payload?.limit) || 50)));
+        const hasFilter = Boolean(String(filter || "").trim());
         if (t.platform === "macos") {
           try {
-            return await macosDesktopCall(slot, t, "GET", `/logs?lines=${Math.max(1, Math.min(100, Math.trunc(Number(lines) || 25)))}`);
+            const macLines = hasFilter ? 100 : Math.min(100, Math.trunc(Number(lines ?? payload?.limit) || 25));
+            return await macosDesktopCall(slot, t, "GET", `/logs?lines=${Math.max(1, macLines)}`);
           } catch {}
         }
         let targetBundle = pkgName;
@@ -1918,7 +1921,7 @@ export function createVmFleetManager(opts = {}) {
           const snap = await t.driver.snapshot(t.phone, { compact: true, includeProcesses: false }).catch(() => null);
           targetBundle = String(snap?.front_bundle_id || "").trim();
         }
-        return await t.driver.logs(t.phone, { bundleId: targetBundle || "com.apple.Preferences", lines: lines || 50, filter });
+        return await t.driver.logs(t.phone, { bundleId: targetBundle || "com.apple.Preferences", lines: hasFilter ? 200 : reqLines, filter });
       }
       if (action === "processes") {
         if (t.platform === "macos") {
@@ -1939,7 +1942,9 @@ export function createVmFleetManager(opts = {}) {
         if (t.platform === "macos") {
           try { return await macosDesktopCall(slot, t, "GET", "/network"); } catch {}
         }
-        return await t.driver.network(t.phone, { lines: lines || 50 });
+        const reqLines = Math.max(1, Math.min(200, Math.trunc(Number(lines ?? payload?.limit) || 50)));
+        const hasFilter = Boolean(String(filter || "").trim());
+        return await t.driver.network(t.phone, { lines: hasFilter ? 200 : reqLines, filter });
       }
       if (action === "exec" && t.platform === "macos") {
         const r = await macosDesktopCall(slot, t, "POST", "/exec", { command: String(command || "") });
@@ -1963,7 +1968,10 @@ export function createVmFleetManager(opts = {}) {
         return snap;
       }
       if (action === "foreground") return await winDesktopCall(slot, t, "GET", "/foreground");
-      if (action === "logs") return await winDesktopCall(slot, t, "GET", `/logs?lines=${Math.max(1, Math.min(100, Math.trunc(Number(lines) || 20)))}`);
+      if (action === "logs") {
+        const ln = String(filter || "").trim() ? 100 : Math.max(1, Math.min(100, Math.trunc(Number(lines ?? payload?.limit) || 20)));
+        return await winDesktopCall(slot, t, "GET", `/logs?lines=${ln}`);
+      }
       if (action === "apps") {
         const direct = await winDesktopCall(slot, t, "GET", "/apps").catch(() => null);
         if (direct?.ok && Array.isArray(direct.apps)) return direct;
@@ -2042,7 +2050,7 @@ export function createVmFleetManager(opts = {}) {
         return (await linuxDesktopCall(slot, t, "GET", "/foreground")) || (await linuxUiCall(slot, t, ["foreground"]));
       }
       if (action === "logs") {
-        const ln = Math.max(1, Math.min(100, Math.trunc(Number(lines) || 25)));
+        const ln = String(filter || "").trim() ? 100 : Math.max(1, Math.min(100, Math.trunc(Number(lines ?? payload?.limit) || 25)));
         return (await linuxDesktopCall(slot, t, "GET", `/logs?lines=${ln}`)) || (await linuxUiCall(slot, t, ["logs", "--lines", String(ln)]));
       }
       if (action === "apps") {
@@ -2219,8 +2227,10 @@ export function createVmFleetManager(opts = {}) {
         const execAdb = opts.execFileImpl
           ? (args, o = {}) => execFileImpl(o.adbBin || cfg.adbBin, o.serial ? ["-s", o.serial, ...args] : args, { timeout: o.timeoutMs || 8000 })
           : undefined;
+        const reqLines = Math.max(1, Math.min(200, Math.trunc(Number(lines ?? payload?.limit) || 50)));
+        const fetchLines = String(filter || "").trim() ? 200 : reqLines;
         const [logRes, crashRes] = await Promise.all([
-          readLogcat({ lines: Math.max(1, Math.min(200, Math.trunc(Number(lines) || 50))), filter: filter || "", adbBin: cfg.adbBin, serial: t.serial, adbShell, ...(execAdb ? { execAdb } : {}) }),
+          readLogcat({ lines: fetchLines, filter: "", adbBin: cfg.adbBin, serial: t.serial, adbShell, ...(execAdb ? { execAdb } : {}) }),
           scanCrashAndAnr({ lines: 200, adbBin: cfg.adbBin, serial: t.serial, adbShell, ...(execAdb ? { execAdb } : {}) }),
         ]);
         return {
@@ -2403,13 +2413,13 @@ export function createVmFleetManager(opts = {}) {
     } else if (action === "foreground" && res && typeof res === "object") {
       res = normalizeForegroundResult(res, t.platform, resolveSlotViewport(t.platform, { lastViewport: res.viewport || lastViewportBySlot.get(slot) }));
     } else if (action === "apps" && res && typeof res === "object") {
-      res = normalizeAppsResult(res, t.platform);
+      res = normalizeAppsResult(res, t.platform, { scope: payload?.scope, filter: payload?.filter, lines: payload?.lines, limit: payload?.limit });
     } else if (action === "processes" && res && typeof res === "object") {
-      res = normalizeProcessesResult(res, t.platform);
+      res = normalizeProcessesResult(res, t.platform, { filter: payload?.filter, lines: payload?.lines, limit: payload?.limit });
     } else if (action === "logs" && res && typeof res === "object") {
-      res = normalizeLogsResult(res, t.platform);
+      res = normalizeLogsResult(res, t.platform, { filter: payload?.filter, lines: payload?.lines, limit: payload?.limit });
     } else if (action === "network" && res && typeof res === "object") {
-      res = normalizeNetworkResult(res, t.platform);
+      res = normalizeNetworkResult(res, t.platform, { filter: payload?.filter, lines: payload?.lines, limit: payload?.limit });
     } else if (action === "clipboard" && res && typeof res === "object") {
       res = normalizeClipboardResult(res, t.platform);
     }

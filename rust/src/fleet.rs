@@ -513,12 +513,6 @@ fn is_safe_pkg_name(pkg: &str) -> bool {
     re.is_match(pkg)
 }
 
-fn is_safe_logcat_filter(f: &str) -> bool {
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$").expect("filter regex"));
-    re.is_match(f)
-}
-
 // ---------------------------------------------------------------------------
 // Viewport / snapshot / foreground normalization (vm_contract.mjs parity)
 // ---------------------------------------------------------------------------
@@ -786,36 +780,93 @@ fn normalize_foreground_value(res: &mut Value, platform: &str, vp: Viewport) {
     obj.insert("viewport".into(), serde_json::to_value(vp).unwrap_or(json!({})));
 }
 
+fn value_matches_filter(v: &Value, needle_lower: &str) -> bool {
+    match v {
+        Value::String(s) => s.to_lowercase().contains(needle_lower),
+        other => other.to_string().to_lowercase().contains(needle_lower),
+    }
+}
+
+fn payload_limit_usize(payload: &Value, max: usize) -> Option<usize> {
+    let raw = payload_f64(payload, "lines").or_else(|| payload_f64(payload, "limit"))?;
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    Some((raw.trunc() as usize).clamp(1, max))
+}
+
+fn is_system_app_entry(platform: &str, v: &Value) -> Option<bool> {
+    let obj = v.as_object()?;
+    match platform {
+        "ios" => {
+            let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
+            let bid = obj.get("bundle_id").and_then(Value::as_str).unwrap_or("");
+            Some(kind.eq_ignore_ascii_case("system") || bid.starts_with("com.apple."))
+        }
+        "macos" => {
+            let path = obj.get("path").and_then(Value::as_str).unwrap_or("");
+            let bid = obj.get("bundle_id").and_then(Value::as_str).unwrap_or("");
+            Some(path.starts_with("/System/") || bid.starts_with("com.apple."))
+        }
+        "windows" => {
+            let src = obj.get("source").and_then(Value::as_str).unwrap_or("");
+            let path = obj.get("path").and_then(Value::as_str).unwrap_or("").to_lowercase();
+            Some(src.eq_ignore_ascii_case("system") || path.contains("\\windows\\"))
+        }
+        _ => None,
+    }
+}
+
 fn normalize_apps_value(res: &mut Value, platform: &str) {
+    normalize_apps_value_opts(res, platform, "", "", None);
+}
+
+fn normalize_apps_value_opts(
+    res: &mut Value,
+    platform: &str,
+    scope: &str,
+    filter: &str,
+    limit: Option<usize>,
+) {
     let Some(obj) = res.as_object_mut() else { return };
-    let need_platform = obj
-        .get("platform")
-        .and_then(Value::as_str)
-        .map(|s| s.is_empty())
-        .unwrap_or(true);
-    if need_platform {
-        obj.insert("platform".into(), json!(platform));
+    let plat = ensure_platform(obj, platform);
+    let mut apps: Vec<Value> = if let Some(arr) = obj.get("apps").and_then(Value::as_array) {
+        arr.clone()
+    } else if let Some(pkgs) = obj.get("packages").and_then(Value::as_array) {
+        pkgs.iter()
+            .filter_map(Value::as_str)
+            .map(|p| json!({ "name": p, "package": p }))
+            .collect()
+    } else if let Some(gui) = obj.get("gui").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        gui.clone()
+    } else if let Some(top) = obj.get("top").and_then(Value::as_array) {
+        top.clone()
+    } else {
+        Vec::new()
+    };
+    let clean_scope = scope.trim().to_ascii_lowercase();
+    if matches!(clean_scope.as_str(), "third-party" | "system") && plat != "android" {
+        let want_sys = clean_scope == "system";
+        if apps.iter().any(|item| is_system_app_entry(&plat, item).is_some()) {
+            apps.retain(|item| is_system_app_entry(&plat, item) == Some(want_sys));
+            obj.insert("scope".into(), json!(clean_scope));
+        }
     }
-    if !obj.get("apps").map(Value::is_array).unwrap_or(false) {
-        let apps: Vec<Value> = if let Some(pkgs) = obj.get("packages").and_then(Value::as_array) {
-            pkgs.iter()
-                .filter_map(Value::as_str)
-                .map(|p| json!({ "name": p, "package": p }))
-                .collect()
-        } else if let Some(gui) = obj.get("gui").and_then(Value::as_array).filter(|a| !a.is_empty()) {
-            gui.clone()
-        } else if let Some(top) = obj.get("top").and_then(Value::as_array) {
-            top.clone()
-        } else {
-            Vec::new()
-        };
-        let count = apps.len();
-        obj.insert("apps".into(), Value::Array(apps));
-        obj.insert("count".into(), json!(count));
-    } else if !obj.get("count").map(Value::is_number).unwrap_or(false) {
-        let count = obj.get("apps").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
-        obj.insert("count".into(), json!(count));
+    let clean_filter = filter.trim();
+    if !clean_filter.is_empty() {
+        let needle = clean_filter.to_lowercase();
+        apps.retain(|item| value_matches_filter(item, &needle));
+        obj.insert("filter".into(), json!(clean_filter));
     }
+    if let Some(lim) = limit {
+        if apps.len() > lim {
+            obj.insert("total".into(), json!(apps.len()));
+            apps.truncate(lim);
+        }
+    }
+    let count = apps.len();
+    obj.insert("apps".into(), Value::Array(apps));
+    obj.insert("count".into(), json!(count));
 }
 
 fn ensure_platform(obj: &mut Map<String, Value>, platform: &str) -> String {
@@ -827,9 +878,15 @@ fn ensure_platform(obj: &mut Map<String, Value>, platform: &str) -> String {
 }
 
 fn normalize_processes_value(res: &mut Value, platform: &str) {
+    normalize_processes_value_opts(res, platform, "", None);
+}
+
+fn normalize_processes_value_opts(res: &mut Value, platform: &str, filter: &str, limit: Option<usize>) {
     let Some(obj) = res.as_object_mut() else { return };
     ensure_platform(obj, platform);
-    if !obj.get("processes").map(Value::is_array).unwrap_or(false) {
+    let mut procs: Vec<Value> = if let Some(arr) = obj.get("processes").and_then(Value::as_array) {
+        arr.clone()
+    } else {
         let mut merged: Vec<Value> = Vec::new();
         let mut seen_pids: std::collections::HashSet<i64> = std::collections::HashSet::new();
         let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -856,62 +913,96 @@ fn normalize_processes_value(res: &mut Value, platform: &str) {
                 merged.push(item.clone());
             }
         }
-        let count = merged.len();
-        obj.insert("processes".into(), Value::Array(merged));
-        obj.insert("count".into(), json!(count));
-    } else if !obj.get("count").map(Value::is_number).unwrap_or(false) {
-        let count = obj.get("processes").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
-        obj.insert("count".into(), json!(count));
+        merged
+    };
+    let clean_filter = filter.trim();
+    if !clean_filter.is_empty() {
+        let needle = clean_filter.to_lowercase();
+        procs.retain(|item| value_matches_filter(item, &needle));
+        obj.insert("filter".into(), json!(clean_filter));
     }
+    if let Some(lim) = limit {
+        if procs.len() > lim {
+            obj.insert("total".into(), json!(procs.len()));
+            procs.truncate(lim);
+        }
+    }
+    let count = procs.len();
+    obj.insert("processes".into(), Value::Array(procs));
+    obj.insert("count".into(), json!(count));
 }
 
 fn normalize_logs_value(res: &mut Value, platform: &str) {
+    normalize_logs_value_opts(res, platform, "", None);
+}
+
+fn normalize_logs_value_opts(res: &mut Value, platform: &str, filter: &str, limit: Option<usize>) {
+    let clean_filter = filter.trim();
     let plat = {
         let Some(obj) = res.as_object_mut() else { return };
         let plat = ensure_platform(obj, platform);
-        if !obj.get("entries").map(Value::is_array).unwrap_or(false) {
+        let mut entries: Vec<Value> = if let Some(arr) = obj.get("entries").and_then(Value::as_array) {
+            arr.clone()
+        } else {
             let raw = obj
                 .get("logs")
                 .and_then(Value::as_str)
                 .or_else(|| obj.get("output").and_then(Value::as_str))
                 .unwrap_or("");
-            let entries: Vec<Value> = raw
-                .lines()
+            raw.lines()
                 .filter(|l| !l.trim().is_empty())
                 .map(|l| Value::String(l.to_string()))
-                .collect();
-            let count = entries.len();
-            obj.insert("entries".into(), Value::Array(entries));
-            obj.insert("count".into(), json!(count));
-        } else {
-            let count = obj.get("entries").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
-            obj.insert("count".into(), json!(count));
+                .collect()
+        };
+        if !clean_filter.is_empty() {
+            let needle = clean_filter.to_lowercase();
+            entries.retain(|item| value_matches_filter(item, &needle));
+            obj.insert("filter".into(), json!(clean_filter));
         }
+        if let Some(lim) = limit {
+            if entries.len() > lim {
+                let drop_n = entries.len() - lim;
+                entries.drain(..drop_n);
+            }
+        }
+        let count = entries.len();
+        obj.insert("entries".into(), Value::Array(entries));
+        obj.insert("count".into(), json!(count));
         plat
     };
-    let need_crashes = res
-        .as_object()
-        .map(|o| !o.get("crashes").map(Value::is_number).unwrap_or(false))
-        .unwrap_or(false);
-    if need_crashes {
-        let crashes = count_log_crashes(&plat, res);
+    if !clean_filter.is_empty() {
+        let filtered_probe = json!({
+            "ok": res.get("ok").and_then(Value::as_bool).unwrap_or(true),
+            "entries": res.get("entries").cloned().unwrap_or_else(|| json!([])),
+        });
+        let crashes = count_log_crashes(&plat, &filtered_probe);
         if let Some(obj) = res.as_object_mut() {
             obj.insert("crashes".into(), json!(crashes));
+        }
+    } else {
+        let need_crashes = res
+            .as_object()
+            .map(|o| !o.get("crashes").map(Value::is_number).unwrap_or(false))
+            .unwrap_or(false);
+        if need_crashes {
+            let crashes = count_log_crashes(&plat, res);
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("crashes".into(), json!(crashes));
+            }
         }
     }
 }
 
 fn normalize_network_value(res: &mut Value, platform: &str) {
+    normalize_network_value_opts(res, platform, "", None);
+}
+
+fn normalize_network_value_opts(res: &mut Value, platform: &str, filter: &str, limit: Option<usize>) {
     let Some(obj) = res.as_object_mut() else { return };
     ensure_platform(obj, platform);
-    if obj.get("connections").map(Value::is_array).unwrap_or(false) {
-        if !obj.get("count").map(Value::is_number).unwrap_or(false) {
-            let count = obj.get("connections").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
-            obj.insert("count".into(), json!(count));
-        }
-        return;
-    }
-    let connections: Vec<Value> = if let Some(raw) = obj.get("connections").and_then(Value::as_str) {
+    let mut connections: Vec<Value> = if let Some(arr) = obj.get("connections").and_then(Value::as_array) {
+        arr.clone()
+    } else if let Some(raw) = obj.get("connections").and_then(Value::as_str) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             Vec::new()
@@ -950,6 +1041,18 @@ fn normalize_network_value(res: &mut Value, platform: &str) {
     } else {
         Vec::new()
     };
+    let clean_filter = filter.trim();
+    if !clean_filter.is_empty() {
+        let needle = clean_filter.to_lowercase();
+        connections.retain(|item| value_matches_filter(item, &needle));
+        obj.insert("filter".into(), json!(clean_filter));
+    }
+    if let Some(lim) = limit {
+        if connections.len() > lim {
+            obj.insert("total".into(), json!(connections.len()));
+            connections.truncate(lim);
+        }
+    }
     let count = connections.len();
     obj.insert("connections".into(), Value::Array(connections));
     obj.insert("count".into(), json!(count));
@@ -3957,7 +4060,9 @@ impl FleetInner {
                 self.x86_location(driver, &phone, loc_act, lat, lon).await
             }
             "logs" => {
-                let lines = payload_f64(payload, "lines").unwrap_or(50.0) as i64;
+                let filter = payload_str(payload, "filter").trim();
+                let requested = payload_limit_usize(payload, 200).unwrap_or(50) as i64;
+                let fetch_lines = if filter.is_empty() { requested } else { requested.max(100) };
                 if is_macos {
                     if let Ok(r) = self
                         .macos_desktop_call(
@@ -3965,7 +4070,7 @@ impl FleetInner {
                             agent_port,
                             host_ssh_port,
                             "GET",
-                            &format!("/logs?lines={}", lines.clamp(1, 100)),
+                            &format!("/logs?lines={}", fetch_lines.clamp(1, 100)),
                             None,
                             10_000,
                         )
@@ -3990,7 +4095,7 @@ impl FleetInner {
                         })
                         .unwrap_or_else(|| "com.apple.Preferences".to_string())
                 };
-                self.x86_logs(driver, &phone, &bundle, lines, payload_str(payload, "filter")).await
+                self.x86_logs(driver, &phone, &bundle, if filter.is_empty() { requested } else { 200 }, filter).await
             }
             "processes" => {
                 if is_macos {
@@ -4025,9 +4130,10 @@ impl FleetInner {
                         return Ok(r);
                     }
                 }
-                let lines = payload_f64(payload, "lines").unwrap_or(50.0) as i64;
-                let limit = payload_f64(payload, "limit").map(|v| v as i64);
-                self.x86_network(driver, &phone, lines, limit, payload_str(payload, "filter")).await
+                let filter = payload_str(payload, "filter").trim();
+                let requested = payload_limit_usize(payload, 200).unwrap_or(50) as i64;
+                let fetch_lines = if filter.is_empty() { requested } else { 200 };
+                self.x86_network(driver, &phone, fetch_lines, None, filter).await
             }
             "exec" if is_macos => {
                 let command = payload_str(payload, "command");
@@ -4116,7 +4222,9 @@ impl FleetInner {
             }
             "foreground" => call("GET", "/foreground".into(), None, 12_000).await,
             "logs" => {
-                let ln = (payload_f64(payload, "lines").unwrap_or(20.0).trunc() as i64).clamp(1, 100);
+                let filter = payload_str(payload, "filter").trim();
+                let requested = payload_limit_usize(payload, 100).unwrap_or(20) as i64;
+                let ln = (if filter.is_empty() { requested } else { 100 }).clamp(1, 100);
                 call("GET", format!("/logs?lines={ln}"), None, 12_000).await
             }
             "apps" => {
@@ -4372,7 +4480,9 @@ impl FleetInner {
                 ui(vec!["foreground".into()]).await
             }
             "logs" => {
-                let ln = (payload_f64(payload, "lines").unwrap_or(25.0).trunc() as i64).clamp(1, 100);
+                let filter = payload_str(payload, "filter").trim();
+                let requested = payload_limit_usize(payload, 100).unwrap_or(25) as i64;
+                let ln = (if filter.is_empty() { requested } else { 100 }).clamp(1, 100);
                 if let Some(r) = self
                     .linux_desktop_call(slot, t, "GET", &format!("/logs?lines={ln}"), None, 12_000)
                     .await
@@ -4915,12 +5025,10 @@ impl FleetInner {
                 }))
             }
             "logs" => {
-                let lines = (payload_f64(payload, "lines").unwrap_or(50.0).trunc() as i64).clamp(1, 200);
                 let filter = payload_str(payload, "filter").trim();
-                let mut log_cmd = format!("logcat -d -v time -t {lines}");
-                if !filter.is_empty() && is_safe_logcat_filter(filter) {
-                    log_cmd.push_str(&format!(" {filter}:V '*:S'"));
-                }
+                let lines = payload_limit_usize(payload, 200).unwrap_or(50);
+                let fetch_lines = if filter.is_empty() { lines } else { lines.max(200) };
+                let log_cmd = format!("logcat -d -v time -t {fetch_lines}");
                 let crash_cmd = "logcat -d -b main,system,crash,events -v time -t 200";
                 let (log_res, crash_res) = tokio::join!(
                     self.android_run_shell(slot, serial, &log_cmd, 6000),
@@ -4930,7 +5038,7 @@ impl FleetInner {
                 let crash_val = crash_res?;
                 let log_out = log_val.get("stdout").and_then(Value::as_str).unwrap_or("");
                 let crash_out = crash_val.get("stdout").and_then(Value::as_str).unwrap_or("");
-                let entries = parse_android_logcat_entries(log_out, lines as usize);
+                let entries = parse_android_logcat_entries(log_out, fetch_lines);
                 let (crashes, anrs, _events) = scan_crashes_and_anrs(crash_out);
                 let count = entries.len();
                 Ok(json!({
@@ -7063,13 +7171,34 @@ impl FleetInner {
             let vp = resolve_slot_viewport(t.platform(), last.as_ref(), 0, 0);
             normalize_foreground_value(&mut res, t.platform(), vp);
         } else if action == "apps" && res.is_object() {
-            normalize_apps_value(&mut res, t.platform());
+            normalize_apps_value_opts(
+                &mut res,
+                t.platform(),
+                payload_str(payload, "scope"),
+                payload_str(payload, "filter"),
+                payload_limit_usize(payload, 500),
+            );
         } else if action == "processes" && res.is_object() {
-            normalize_processes_value(&mut res, t.platform());
+            normalize_processes_value_opts(
+                &mut res,
+                t.platform(),
+                payload_str(payload, "filter"),
+                payload_limit_usize(payload, 500),
+            );
         } else if action == "logs" && res.is_object() {
-            normalize_logs_value(&mut res, t.platform());
+            normalize_logs_value_opts(
+                &mut res,
+                t.platform(),
+                payload_str(payload, "filter"),
+                payload_limit_usize(payload, 200),
+            );
         } else if action == "network" && res.is_object() {
-            normalize_network_value(&mut res, t.platform());
+            normalize_network_value_opts(
+                &mut res,
+                t.platform(),
+                payload_str(payload, "filter"),
+                payload_limit_usize(payload, 500),
+            );
         } else if action == "clipboard" && res.is_object() {
             normalize_clipboard_value(&mut res, t.platform());
         }
@@ -8532,5 +8661,88 @@ mod tests {
         let (empty_rows, empty_cnt) = parse_sqlite_stdout("");
         assert_eq!(empty_cnt, 0);
         assert_eq!(empty_rows, json!([]));
+    }
+
+    #[test]
+    fn cross_os_logs_network_apps_processes_filters_and_limits() {
+        // 1. Logs filter matches strings and Windows event objects, slices tail to limit, and updates crashes.
+        let mut win_logs = json!({
+            "ok": true,
+            "crashes": 2,
+            "entries": [
+                {"id": 1, "level": "Warning", "message": "NtpClient timeout"},
+                {"id": 2, "level": "Error", "message": "Faulting application MyApp.exe"},
+                {"id": 3, "level": "Info", "message": "MyApp heartbeat"},
+                {"id": 4, "level": "Info", "message": "MyApp ready"}
+            ]
+        });
+        normalize_logs_value_opts(&mut win_logs, "windows", "myapp", Some(2));
+        assert_eq!(win_logs["count"], 2);
+        assert_eq!(win_logs["filter"], "myapp");
+        assert_eq!(win_logs["crashes"], 0);
+        assert_eq!(win_logs["entries"][0]["id"], 3);
+        assert_eq!(win_logs["entries"][1]["id"], 4);
+
+        let mut miss_logs = json!({
+            "ok": true,
+            "crashes": 1,
+            "entries": ["01-02 10:00:01 E/Foo: FATAL EXCEPTION"]
+        });
+        normalize_logs_value_opts(&mut miss_logs, "android", "__never_match__", Some(5));
+        assert_eq!(miss_logs["count"], 0);
+        assert_eq!(miss_logs["crashes"], 0);
+
+        // 2. Network filter + limit preserves total when truncated.
+        let mut net = json!({
+            "ok": true,
+            "connections": [
+                {"LocalPort": 1, "RemotePort": 443},
+                {"LocalPort": 2, "RemotePort": 80},
+                {"LocalPort": 3, "RemotePort": 443},
+                {"LocalPort": 4, "RemotePort": 443}
+            ]
+        });
+        normalize_network_value_opts(&mut net, "windows", "443", Some(2));
+        assert_eq!(net["count"], 2);
+        assert_eq!(net["total"], 3);
+        assert_eq!(net["filter"], "443");
+
+        // 3. Apps scope on iOS/macOS/Windows + filter across OSes.
+        let mut ios_apps = json!({
+            "ok": true,
+            "apps": [
+                {"bundle_id": "com.apple.mobilesafari", "kind": "System", "name": "Safari"},
+                {"bundle_id": "com.example.demo", "kind": "User", "name": "Demo"}
+            ]
+        });
+        normalize_apps_value_opts(&mut ios_apps, "ios", "third-party", "", None);
+        assert_eq!(ios_apps["count"], 1);
+        assert_eq!(ios_apps["scope"], "third-party");
+        assert_eq!(ios_apps["apps"][0]["bundle_id"], "com.example.demo");
+
+        let mut mac_apps = json!({
+            "ok": true,
+            "apps": [
+                {"bundle_id": "com.apple.finder", "path": "/System/Library/CoreServices/Finder.app", "name": "Finder"},
+                {"bundle_id": "com.example.tool", "path": "/Applications/Tool.app", "name": "Tool"}
+            ]
+        });
+        normalize_apps_value_opts(&mut mac_apps, "macos", "third-party", "tool", None);
+        assert_eq!(mac_apps["count"], 1);
+        assert_eq!(mac_apps["apps"][0]["name"], "Tool");
+
+        // 4. Processes filter + limit.
+        let mut procs = json!({
+            "ok": true,
+            "processes": [
+                {"pid": 1, "name": "chromium"},
+                {"pid": 2, "name": "xfdesktop"},
+                {"pid": 3, "name": "chromium-helper"}
+            ]
+        });
+        normalize_processes_value_opts(&mut procs, "linux", "chromium", Some(1));
+        assert_eq!(procs["count"], 1);
+        assert_eq!(procs["total"], 2);
+        assert_eq!(procs["processes"][0]["pid"], 1);
     }
 }

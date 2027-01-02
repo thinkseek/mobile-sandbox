@@ -10271,3 +10271,98 @@ test("5-OS file/SQLite/shell/ranking hardening: subshell isolation, empty/404 fi
   assert.match(macAgent, /\/usr\/bin\/log show --last 1m --style compact/);
   assert.ok(macAgent.indexOf("/usr/bin/log show") < macAgent.indexOf("/var/log/install.log"));
 });
+
+test("5-OS logs/network/apps/processes filters, limits, and cross-OS apps scope parity", async () => {
+  const {
+    normalizeLogsResult,
+    normalizeNetworkResult,
+    normalizeAppsResult,
+    normalizeProcessesResult,
+  } = await import("../src/vm_contract.mjs");
+
+  const winLogs = normalizeLogsResult({
+    ok: true,
+    crashes: 2,
+    entries: [
+      { id: 1, level: "Warning", message: "NtpClient timeout" },
+      { id: 2, level: "Error", message: "Faulting application MyApp.exe" },
+      { id: 3, level: "Info", message: "MyApp heartbeat" },
+      { id: 4, level: "Info", message: "MyApp ready" },
+    ],
+  }, "windows", { filter: "myapp", limit: 2 });
+  assert.equal(winLogs.count, 2);
+  assert.equal(winLogs.filter, "myapp");
+  assert.equal(winLogs.crashes, 0);
+  assert.equal(winLogs.entries[0].id, 3);
+  assert.equal(winLogs.entries[1].id, 4);
+
+  const missLogs = normalizeLogsResult({
+    ok: true,
+    crashes: 1,
+    entries: ["01-02 10:00:01 E/Foo: FATAL EXCEPTION"],
+  }, "android", { filter: "__never_match__", lines: 5 });
+  assert.equal(missLogs.count, 0);
+  assert.equal(missLogs.crashes, 0);
+
+  const net = normalizeNetworkResult({
+    ok: true,
+    connections: [
+      { LocalPort: 1, RemotePort: 443 },
+      { LocalPort: 2, RemotePort: 80 },
+      { LocalPort: 3, RemotePort: 443 },
+      { LocalPort: 4, RemotePort: 443 },
+    ],
+  }, "windows", { filter: "443", lines: 2 });
+  assert.equal(net.count, 2);
+  assert.equal(net.total, 3);
+  assert.equal(net.filter, "443");
+
+  const iosApps = normalizeAppsResult({
+    ok: true,
+    apps: [
+      { bundle_id: "com.apple.mobilesafari", kind: "System", name: "Safari" },
+      { bundle_id: "com.example.demo", kind: "User", name: "Demo" },
+    ],
+  }, "ios", { scope: "third-party" });
+  assert.equal(iosApps.count, 1);
+  assert.equal(iosApps.scope, "third-party");
+  assert.equal(iosApps.apps[0].bundle_id, "com.example.demo");
+
+  const macApps = normalizeAppsResult({
+    ok: true,
+    apps: [
+      { bundle_id: "com.apple.finder", path: "/System/Library/CoreServices/Finder.app", name: "Finder" },
+      { bundle_id: "com.example.tool", path: "/Applications/Tool.app", name: "Tool" },
+    ],
+  }, "macos", { scope: "third-party", filter: "tool" });
+  assert.equal(macApps.count, 1);
+  assert.equal(macApps.apps[0].name, "Tool");
+
+  const procs = normalizeProcessesResult({
+    ok: true,
+    processes: [
+      { pid: 1, name: "chromium" },
+      { pid: 2, name: "xfdesktop" },
+      { pid: 3, name: "chromium-helper" },
+    ],
+  }, "linux", { filter: "chromium", lines: 1 });
+  assert.equal(procs.count, 1);
+  assert.equal(procs.total, 2);
+  assert.equal(procs.processes[0].pid, 1);
+
+  const { parseVmCliArgs } = await import("../src/cli.mjs");
+  const { MCP_CORE_TOOLS } = await import("../src/mcp_server.mjs");
+  const psParsed = parseVmCliArgs(["processes", "linux-11", "--filter", "chromium", "--limit", "5"]);
+  assert.equal(psParsed.payload.action, "processes");
+  assert.equal(psParsed.payload.filter, "chromium");
+  assert.equal(psParsed.payload.lines, 5);
+  const appsParsed = parseVmCliArgs(["apps", "ios-1", "--scope", "third-party", "--filter", "demo", "--lines", "3"]);
+  assert.equal(appsParsed.payload.scope, "third-party");
+  assert.equal(appsParsed.payload.filter, "demo");
+  assert.equal(appsParsed.payload.lines, 3);
+  const netParsed = parseVmCliArgs(["network", "win11-21", "--filter", "443", "--limit", "2"]);
+  assert.equal(netParsed.payload.filter, "443");
+  assert.equal(netParsed.payload.lines, 2);
+  const ctrlProps = MCP_CORE_TOOLS.find((t) => t.name === "sandbox_vm_control")?.inputSchema?.properties || {};
+  assert.ok(ctrlProps.scope && ctrlProps.limit && ctrlProps.filter);
+});
