@@ -1,5 +1,4 @@
-#![allow(dead_code)]
-
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -589,6 +588,76 @@ pub fn resolve_jailed_host_path(base_dir: &Path, raw_path: &str, must_exist: boo
     Ok(resolved)
 }
 
+pub fn bool_flag(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64() != Some(0),
+        Some(Value::String(s)) => matches!(s.trim(), "1" | "true" | "yes" | "on"),
+        _ => false,
+    }
+}
+
+pub fn b64_decode(raw: &str) -> Option<Vec<u8>> {
+    let clean: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean.is_empty() {
+        return Some(Vec::new());
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(&clean)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&clean))
+        .ok()
+}
+
+pub fn mcp_text(res: &Value) -> String {
+    res.get("content")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.iter().find(|c| c.get("type").and_then(Value::as_str) == Some("text")))
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn is_valid_checkpoint_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 48
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+pub fn percent_decode(s: &str, plus_as_space: bool) -> String {
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if plus_as_space && bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
 pub fn platform_capabilities_json() -> Value {
     json!({
         "android": {
@@ -599,7 +668,7 @@ pub fn platform_capabilities_json() -> Value {
             "cairn_verify": true,
             "rl_vecenv": true,
             "checkpoint": "grpc-snapshot",
-            "actions": ["screenshot","snapshot","foreground","tap","click","double_click","right_click","drag","swipe","scroll","type","key","hotkey","button","launch","clipboard","location","file_push","file_pull","logs","processes","apps","network","checkpoint","baseline","verify","record","exec","batch"]
+            "actions": ["capabilities","screenshot","snapshot","foreground","tap","click","double_click","right_click","drag","swipe","scroll","type","key","hotkey","button","launch","clipboard","location","file_push","file_pull","logs","processes","apps","network","checkpoint","baseline","verify","record","exec","batch"]
         },
         "ios": {
             "coord_spaces": ["point", "norm1000"],
@@ -609,7 +678,7 @@ pub fn platform_capabilities_json() -> Value {
             "cairn_verify": true,
             "rl_vecenv": true,
             "checkpoint": "sim-saved",
-            "actions": ["screenshot","snapshot","foreground","tap","click","double_click","right_click","drag","swipe","scroll","type","key","hotkey","button","launch","clipboard","location","logs","processes","apps","network","checkpoint","baseline","verify","record","batch"]
+            "actions": ["capabilities","screenshot","snapshot","foreground","tap","click","double_click","right_click","drag","swipe","scroll","type","key","hotkey","button","launch","clipboard","location","logs","processes","apps","network","checkpoint","baseline","verify","record","batch"]
         },
         "macos": {
             "coord_spaces": ["point", "norm1000"],
@@ -619,7 +688,7 @@ pub fn platform_capabilities_json() -> Value {
             "cairn_verify": true,
             "rl_vecenv": true,
             "checkpoint": "sim-saved",
-            "actions": ["screenshot","snapshot","foreground","tap","click","double_click","right_click","drag","swipe","scroll","type","key","hotkey","button","launch","clipboard","file_push","file_pull","logs","processes","apps","network","checkpoint","baseline","verify","record","exec","batch"]
+            "actions": ["capabilities","screenshot","snapshot","foreground","tap","click","double_click","right_click","drag","swipe","scroll","type","key","hotkey","button","launch","clipboard","location","file_push","file_pull","logs","processes","apps","network","checkpoint","baseline","verify","record","exec","batch"]
         },
         "windows": {
             "coord_spaces": ["pixel", "norm1000"],
@@ -629,7 +698,7 @@ pub fn platform_capabilities_json() -> Value {
             "cairn_verify": true,
             "rl_vecenv": true,
             "checkpoint": "qmp-frozen-cow",
-            "actions": ["screenshot","snapshot","foreground","tap","click","double_click","right_click","drag","swipe","scroll","type","key","hotkey","button","launch","clipboard","file_push","file_pull","logs","processes","apps","network","checkpoint","baseline","verify","record","exec","batch"]
+            "actions": ["capabilities","screenshot","snapshot","foreground","tap","click","double_click","right_click","drag","swipe","scroll","type","key","hotkey","button","launch","clipboard","file_push","file_pull","logs","processes","apps","network","checkpoint","baseline","verify","record","exec","batch"]
         },
         "linux": {
             "coord_spaces": ["pixel", "norm1000"],
@@ -639,7 +708,7 @@ pub fn platform_capabilities_json() -> Value {
             "cairn_verify": true,
             "rl_vecenv": true,
             "checkpoint": "qmp-frozen-cow",
-            "actions": ["screenshot","snapshot","foreground","tap","click","double_click","right_click","drag","swipe","scroll","type","key","hotkey","button","launch","clipboard","file_push","file_pull","logs","processes","apps","network","checkpoint","baseline","verify","record","exec","batch"]
+            "actions": ["capabilities","screenshot","snapshot","foreground","tap","click","double_click","right_click","drag","swipe","scroll","type","key","hotkey","button","launch","clipboard","file_push","file_pull","logs","processes","apps","network","checkpoint","baseline","verify","record","exec","batch"]
         }
     })
 }

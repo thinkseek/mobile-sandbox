@@ -327,34 +327,19 @@ async fn write_response<W: tokio::io::AsyncWrite + Unpin>(wr: &mut W, resp: &Res
     wr.flush().await
 }
 
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn parse_target(target: &str) -> (String, HashMap<String, String>) {
     let (raw_path, raw_q) = target.split_once('?').unwrap_or((target, ""));
-    let path = percent_decode(raw_path.split('#').next().unwrap_or(raw_path));
+    let path = crate::types::percent_decode(raw_path.split('#').next().unwrap_or(raw_path), true);
     let mut query = HashMap::new();
     for pair in raw_q.split('&') {
         if pair.is_empty() {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        query.insert(percent_decode(k), percent_decode(v));
+        query.insert(
+            crate::types::percent_decode(k, true),
+            crate::types::percent_decode(v, true),
+        );
     }
     (path, query)
 }
@@ -627,9 +612,9 @@ async fn handle_request(state: &GatewayState, req: &Request) -> Response {
             }
             let binary_out = wants_binary_rl(req, &body);
             let res = match sub {
-                "reset" => fleet.rl_reset(slot, &body, binary_out).await,
-                "step" => fleet.rl_step(slot, &body, binary_out).await,
-                _ => fleet.rl_observe(slot, &body, binary_out).await,
+                "reset" => fleet.rl_reset(slot, &body).await,
+                "step" => fleet.rl_step(slot, &body).await,
+                _ => fleet.rl_observe(slot, &body).await,
             };
             return match res {
                 Ok(v) if binary_out => Response::binary_rl(200, v),
@@ -651,7 +636,7 @@ async fn handle_request(state: &GatewayState, req: &Request) -> Response {
                 }
             }
             let binary_out = wants_binary_rl(req, &body);
-            let out = fleet.rl_batch(ops, binary_out).await;
+            let out = fleet.rl_batch(ops).await;
             let status = if out.get("ok").and_then(Value::as_bool) == Some(true) { 200 } else { 207 };
             return if binary_out { Response::binary_rl(status, out) } else { Response::json(status, &out) };
         }
@@ -811,8 +796,6 @@ async fn handle_legacy(state: &GatewayState, req: &Request, method: &str, path: 
             let lease_owner = if val_str(&body, "by").is_some() { val_str(&body, "by").unwrap_or(uid) } else { uid };
             if !force {
                 if let Err(e) = fleet.check_lease_access(&target.slot, lease_owner) {
-                    // Bidirectional check: only deny if a different fleet owner holds it.
-                    if e.status != 409 { return Response::api_err(e); }
                     return Response::api_err(e);
                 }
             }
@@ -1091,9 +1074,9 @@ async fn handle_legacy(state: &GatewayState, req: &Request, method: &str, path: 
         ("POST", "/env/reset") | ("POST", "/env/step") | ("POST", "/env/observe") => {
             let binary_out = wants_binary_rl(req, &body);
             let res = match path {
-                "/env/reset" => fleet.rl_reset(slot, &body, binary_out).await,
-                "/env/step" => fleet.rl_step(slot, &body, binary_out).await,
-                _ => fleet.rl_observe(slot, &body, binary_out).await,
+                "/env/reset" => fleet.rl_reset(slot, &body).await,
+                "/env/step" => fleet.rl_step(slot, &body).await,
+                _ => fleet.rl_observe(slot, &body).await,
             };
             match res {
                 Ok(v) if binary_out => Response::binary_rl(200, v),
@@ -1124,12 +1107,11 @@ async fn handle_legacy(state: &GatewayState, req: &Request, method: &str, path: 
                 ops.push(Value::Object(m));
             }
             let binary_out = wants_binary_rl(req, &body);
-            let out = fleet.rl_batch(&ops, binary_out).await;
+            let out = fleet.rl_batch(&ops).await;
             let status = if out.get("ok").and_then(Value::as_bool) == Some(true) { 200 } else { 207 };
             if binary_out { Response::binary_rl(status, out) } else { Response::json(status, &out) }
         }
         ("GET", "/env/trajectory") => Response::json(200, &fleet.rl_trajectory(slot)),
-        ("GET", "/env/stats") => Response::json(200, &fleet.rl_stats()),
         _ => Response::json(404, &json!({ "ok": false, "error": "not_found" })),
     }
 }

@@ -1,8 +1,6 @@
-#![allow(dead_code)]
-
 use crate::http_client::HttpPool;
 use crate::pixel::{compute_frame_hash, probe_image_dims};
-use crate::types::{UiElement, Viewport, X86SimHostConfig};
+use crate::types::{mcp_text, UiElement, Viewport, X86SimHostConfig};
 use base64::Engine;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -312,23 +310,7 @@ fn parse_sse_or_json(raw: &str) -> Result<Value, String> {
     serde_json::from_str(raw.trim()).map_err(|e| format!("parse MCP response failed: {e}"))
 }
 
-fn mcp_text(result: &Value) -> String {
-    result
-        .get("content")
-        .and_then(|c| c.as_array())
-        .and_then(|arr| arr.iter().find(|c| c.get("type").and_then(|t| t.as_str()) == Some("text")))
-        .and_then(|c| c.get("text"))
-        .and_then(|t| t.as_str())
-        .unwrap_or("")
-        .to_string()
-}
-
-fn parse_json_or_raw(s: &str) -> Value {
-    serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_string()))
-}
-
 pub struct X86SimDriver {
-    pub cfg: X86SimHostConfig,
     pub http: HttpPool,
     pub vm_tools_dir: PathBuf,
     hub_url: String,
@@ -353,7 +335,6 @@ impl X86SimDriver {
             }
         };
         Self {
-            cfg,
             http,
             vm_tools_dir: vm_tools_dir.into(),
             hub_url,
@@ -363,10 +344,6 @@ impl X86SimDriver {
             req_id: AtomicU64::new(1),
             ocr_cache: StdMutex::new(VecDeque::with_capacity(OCR_CACHE_MAX_ENTRIES)),
         }
-    }
-
-    pub fn token(&self) -> &str {
-        &self.token
     }
 
     pub fn has_hub(&self) -> bool {
@@ -460,31 +437,6 @@ impl X86SimDriver {
             return Err(mcp_text(&r));
         }
         Ok(r)
-    }
-
-    pub async fn probe_hub(&self) -> Value {
-        if !self.has_hub() {
-            return json!({ "configured": false, "reachable": false, "status": 0, "fast_path": false });
-        }
-        let auth = if self.token.is_empty() { String::new() } else { format!("Bearer {}", self.token) };
-        let hdrs: Vec<(&str, &str)> = if auth.is_empty() { vec![] } else { vec![("Authorization", auth.as_str())] };
-        match self.http.request("GET", &self.hub_url, &hdrs, None, 3_000).await {
-            Ok(r) => json!({
-                "configured": true,
-                "url": self.hub_url,
-                "reachable": (200..400).contains(&r.status) || r.status == 401,
-                "status": r.status,
-                "fast_path": true,
-            }),
-            Err(e) => json!({
-                "configured": true,
-                "url": self.hub_url,
-                "reachable": false,
-                "status": 0,
-                "fast_path": true,
-                "error": e,
-            }),
-        }
     }
 
     fn annotate_list_transport(v: Value, transport: &str) -> Value {
@@ -848,7 +800,7 @@ mod tests {
             slots: vec![],
         };
         let driver = X86SimDriver::new(cfg, HttpPool::new(), &tmp);
-        assert_eq!(driver.token(), "secret-tok-1234567890");
+        assert_eq!(driver.token, "secret-tok-1234567890");
 
         let r1 = driver.call_tool("tap", json!({"phone":"ios-1","target":"@e1"})).await.unwrap();
         assert_eq!(mcp_text(&r1), "json-ok");
@@ -863,9 +815,6 @@ mod tests {
         let shot = driver.screenshot("ios-1", "png").await.unwrap();
         assert_eq!(shot.len(), 64);
         assert_eq!(&shot[..4], &[0x89, b'P', b'N', b'G']);
-
-        let probe = driver.probe_hub().await;
-        assert_eq!(probe["reachable"], Value::Bool(true));
         assert!(saw_auth.load(Ordering::SeqCst));
 
         let listed = driver.list_devices().await.unwrap();

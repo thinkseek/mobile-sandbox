@@ -2,8 +2,7 @@ use crate::cairn_verified::{
     mobile_sandbox_decide_verification, mobile_sandbox_rl_episode_step, MobileSandboxRlStepOutcome,
     MobileSandboxRlStepReq, MobileSandboxVerifyInput, MobileSandboxVerifyVerdict,
 };
-use crate::types::ApiError;
-use base64::Engine as _;
+use crate::types::{b64_decode, bool_flag, ApiError};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -99,15 +98,6 @@ pub struct VerifySignals {
 
 fn non_empty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-}
-
-fn bool_flag(v: Option<&Value>) -> bool {
-    match v {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_i64() != Some(0),
-        Some(Value::String(s)) => matches!(s.trim(), "1" | "true" | "yes" | "on"),
-        _ => false,
-    }
 }
 
 fn string_list(v: Option<&Value>) -> Vec<String> {
@@ -391,24 +381,11 @@ pub fn encode_binary_rl_payload(meta: &Value, frames: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-fn decode_frame_b64(s: &str) -> Option<Vec<u8>> {
-    let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    if clean.is_empty() {
-        return None;
-    }
-    base64::engine::general_purpose::STANDARD
-        .decode(&clean)
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&clean))
-        .ok()
-        .filter(|b| !b.is_empty())
-}
-
 fn strip_obs_frame(obs: &mut Value, frames: &mut Vec<Vec<u8>>, offset: &mut usize) {
     let Some(obj) = obs.as_object_mut() else { return };
     let b64 = ["frame_b64", "frameBase64", "frame_base64"]
         .iter()
-        .find_map(|k| obj.get(*k).and_then(Value::as_str))
-        .and_then(decode_frame_b64);
+        .find_map(|k| obj.get(*k).and_then(Value::as_str).and_then(b64_decode).filter(|b| !b.is_empty()));
     for k in ["frameBuffer", "frame_b64", "frameBase64", "frame_base64"] {
         obj.remove(k);
     }
@@ -442,7 +419,7 @@ pub fn strip_and_encode_binary_rl(mut payload: Value) -> Vec<u8> {
     encode_binary_rl_payload(&payload, &frames)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn decode_obs_slices(obs: &Value, data: &[u8], frames: &mut Vec<Vec<u8>>) -> Result<(), String> {
     let off = obs.get("frameByteOffset").and_then(Value::as_u64).unwrap_or(0);
     let len = obs.get("frameByteLength").and_then(Value::as_u64).unwrap_or(0);
@@ -454,7 +431,7 @@ fn decode_obs_slices(obs: &Value, data: &[u8], frames: &mut Vec<Vec<u8>>) -> Res
     Ok(())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn decode_binary_rl_payload(buf: &[u8]) -> Result<(Value, Vec<Vec<u8>>), String> {
     if buf.len() < 4 {
         return Err("invalid binary RL payload: shorter than 4-byte header".into());
@@ -480,18 +457,58 @@ pub fn decode_binary_rl_payload(buf: &[u8]) -> Result<(Value, Vec<Vec<u8>>), Str
     Ok((meta, frames))
 }
 
-#[allow(dead_code)]
+const MAX_TRAJECTORY_STEPS: usize = 200;
+
+#[derive(Debug, Clone)]
+pub struct RlCfg {
+    pub obs_mode: String,
+    pub format: String,
+    pub width: u32,
+    pub height: u32,
+    pub som: bool,
+    pub max_steps: i32,
+    pub max_stale_steps: i32,
+    pub step_penalty: f64,
+    pub terminal_reward: f64,
+    pub verify: Option<Value>,
+    pub max_elements: usize,
+}
+
+impl Default for RlCfg {
+    fn default() -> Self {
+        Self {
+            obs_mode: "hybrid".into(),
+            format: "png".into(),
+            width: 0,
+            height: 0,
+            som: false,
+            max_steps: 30,
+            max_stale_steps: 6,
+            step_penalty: -0.01,
+            terminal_reward: 1.0,
+            verify: None,
+            max_elements: 80,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RlStepContext {
+    pub cfg: RlCfg,
+    pub stale_steps: i32,
+    pub last_frame_hash: String,
+}
+
 pub struct RlSlotEpisode {
     pub episode_id: String,
     pub slot: String,
     pub platform: String,
+    pub cfg: RlCfg,
     pub step_count: i32,
-    pub max_steps: i32,
     pub done: bool,
-    pub obs_mode: String,
-    pub total_reward: f64,
+    pub stale_steps: i32,
+    pub last_frame_hash: String,
     pub trajectory: Vec<Value>,
-    pub baseline: Option<SlotBaseline>,
 }
 
 #[derive(Default)]
@@ -499,6 +516,7 @@ pub struct RlEnvStore {
     episodes: Mutex<HashMap<String, RlSlotEpisode>>,
     resets: AtomicU64,
     steps: AtomicU64,
+    batches: AtomicU64,
     completed: AtomicU64,
     succeeded: AtomicU64,
 }
@@ -524,29 +542,28 @@ impl RlEnvStore {
         &self,
         slot: &str,
         platform: &str,
-        max_steps: i32,
-        obs_mode: &str,
-        baseline: Option<SlotBaseline>,
+        mut cfg: RlCfg,
+        last_frame_hash: &str,
     ) -> String {
+        cfg.max_steps = cfg.max_steps.max(1);
         let episode_id = format!("ep_{}_{}", slot.trim(), Uuid::new_v4().simple());
         let ep = RlSlotEpisode {
             episode_id: episode_id.clone(),
             slot: slot.trim().to_string(),
             platform: platform.to_string(),
+            cfg,
             step_count: 0,
-            max_steps: max_steps.max(1),
             done: false,
-            obs_mode: obs_mode.to_string(),
-            total_reward: 0.0,
+            stale_steps: 0,
+            last_frame_hash: last_frame_hash.to_string(),
             trajectory: Vec::new(),
-            baseline,
         };
         self.episodes.lock().unwrap_or_else(|e| e.into_inner()).insert(ep.slot.clone(), ep);
         self.resets.fetch_add(1, Ordering::Relaxed);
         episode_id
     }
 
-    pub fn check_step_allowed(&self, slot: &str) -> Result<(i32, i32), ApiError> {
+    pub fn begin_step(&self, slot: &str) -> Result<RlStepContext, ApiError> {
         let map = self.episodes.lock().unwrap_or_else(|e| e.into_inner());
         let ep = map.get(slot.trim()).ok_or_else(|| {
             ApiError::conflict("episode_not_reset", format!("episode not initialized for {}; call reset first", slot.trim()))
@@ -556,7 +573,21 @@ impl RlEnvStore {
             return Err(ApiError::conflict("episode_done", format!("episode already done for {}; call reset", slot.trim()))
                 .with_extra(json!({ "slot": slot.trim() })));
         }
-        Ok((ep.step_count, ep.max_steps))
+        Ok(RlStepContext {
+            cfg: ep.cfg.clone(),
+            stale_steps: ep.stale_steps,
+            last_frame_hash: ep.last_frame_hash.clone(),
+        })
+    }
+
+    pub fn episode_meta(&self, slot: &str) -> Option<(String, i32, RlCfg)> {
+        let map = self.episodes.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(slot.trim())
+            .map(|ep| (ep.episode_id.clone(), ep.step_count, ep.cfg.clone()))
+    }
+
+    pub fn record_batch(&self) {
+        self.batches.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_step(
@@ -604,21 +635,26 @@ impl RlEnvStore {
             || obs_summary.get("crash_detected").and_then(Value::as_bool).unwrap_or(false);
         let anr_detected = obs_summary.get("delta_anrs").and_then(Value::as_i64).unwrap_or(0) > 0
             || obs_summary.get("anr_detected").and_then(Value::as_bool).unwrap_or(false);
+        let frame_hash = obs_summary
+            .get("frame_hash")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let stale_steps = obs_summary
             .get("stale_steps")
             .and_then(Value::as_i64)
-            .unwrap_or(0)
+            .unwrap_or(ep.stale_steps as i64)
             .clamp(0, i32::MAX as i64) as i32;
         let max_stale_steps = obs_summary
             .get("max_stale_steps")
             .and_then(Value::as_i64)
-            .unwrap_or(0)
+            .unwrap_or(ep.cfg.max_stale_steps as i64)
             .clamp(0, i32::MAX as i64) as i32;
 
         ep.step_count += 1;
         let k = mobile_sandbox_rl_episode_step(MobileSandboxRlStepReq {
             step: ep.step_count,
-            max_steps: ep.max_steps,
+            max_steps: ep.cfg.max_steps,
             crash_detected,
             anr_detected,
             stale_steps,
@@ -628,24 +664,30 @@ impl RlEnvStore {
             l0_terminal_ok,
         });
 
-        let terminal_reward = if k.allow_terminal_reward { 1.0 } else { 0.0 };
-        let reward = terminal_reward;
+        let terminal_reward = if k.allow_terminal_reward { ep.cfg.terminal_reward } else { 0.0 };
+        let step_penalty = ep.cfg.step_penalty;
+        let reward = ((terminal_reward + step_penalty) * 10_000.0).round() / 10_000.0;
         ep.done = k.done;
-        ep.total_reward = (ep.total_reward + reward) * 10_000.0;
-        ep.total_reward = ep.total_reward.round() / 10_000.0;
+        ep.stale_steps = stale_steps;
+        if !frame_hash.is_empty() {
+            ep.last_frame_hash = frame_hash.clone();
+        }
         let outcome = rl_outcome_name(k.outcome);
         let step = ep.step_count;
-        let max_steps = ep.max_steps;
+        let max_steps = ep.cfg.max_steps;
         let episode_id = ep.episode_id.clone();
         let platform = ep.platform.clone();
 
-        ep.trajectory.push(json!({
-            "step": step,
-            "action": action_val,
-            "reward": reward,
-            "done": ep.done,
-            "outcome": outcome,
-        }));
+        if ep.trajectory.len() < MAX_TRAJECTORY_STEPS {
+            ep.trajectory.push(json!({
+                "step": step,
+                "action": act_name,
+                "reward": reward,
+                "done": ep.done,
+                "outcome": outcome,
+                "frame_hash": frame_hash,
+            }));
+        }
 
         self.steps.fetch_add(1, Ordering::Relaxed);
         if ep.done {
@@ -664,13 +706,13 @@ impl RlEnvStore {
             "truncated": k.truncated,
             "outcome": outcome,
             "reward": reward,
-            "reward_breakdown": { "step_penalty": 0.0, "terminal_reward": terminal_reward },
+            "reward_breakdown": { "step_penalty": step_penalty, "terminal_reward": terminal_reward },
             "step": step,
             "max_steps": max_steps,
+            "stale_steps": stale_steps,
         }))
     }
 
-    #[allow(dead_code)]
     pub fn get_trajectory(&self, slot: &str) -> Value {
         let map = self.episodes.lock().unwrap_or_else(|e| e.into_inner());
         match map.get(slot.trim()) {
@@ -680,8 +722,6 @@ impl RlEnvStore {
                 "platform": ep.platform,
                 "episode_id": ep.episode_id,
                 "done": ep.done,
-                "obs_mode": ep.obs_mode,
-                "baseline_captured": ep.baseline.is_some(),
                 "count": ep.trajectory.len(),
                 "trajectory": ep.trajectory,
             }),
@@ -705,6 +745,7 @@ impl RlEnvStore {
             "episodes": map.len(),
             "resets": self.resets.load(Ordering::Relaxed),
             "steps": self.steps.load(Ordering::Relaxed),
+            "batches": self.batches.load(Ordering::Relaxed),
             "completed": self.completed.load(Ordering::Relaxed),
             "succeeded": self.succeeded.load(Ordering::Relaxed),
         })
@@ -718,7 +759,16 @@ impl RlEnvStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use serde_json::json;
+
+    fn test_rl_cfg(max_steps: i32) -> RlCfg {
+        RlCfg {
+            max_steps,
+            step_penalty: 0.0,
+            ..RlCfg::default()
+        }
+    }
 
     fn b64(bytes: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -929,13 +979,13 @@ mod tests {
     #[test]
     fn rl_env_anti_reward_hacking_and_isolation() {
         let store = RlEnvStore::new();
-        let err = store.check_step_allowed("android-a1").unwrap_err();
+        let err = store.begin_step("android-a1").unwrap_err();
         assert_eq!(err.status, 409);
         assert_eq!(err.code, "episode_not_reset");
 
-        let ep1 = store.reset_episode("android-a1", "android", 10, "hybrid", None);
+        let ep1 = store.reset_episode("android-a1", "android", test_rl_cfg(10), "");
         assert!(ep1.starts_with("ep_android-a1_"));
-        assert_eq!(store.check_step_allowed("android-a1").unwrap(), (0, 10));
+        assert_eq!(store.begin_step("android-a1").unwrap().cfg.max_steps, 10);
 
         let r1 = store.record_step("android-a1", json!({ "action": "tap", "x": 100, "y": 200 }), None, json!({})).unwrap();
         assert_eq!(r1["done"], false);
@@ -952,11 +1002,11 @@ mod tests {
         let post_done = store.record_step("android-a1", json!({ "action": "done" }), None, json!({})).unwrap_err();
         assert_eq!(post_done.status, 409);
         assert_eq!(post_done.code, "episode_done");
-        assert_eq!(store.check_step_allowed("android-a1").unwrap_err().code, "episode_done");
+        assert_eq!(store.begin_step("android-a1").unwrap_err().code, "episode_done");
         assert_eq!(store.get_trajectory("android-a1")["count"], 2);
 
         // Verified done -> reward 1.0
-        let ep2 = store.reset_episode("android-a1", "android", 5, "tree", None);
+        let ep2 = store.reset_episode("android-a1", "android", test_rl_cfg(5), "");
         assert_ne!(ep1, ep2);
         let verify_ok = json!({ "ok": true, "verdict": "pass", "score": 100 });
         let r3 = store.record_step("android-a1", json!({ "action": "done" }), Some(&verify_ok), json!({})).unwrap();
@@ -969,7 +1019,7 @@ mod tests {
         store.clear_slot("android-a1");
         assert_eq!(store.get_trajectory("android-a1")["count"], 0);
         assert_eq!(store.get_trajectory("android-a1")["trajectory"], json!([]));
-        assert_eq!(store.check_step_allowed("android-a1").unwrap_err().code, "episode_not_reset");
+        assert_eq!(store.begin_step("android-a1").unwrap_err().code, "episode_not_reset");
         let stats = store.get_stats();
         assert_eq!(stats["resets"], 2);
         assert_eq!(stats["succeeded"], 1);
@@ -978,7 +1028,7 @@ mod tests {
     #[test]
     fn rl_env_stale_truncation_need_human_and_crash_wired_through_cairn() {
         let store = RlEnvStore::new();
-        store.reset_episode("linux-11", "linux", 10, "hybrid", None);
+        store.reset_episode("linux-11", "linux", test_rl_cfg(10), "");
 
         // Stale step below threshold continues
         let s1 = store
@@ -1007,10 +1057,10 @@ mod tests {
         assert_eq!(s2["outcome"], "truncated_stale");
         assert_eq!(s2["reward"], 0.0);
         // Subsequent step is rejected as episode_done because rl_store itself transitioned to done
-        assert_eq!(store.check_step_allowed("linux-11").unwrap_err().code, "episode_done");
+        assert_eq!(store.begin_step("linux-11").unwrap_err().code, "episode_done");
 
         // need_human terminates cleanly without reward
-        store.reset_episode("linux-11", "linux", 10, "hybrid", None);
+        store.reset_episode("linux-11", "linux", test_rl_cfg(10), "");
         let h = store
             .record_step("linux-11", json!({ "action": "need_human" }), None, json!({}))
             .unwrap();
@@ -1020,7 +1070,7 @@ mod tests {
         assert_eq!(h["reward"], 0.0);
 
         // Crash on terminal done blocks reward and reports terminated_crash
-        store.reset_episode("linux-11", "linux", 10, "hybrid", None);
+        store.reset_episode("linux-11", "linux", test_rl_cfg(10), "");
         let c = store
             .record_step(
                 "linux-11",
@@ -1034,7 +1084,7 @@ mod tests {
         assert_eq!(c["reward"], 0.0);
 
         // ANR on terminal done also blocks reward via Cairn anr_detected, and nested action objects work
-        store.reset_episode("android-a1", "android", 10, "hybrid", None);
+        store.reset_episode("android-a1", "android", test_rl_cfg(10), "");
         let nested = store
             .record_step(
                 "android-a1",
