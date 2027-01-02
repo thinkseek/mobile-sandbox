@@ -172,9 +172,17 @@ sub get_apps {
 
 my $WINS_CACHE = undef;
 my $WINS_CACHE_AT = 0;
+my $WINS_REFRESH_PID = 0;
 my $WINS_TMP = "/tmp/.ms-agent-wins-$PORT.json";
 
 sub _spawn_windows_refresh {
+    if ($WINS_REFRESH_PID > 0) {
+        my $w = waitpid($WINS_REFRESH_PID, 1);
+        if ($w == 0 && kill(0, $WINS_REFRESH_PID)) {
+            return;
+        }
+        $WINS_REFRESH_PID = 0;
+    }
     my $jxa = 'ObjC.import("CoreGraphics"); ObjC.import("Foundation");'
             . ' var raw = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0);'
             . ' var arr = ObjC.deepUnwrap(ObjC.castRefToObject(raw)) || [];'
@@ -201,6 +209,7 @@ sub _spawn_windows_refresh {
         rename("$WINS_TMP.new", $WINS_TMP) if $rc == 0 && -s "$WINS_TMP.new";
         exit 0;
     }
+    $WINS_REFRESH_PID = $pid;
 }
 
 sub get_windows {
@@ -276,6 +285,9 @@ sub get_logs {
     if (!@entries) {
         my ($rc, $out) = run_cmd("log show --last 1m --style compact 2>/dev/null | tail -n $lines", undef, 4);
         @entries = grep { /\S/ } split /\r?\n/, utf8_str($out) if $rc == 0;
+    }
+    if (@entries > $lines) {
+        @entries = @entries[-$lines..-1];
     }
     return {
         ok => JSON::PP::true,

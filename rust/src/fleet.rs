@@ -943,6 +943,75 @@ fn parse_x86_logs_entries(out: &str, max_lines: usize) -> Vec<String> {
     entries
 }
 
+fn is_logcat_banner_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("-----") && trimmed.to_ascii_lowercase().contains("beginning of ")
+}
+
+fn parse_android_logcat_entries(log_out: &str, max_lines: usize) -> Vec<String> {
+    let mut entries: Vec<String> = log_out
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !is_logcat_banner_line(l))
+        .map(String::from)
+        .collect();
+    if max_lines > 0 && entries.len() > max_lines {
+        let start = entries.len() - max_lines;
+        entries.drain(..start);
+    }
+    entries
+}
+
+fn resolve_log_bundle_id(platform: &str, payload: &Value, baseline: Option<&SlotBaseline>) -> String {
+    for key in ["bundle_id", "bundleId", "package"] {
+        let v = payload_str(payload, key).trim();
+        if !v.is_empty() {
+            return v.to_string();
+        }
+    }
+    if platform == "ios" {
+        if let Some(b) = baseline {
+            let base_bundle = b
+                .foreground
+                .get("bundle_id")
+                .or_else(|| b.foreground.get("app"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !base_bundle.is_empty() && !base_bundle.eq_ignore_ascii_case("com.apple.springboard") {
+                return base_bundle.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn normalize_rl_step_payload(opts: &Value) -> Value {
+    let Some(outer) = opts.as_object() else {
+        return opts.clone();
+    };
+    if let Some(inner) = outer.get("action").and_then(Value::as_object) {
+        let mut merged = outer.clone();
+        merged.remove("action");
+        for (k, v) in inner {
+            merged.insert(k.clone(), v.clone());
+        }
+        if !merged.get("action").and_then(Value::as_str).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            if let Some(ty) = inner.get("type").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                merged.insert("action".into(), json!(ty));
+            }
+        }
+        return Value::Object(merged);
+    }
+    if !outer.get("action").and_then(Value::as_str).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        if let Some(ty) = outer.get("type").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            let mut merged = outer.clone();
+            merged.insert("action".into(), json!(ty));
+            return Value::Object(merged);
+        }
+    }
+    opts.clone()
+}
+
 fn slot_baseline_from_value(slot: &str, platform: &str, v: &Value) -> SlotBaseline {
     SlotBaseline {
         slot: v.get("slot").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(slot).to_string(),
@@ -960,6 +1029,7 @@ fn slot_baseline_from_value(slot: &str, platform: &str, v: &Value) -> SlotBaseli
             .unwrap_or_else(now_iso),
         frame_hash: v.get("frame_hash").and_then(Value::as_str).unwrap_or("").to_string(),
         crash_count: numeric_field_i32(v, "crash_count"),
+        anr_count: numeric_field_i32(v, "anr_count"),
         foreground: v.get("foreground").cloned().unwrap_or(Value::Null),
     }
 }
@@ -3850,8 +3920,23 @@ impl FleetInner {
                         return Ok(r);
                     }
                 }
-                let bundle = if pkg_name.is_empty() { "com.apple.Preferences" } else { pkg_name };
-                self.x86_logs(driver, &phone, bundle, lines, payload_str(payload, "filter")).await
+                let bundle = if !pkg_name.is_empty() {
+                    pkg_name.to_string()
+                } else {
+                    driver
+                        .snapshot(&phone, true, false)
+                        .await
+                        .ok()
+                        .and_then(|snap| {
+                            snap.get("front_bundle_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        })
+                        .unwrap_or_else(|| "com.apple.Preferences".to_string())
+                };
+                self.x86_logs(driver, &phone, &bundle, lines, payload_str(payload, "filter")).await
             }
             "processes" => {
                 if is_macos {
@@ -4791,7 +4876,7 @@ impl FleetInner {
                 let crash_val = crash_res?;
                 let log_out = log_val.get("stdout").and_then(Value::as_str).unwrap_or("");
                 let crash_out = crash_val.get("stdout").and_then(Value::as_str).unwrap_or("");
-                let entries: Vec<String> = log_out.lines().filter(|l| !l.is_empty()).map(String::from).collect();
+                let entries = parse_android_logcat_entries(log_out, lines as usize);
                 let (crashes, anrs, _events) = scan_crashes_and_anrs(crash_out);
                 let count = entries.len();
                 Ok(json!({
@@ -5721,21 +5806,53 @@ impl FleetInner {
         }))
     }
 
-    async fn handle_baseline(self: &Arc<Self>, slot: &str, t: &SlotTarget) -> Result<Value, ApiError> {
-        let log_fut = async {
-            Box::pin(self.exec_slot_action_impl(slot, &json!({ "action": "logs", "lines": 50 }))).await
+    async fn handle_baseline(
+        self: &Arc<Self>,
+        slot: &str,
+        t: &SlotTarget,
+        payload: &Value,
+    ) -> Result<Value, ApiError> {
+        let explicit_bundle = resolve_log_bundle_id(t.platform(), payload, None);
+        let (log_res, frame_res, fg_res) = if t.platform() == "ios" && explicit_bundle.is_empty() {
+            let (frame_r, fg_r) = tokio::join!(
+                self.capture_slot_frame(slot, "png", 0, 0, true, false, false, "auto"),
+                async { Box::pin(self.exec_slot_action_impl(slot, &json!({ "action": "foreground" }))).await },
+            );
+            let fg_bundle = fg_r
+                .as_ref()
+                .ok()
+                .and_then(|v| {
+                    v.get("bundle_id")
+                        .or_else(|| v.get("app"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+                .unwrap_or_default();
+            let log_req = if fg_bundle.is_empty() {
+                json!({ "action": "logs", "lines": 50 })
+            } else {
+                json!({ "action": "logs", "lines": 50, "bundle_id": fg_bundle })
+            };
+            let log_r = Box::pin(self.exec_slot_action_impl(slot, &log_req)).await;
+            (log_r, frame_r, fg_r)
+        } else {
+            let log_req = if explicit_bundle.is_empty() {
+                json!({ "action": "logs", "lines": 50 })
+            } else {
+                json!({ "action": "logs", "lines": 50, "bundle_id": explicit_bundle })
+            };
+            tokio::join!(
+                async { Box::pin(self.exec_slot_action_impl(slot, &log_req)).await },
+                self.capture_slot_frame(slot, "png", 0, 0, true, false, false, "auto"),
+                async { Box::pin(self.exec_slot_action_impl(slot, &json!({ "action": "foreground" }))).await },
+            )
         };
-        let frame_fut = async {
-            self.capture_slot_frame(slot, "png", 0, 0, true, false, false, "auto").await
-        };
-        let fg_fut = async {
-            Box::pin(self.exec_slot_action_impl(slot, &json!({ "action": "foreground" }))).await
-        };
-        let (log_res, frame_res, fg_res) = tokio::join!(log_fut, frame_fut, fg_fut);
         let log_val = log_res.unwrap_or_else(|e| e.to_json());
         let log_ok = log_val.get("ok").and_then(Value::as_bool) != Some(false);
         let crash_count = if log_ok { count_log_crashes(t.platform(), &log_val) } else { 0 };
-        let anr_count = numeric_field_i32(&log_val, "anrs");
+        let anr_count = if log_ok { numeric_field_i32(&log_val, "anrs") } else { 0 };
         let frame_hash = frame_res.map(|f| f.frame_hash).unwrap_or_default();
         let fg_val = fg_res.ok();
         let fg_ok = fg_val
@@ -5758,6 +5875,7 @@ impl FleetInner {
             captured_at: now_iso(),
             frame_hash: frame_hash.clone(),
             crash_count,
+            anr_count,
             foreground: fg_json.clone(),
         };
         self.slot_baselines
@@ -5888,15 +6006,18 @@ impl FleetInner {
                 None
             }
         };
+        let log_bundle_id = resolve_log_bundle_id(platform, payload, baseline_opt.as_ref());
         let logs_fut = async {
             if req_no_crash {
+                let req = if log_bundle_id.is_empty() {
+                    json!({ "action": "logs", "lines": 50 })
+                } else {
+                    json!({ "action": "logs", "lines": 50, "bundle_id": log_bundle_id })
+                };
                 Some(
-                    Box::pin(self.exec_slot_action_impl(
-                        slot,
-                        &json!({ "action": "logs", "lines": 50 }),
-                    ))
-                    .await
-                    .unwrap_or_else(|e| e.to_json()),
+                    Box::pin(self.exec_slot_action_impl(slot, &req))
+                        .await
+                        .unwrap_or_else(|e| e.to_json()),
                 )
             } else {
                 None
@@ -6508,7 +6629,7 @@ impl FleetInner {
 
         match action {
             "capabilities" => return Ok(build_capabilities(self, Some(slot))),
-            "baseline" => return self.handle_baseline(slot, t).await,
+            "baseline" => return self.handle_baseline(slot, t, payload).await,
             "verify" => return self.handle_verify(slot, t, payload).await,
             "record" => return self.handle_record(slot, payload).await,
             "file_push" | "file_pull" => {
@@ -7291,7 +7412,8 @@ impl FleetInner {
                 _ => e,
             });
         }
-        let act_name = payload_str(opts, "action").trim().to_lowercase();
+        let flat_opts = normalize_rl_step_payload(opts);
+        let act_name = payload_str(&flat_opts, "action").trim().to_lowercase();
         if act_name.is_empty() {
             return Err(ApiError::bad_request("invalid_action", "RL step requires action"));
         }
@@ -7299,10 +7421,10 @@ impl FleetInner {
         let need_human = act_name == "need_human";
         let is_wait = act_name == "wait";
         let action_res = if !agent_done && !need_human && !is_wait {
-            Box::pin(self.exec_slot_action_impl(&s, opts)).await?
+            Box::pin(self.exec_slot_action_impl(&s, &flat_opts)).await?
         } else {
             if is_wait {
-                if let Some(ms) = payload_f64(opts, "ms") {
+                if let Some(ms) = payload_f64(&flat_opts, "ms") {
                     if ms > 0.0 {
                         tokio::time::sleep(Duration::from_millis(ms.clamp(10.0, 3000.0) as u64)).await;
                     }
@@ -7321,7 +7443,8 @@ impl FleetInner {
         let last_hash = if hash.is_empty() { ep.last_frame_hash.clone() } else { hash.clone() };
         let mut verify_res: Option<Value> = None;
         let mut crash_detected = false;
-        let verify_cfg = opts
+        let mut anr_detected = false;
+        let verify_cfg = flat_opts
             .get("verify")
             .filter(|v| v.is_object())
             .or_else(|| ep.cfg.verify.as_ref().filter(|v| v.is_object()));
@@ -7331,6 +7454,7 @@ impl FleetInner {
                 vp.insert("action".into(), json!("verify"));
                 let vres = Box::pin(self.exec_slot_action_impl(&s, &Value::Object(vp))).await?;
                 crash_detected = vres.get("delta_crashes").and_then(Value::as_i64).unwrap_or(0) > 0;
+                anr_detected = vres.get("delta_anrs").and_then(Value::as_i64).unwrap_or(0) > 0;
                 verify_res = Some(vres);
             }
         }
@@ -7338,10 +7462,11 @@ impl FleetInner {
             .rl_store
             .record_step(
                 &s,
-                opts,
+                &flat_opts,
                 verify_res.as_ref(),
                 json!({
                     "crash_detected": crash_detected,
+                    "anr_detected": anr_detected,
                     "stale_steps": stale_steps,
                     "max_stale_steps": ep.cfg.max_stale_steps,
                 }),
@@ -8176,5 +8301,49 @@ mod tests {
             mobile_sandbox_decide_lease_access(true, true, false),
             MobileSandboxLeaseAccessDecision::DenyClaimed
         );
+    }
+
+    #[test]
+    fn android_logcat_banners_ios_bundle_resolution_and_nested_rl_step() {
+        let raw = "--------- beginning of main\n01-02 10:00:01 I/A: one\n--------- beginning of system\n01-02 10:00:02 I/B: two\n01-02 10:00:03 I/C: three\n";
+        assert_eq!(
+            parse_android_logcat_entries(raw, 2),
+            vec!["01-02 10:00:02 I/B: two".to_string(), "01-02 10:00:03 I/C: three".to_string()]
+        );
+
+        let safari_base = SlotBaseline {
+            slot: "ios-1".into(),
+            platform: "ios".into(),
+            captured_at: "2027-01-02T00:00:00Z".into(),
+            frame_hash: "h".into(),
+            crash_count: 0,
+            anr_count: 0,
+            foreground: json!({ "app": "Safari", "bundle_id": "com.apple.mobilesafari" }),
+        };
+        assert_eq!(resolve_log_bundle_id("ios", &json!({}), Some(&safari_base)), "com.apple.mobilesafari");
+        assert_eq!(
+            resolve_log_bundle_id("ios", &json!({ "bundle_id": "com.thinkseek.pa" }), Some(&safari_base)),
+            "com.thinkseek.pa"
+        );
+        let springboard_base = SlotBaseline {
+            foreground: json!({ "app": "SpringBoard", "bundle_id": "com.apple.springboard" }),
+            ..safari_base.clone()
+        };
+        assert_eq!(resolve_log_bundle_id("ios", &json!({}), Some(&springboard_base)), "");
+        assert_eq!(resolve_log_bundle_id("android", &json!({}), Some(&safari_base)), "");
+
+        let nested = normalize_rl_step_payload(&json!({
+            "slot": "linux-11",
+            "action": { "action": "tap", "x": 12, "y": 34 },
+            "verify": { "require_no_crash": true }
+        }));
+        assert_eq!(nested["action"], "tap");
+        assert_eq!(nested["x"], 12);
+        assert_eq!(nested["y"], 34);
+        assert_eq!(nested["verify"]["require_no_crash"], true);
+
+        let nested_type = normalize_rl_step_payload(&json!({ "action": { "type": "wait", "ms": 25 } }));
+        assert_eq!(nested_type["action"], "wait");
+        assert_eq!(nested_type["ms"], 25);
     }
 }

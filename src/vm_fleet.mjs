@@ -1653,7 +1653,7 @@ export function createVmFleetManager(opts = {}) {
 
     if (action === "capabilities") return getCapabilities(slot);
     if (action === "baseline") {
-      const b = await captureVerifyBaseline(slot, t, { execSlotAction, captureSlotFrame });
+      const b = await captureVerifyBaseline(slot, t, { execSlotAction, captureSlotFrame, payload });
       slotBaselines.set(slot, b);
       return b;
     }
@@ -1889,7 +1889,12 @@ export function createVmFleetManager(opts = {}) {
             return await macosDesktopCall(slot, t, "GET", `/logs?lines=${Math.max(1, Math.min(100, Math.trunc(Number(lines) || 25)))}`);
           } catch {}
         }
-        return await t.driver.logs(t.phone, { bundleId: pkgName || "com.apple.Preferences", lines: lines || 50, filter });
+        let targetBundle = pkgName;
+        if (!targetBundle) {
+          const snap = await t.driver.snapshot(t.phone, { compact: true, includeProcesses: false }).catch(() => null);
+          targetBundle = String(snap?.front_bundle_id || "").trim();
+        }
+        return await t.driver.logs(t.phone, { bundleId: targetBundle || "com.apple.Preferences", lines: lines || 50, filter });
       }
       if (action === "processes") {
         if (t.platform === "macos") {
@@ -2187,15 +2192,18 @@ export function createVmFleetManager(opts = {}) {
         return { ok: true, platform: "android", serial: t.serial, package: pkg, activity, component, raw: r.stdout.trim(), transport: r.transport };
       }
       if (action === "logs") {
+        const execAdb = opts.execFileImpl
+          ? (args, o = {}) => execFileImpl(o.adbBin || cfg.adbBin, o.serial ? ["-s", o.serial, ...args] : args, { timeout: o.timeoutMs || 8000 })
+          : undefined;
         const [logRes, crashRes] = await Promise.all([
-          readLogcat({ lines: Math.max(1, Math.min(200, Math.trunc(Number(lines) || 50))), filter: filter || "", adbBin: cfg.adbBin, serial: t.serial, adbShell }),
-          scanCrashAndAnr({ lines: 200, adbBin: cfg.adbBin, serial: t.serial, adbShell }),
+          readLogcat({ lines: Math.max(1, Math.min(200, Math.trunc(Number(lines) || 50))), filter: filter || "", adbBin: cfg.adbBin, serial: t.serial, adbShell, ...(execAdb ? { execAdb } : {}) }),
+          scanCrashAndAnr({ lines: 200, adbBin: cfg.adbBin, serial: t.serial, adbShell, ...(execAdb ? { execAdb } : {}) }),
         ]);
         return {
           ok: true,
           platform: "android",
           serial: t.serial,
-          crashes: crashRes.crash_count || 0,
+          crashes: crashRes.fatal_count ?? crashRes.crash_count ?? 0,
           anrs: crashRes.anr_count || 0,
           entries: logRes.lines || [],
           count: (logRes.lines || []).length,

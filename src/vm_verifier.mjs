@@ -41,12 +41,39 @@ export function countLogCrashes(logRes, platform = "") {
   return { ok: true, crashes, anrs, scanned: platform === "ios" ? "ios-log-regex" : "generic-log-regex" };
 }
 
-export async function captureVerifyBaseline(slot, target, { execSlotAction, captureSlotFrame }) {
-  const [logRes, frameRes, fgRes] = await Promise.all([
-    execSlotAction(slot, { action: "logs", lines: 50 }).catch((e) => ({ ok: false, error: e.message })),
-    captureSlotFrame(slot, { format: "png", fresh: true, settle: false }).catch(() => null),
-    execSlotAction(slot, { action: "foreground" }).catch(() => null),
-  ]);
+function resolveLogBundleId(platform, payload, baseline = null) {
+  const explicit = String(payload?.bundle_id || payload?.bundleId || payload?.package || "").trim();
+  if (explicit) return explicit;
+  if (platform === "ios") {
+    const baseBundle = String(baseline?.foreground?.bundle_id || baseline?.foreground?.app || "").trim();
+    if (baseBundle && baseBundle.toLowerCase() !== "com.apple.springboard") {
+      return baseBundle;
+    }
+  }
+  return "";
+}
+
+export async function captureVerifyBaseline(slot, target, { execSlotAction, captureSlotFrame, payload = {} }) {
+  const explicitBundle = resolveLogBundleId(target.platform, payload);
+  let logRes;
+  let frameRes;
+  let fgRes;
+  if (target.platform === "ios" && !explicitBundle) {
+    [frameRes, fgRes] = await Promise.all([
+      captureSlotFrame(slot, { format: "png", fresh: true, settle: false }).catch(() => null),
+      execSlotAction(slot, { action: "foreground" }).catch(() => null),
+    ]);
+    const fgBundle = String(fgRes?.bundle_id || fgRes?.app || "").trim();
+    logRes = await execSlotAction(slot, { action: "logs", lines: 50, ...(fgBundle ? { bundle_id: fgBundle } : {}) })
+      .catch((e) => ({ ok: false, error: e.message }));
+  } else {
+    [logRes, frameRes, fgRes] = await Promise.all([
+      execSlotAction(slot, { action: "logs", lines: 50, ...(explicitBundle ? { bundle_id: explicitBundle } : {}) })
+        .catch((e) => ({ ok: false, error: e.message })),
+      captureSlotFrame(slot, { format: "png", fresh: true, settle: false }).catch(() => null),
+      execSlotAction(slot, { action: "foreground" }).catch(() => null),
+    ]);
+  }
   const crashInfo = countLogCrashes(logRes, target.platform);
   return {
     ok: true,
@@ -168,11 +195,12 @@ export async function verifySlotWithCairn(slot, target, payload = {}, { execSlot
   const sqliteChecks = Array.isArray(payload.sqlite_checks) ? payload.sqlite_checks : [];
   const procChecks = Array.isArray(payload.process_checks) ? payload.process_checks : [];
 
+  const logBundleId = resolveLogBundleId(target.platform, payload, baseline);
   const [fgRes, snapRes, clipRes, logRes, frameRes, procRes, fileResults, sqliteResults] = await Promise.all([
     expFg ? execSlotAction(slot, { action: "foreground" }).catch((e) => ({ ok: false, error: e.message })) : Promise.resolve(null),
     (expUi.length || forbUi.length) ? execSlotAction(slot, { action: "snapshot", max: 120 }).catch((e) => ({ ok: false, error: e.message })) : Promise.resolve(null),
     expClip !== null ? execSlotAction(slot, { action: "clipboard", subaction: "get" }).catch((e) => ({ ok: false, error: e.message })) : Promise.resolve(null),
-    reqNoCrash ? execSlotAction(slot, { action: "logs", lines: 50 }).catch((e) => ({ ok: false, error: e.message })) : Promise.resolve(null),
+    reqNoCrash ? execSlotAction(slot, { action: "logs", lines: 50, ...(logBundleId ? { bundle_id: logBundleId } : {}) }).catch((e) => ({ ok: false, error: e.message })) : Promise.resolve(null),
     requirePixelChanged ? captureSlotFrame(slot, { format: "png", fresh: true, settle: false }).catch((e) => ({ error: e.message })) : Promise.resolve(null),
     procChecks.length ? execSlotAction(slot, { action: "processes" }).catch((e) => ({ ok: false, error: e.message })) : Promise.resolve(null),
     fileChecks.length ? Promise.all(fileChecks.map((fc) => runGuestFileCheck(slot, target, fc, { execSlotAction }))) : Promise.resolve([]),

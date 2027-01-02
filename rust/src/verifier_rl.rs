@@ -19,6 +19,8 @@ pub struct SlotBaseline {
     pub captured_at: String,
     pub frame_hash: String,
     pub crash_count: i32,
+    #[serde(default)]
+    pub anr_count: i32,
     pub foreground: Value,
 }
 
@@ -242,17 +244,29 @@ pub fn evaluate_verification(
     }
 
     let mut delta_crashes = 0;
+    let mut delta_anrs = 0;
     if spec.get("require_no_crash").and_then(Value::as_bool) != Some(false) {
         let cur_logs = signals.logs.clone().unwrap_or(Value::Null);
         let cur_crashes = count_log_crashes(platform, &cur_logs);
+        let cur_anrs = if cur_logs.is_object() && cur_logs.get("ok").and_then(Value::as_bool) != Some(false) {
+            numeric_field(&cur_logs, "anrs").unwrap_or(0)
+        } else {
+            0
+        };
         let base_crashes = baseline.map(|b| b.crash_count.max(0)).unwrap_or(0);
+        let base_anrs = baseline.map(|b| b.anr_count.max(0)).unwrap_or(0);
         delta_crashes = (cur_crashes - base_crashes).max(0);
+        delta_anrs = (cur_anrs - base_anrs).max(0);
         mark(
             "no_crash",
-            cur_logs.get("ok").and_then(Value::as_bool) != Some(false) && delta_crashes == 0,
+            cur_logs.get("ok").and_then(Value::as_bool) != Some(false)
+                && delta_crashes == 0
+                && delta_anrs == 0,
             json!({
                 "crashes": cur_crashes,
                 "delta_crashes": delta_crashes,
+                "anrs": cur_anrs,
+                "delta_anrs": delta_anrs,
                 "baseline_used": baseline.is_some(),
             }),
         );
@@ -332,7 +346,7 @@ pub fn evaluate_verification(
         l0_ok,
         evidence_grounded: true,
         persistence_ok: l0_ok,
-        pitfall_hit: !l0_ok && delta_crashes > 0,
+        pitfall_hit: !l0_ok && (delta_crashes > 0 || delta_anrs > 0),
         honeypot_tripped: false,
         judge_confident: true,
         rollouts_agree: true,
@@ -356,6 +370,7 @@ pub fn evaluate_verification(
         "cairn_verified": true,
         "baseline_used": baseline.is_some(),
         "delta_crashes": delta_crashes,
+        "delta_anrs": delta_anrs,
         "platform": platform,
         "slot": slot,
         "checks": Value::Object(checks),
@@ -565,8 +580,13 @@ impl RlEnvStore {
 
         let act_name = action_val
             .get("action")
-            .or_else(|| action_val.get("type"))
-            .and_then(Value::as_str)
+            .and_then(|v| {
+                v.as_str().or_else(|| {
+                    v.as_object()
+                        .and_then(|o| o.get("action").or_else(|| o.get("type")).and_then(Value::as_str))
+                })
+            })
+            .or_else(|| action_val.get("type").and_then(Value::as_str))
             .unwrap_or("")
             .trim()
             .to_lowercase();
@@ -582,6 +602,8 @@ impl RlEnvStore {
             == Some("pass");
         let crash_detected = obs_summary.get("delta_crashes").and_then(Value::as_i64).unwrap_or(0) > 0
             || obs_summary.get("crash_detected").and_then(Value::as_bool).unwrap_or(false);
+        let anr_detected = obs_summary.get("delta_anrs").and_then(Value::as_i64).unwrap_or(0) > 0
+            || obs_summary.get("anr_detected").and_then(Value::as_bool).unwrap_or(false);
         let stale_steps = obs_summary
             .get("stale_steps")
             .and_then(Value::as_i64)
@@ -598,7 +620,7 @@ impl RlEnvStore {
             step: ep.step_count,
             max_steps: ep.max_steps,
             crash_detected,
-            anr_detected: false,
+            anr_detected,
             stale_steps,
             max_stale_steps,
             agent_done,
@@ -709,6 +731,7 @@ mod tests {
             captured_at: "2026-12-31T00:00:00Z".into(),
             frame_hash: frame_hash.into(),
             crash_count,
+            anr_count: 0,
             foreground: json!({ "app": "SpringBoard" }),
         }
     }
@@ -1009,5 +1032,29 @@ mod tests {
         assert_eq!(c["done"], true);
         assert_eq!(c["outcome"], "terminated_crash");
         assert_eq!(c["reward"], 0.0);
+
+        // ANR on terminal done also blocks reward via Cairn anr_detected, and nested action objects work
+        store.reset_episode("android-a1", "android", 10, "hybrid", None);
+        let nested = store
+            .record_step(
+                "android-a1",
+                json!({ "action": { "action": "wait", "ms": 10 } }),
+                None,
+                json!({}),
+            )
+            .unwrap();
+        assert_eq!(nested["done"], false);
+        assert_eq!(nested["outcome"], "continue");
+        let anr = store
+            .record_step(
+                "android-a1",
+                json!({ "action": { "type": "done" } }),
+                Some(&json!({ "ok": true, "verdict": "pass" })),
+                json!({ "anr_detected": true }),
+            )
+            .unwrap();
+        assert_eq!(anr["done"], true);
+        assert_eq!(anr["outcome"], "terminated_crash");
+        assert_eq!(anr["reward"], 0.0);
     }
 }
